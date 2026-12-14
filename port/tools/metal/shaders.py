@@ -58,7 +58,7 @@ HELPERS = ("depth_gather", "depth_pack", "display_gamma", "edram_7e3", "edram_de
 SPIRV_CROSS_FLAGS = ("--msl", "--msl-version", "30000", "--msl-argument-buffers", "--msl-argument-buffer-tier", "1",
                      "--msl-decoration-binding", "--msl-force-active-argument-buffer-resources")
 METAL_FLAGS = ("-std=metal3.0", "-mmacosx-version-min=13.0", "-fpreserve-invariance")
-CACHE_TAG = "msl1"  # bump when flags or post-processing change
+CACHE_TAG = "msl2"  # bump when flags or post-processing change
 
 # H3MS archive (little endian). Mirrors the comment in port/packaging/macos/launcher_macos.m.
 MSL_MAGIC, MSL_VERSION, MSL_HEADER, MSL_ENTRY = 0x534D3348, 1, 64, 32
@@ -105,8 +105,14 @@ def entry_point(spv):
 
 
 def postprocess(msl):
-    """Text fix-ups applied to spirv-cross output (keep in sync with the launcher)."""
-    return msl
+    """Text fix-ups applied to spirv-cross output (keep in sync with the launcher).
+
+    SPIRV-Cross emits its NoContraction helpers (spvFMul/spvFAdd/spvFSub, ...) as [[clang::optnone]] functions so the
+    compiler cannot fuse them. optnone also forces a real call and register spills for every multiply/add, which made
+    the Xenos fragment shaders ~5x slower on Apple GPUs. The helpers already spell the exact operation (fma(l, r, 0),
+    etc.), which the compiler may not contract or fold without fast math, so plain inline keeps the same results.
+    """
+    return msl.replace("[[clang::optnone]]", "inline")
 
 
 def tail(text, lines=6):
