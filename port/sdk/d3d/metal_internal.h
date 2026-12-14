@@ -33,7 +33,19 @@
 //   - all buffers are MTLStorageModeShared (zero-copy CPU writes); textures are private.
 // Timing counters (CPU record / wait / frame interval, GPU time from GPUStartTime / GPUEndTime) are kept per frame:
 // get_stats reports gpu_frame_ms, metal_gpu_frame_timings the rest, and HALO3_METAL_STATS=1 logs them every 120
-// frames.
+// frames with the frame-time distribution (avg fps, 1% low, max, frames over 20 / 33 ms, present intervals);
+// HALO3_METAL_STATS_FILE=path appends one CSV line per frame (frame, cpu_ms, gpu_ms, present_interval_ms, ...).
+//
+// Retirement is keyed to command buffer completion, not to the frame event: an object retired while frame S is
+// recorded (or after S was submitted) is released at the first frame_begin after S's command buffer COMPLETED
+// (MetalBackend::completed_serial, set by the completion handler). The frame event is signalled by the GPU before
+// the command buffer completes, so releasing on it frees objects the Metal debug layer still counts as in use.
+//
+// Frame pacing (S10, metal_present_pacing in metal_backend.mm): with a frame rate cap (port_gpu_frame_rate) that
+// divides the display's refresh, frames are presented with display sync and presentDrawable:afterMinimumDuration:
+// (cap's period minus a quarter refresh), so each frame stays on screen for the same number of refreshes;
+// HALO3_METAL_PACING=0 restores the plain present with displaySyncEnabled from the vsync setting.
+#include <deque>
 #ifndef PORT_D3D_METAL_INTERNAL_H
 #define PORT_D3D_METAL_INTERNAL_H
 
@@ -267,11 +279,19 @@ inline const MetalRenderTarget *metal_render_target(const s_gpu_render_target *t
 
 // ---- frames and the backend (metal_backend.mm) ----
 
-// Something to destroy once a frame slot's GPU work is done (gpu_*_retire, pipeline_replace, overflow uploads).
+// Something to destroy once the command buffers that may reference it have completed (gpu_*_retire,
+// pipeline_replace, overflow uploads): `serial` is the frame serial of the last command buffer that may use it.
 struct MetalRetired {
-    void (*destroy)(struct MetalBackend &b, void *object); // called on the recording thread at the slot's frame_begin
+    void (*destroy)(struct MetalBackend &b, void *object); // called on the recording thread at a frame_begin
     void *object;
+    uint64_t serial;
 };
+struct MetalRetiredObject {
+    id object;                  // Objective-C object kept alive until frame `serial` completed
+    uint64_t serial;
+};
+// Per-frame timing history for the HALO3_METAL_STATS distribution and HALO3_METAL_STATS_FILE (metal_backend.mm).
+struct MetalFrameHistory;
 
 // A per-slot linear allocator over shared MTLBuffer chunks. Chunks are kept across frames (no allocation in the
 // steady state); on reset, chunks the slot's previous frame did not reach and oversized chunks are released.
@@ -289,8 +309,6 @@ struct MetalFrame {
     uint64_t serial;                    // frame serial of the slot's frame: MetalBackend::frame_event reaches it when
                                         // the GPU is done with the slot (0: nothing submitted yet)
     std::atomic<uint32_t> failed{0};    // the slot's command buffer ended in error (completion handler)
-    std::vector<MetalRetired> retired;  // C++ objects to destroy when the slot is next begun
-    NSMutableArray *retired_objects;    // Objective-C objects kept alive until then (textures, pipelines, buffers)
     MetalRing upload;                   // metal_upload_alloc
     MetalRing staging;                  // metal_staging_alloc (in-frame image uploads)
     std::atomic<float> gpu_ms{-1.0f};   // GPU time of the slot's last frame (uploads + frame), < 0 unknown
@@ -337,6 +355,9 @@ struct MetalBackend {
     MetalFrame frames[GPU_FRAMES_MAX];  // the ring
     id<MTLSharedEvent> frame_event;     // signalled with a frame's serial at the end of its command buffer
     MTLSharedEventListener *event_listener; // for waits where waitUntilSignaledValue is missing (macOS 13)
+    std::atomic<uint64_t> completed_serial{0}; // highest frame serial whose command buffer completed (handler)
+    std::deque<MetalRetired> retire_calls;     // in nondecreasing serial order (recording thread)
+    std::deque<MetalRetiredObject> retire_objects;
     MTLCommandBufferDescriptor *command_buffer_descriptor; // retainedReferences NO (reused for every frame)
     void *autorelease_pool;             // objc_autoreleasePoolPush of the frame being recorded
     id<MTLCommandBuffer> command_buffer;// the frame being recorded (nil outside a frame)
@@ -360,6 +381,7 @@ struct MetalBackend {
     uint64_t frame_begun_ns;            // CPU time of the last frame_begin (after its wait)
     uint64_t previous_begin_ns;         // CPU time of the frame_begin before it
     uint32_t stats_log;                 // HALO3_METAL_STATS: log the timings every 120 frames
+    MetalFrameHistory *history;         // frame-time distribution / CSV (HALO3_METAL_STATS, _STATS_FILE; else NULL)
     std::atomic<uint32_t> pipelines_created{0}; // gpu_pipelines_created (T8b increments)
     uint32_t occlusion_active;          // an occlusion query is open (T8c sets it)
     gpu_checkpoint_describe_function checkpoint_describe; // gpu_set_checkpoint_describe (no Metal checkpoints)
@@ -370,6 +392,17 @@ struct MetalBackend {
     id<CAMetalDrawable> drawable;       // swapchain_acquire's drawable of the frame
     uint32_t drawable_presented;        // presentDrawable already scheduled on the frame's command buffer
     uint32_t vsync;                     // swapchain_create's vsync
+    uint32_t pacing;                    // HALO3_METAL_PACING (default 1): pace presents to the frame rate cap
+    uint32_t display_hz;                // the display's refresh rate (swapchain_create; 60 when unknown)
+    uint32_t paced_rate;                // the cap the layer is set up for (0: unpaced; recomputed per present)
+    int32_t display_sync;               // layer.displaySyncEnabled as last set (-1 unknown)
+    double present_min_duration;        // afterMinimumDuration of the presents (0: plain presentDrawable)
+    uint32_t render_width;              // swapchain_create's size (the image the blit presents)
+    uint32_t render_height;
+    uint32_t drawable_fit;              // 1: drawableSize ~ the render size at the window's aspect (default);
+                                        // 0 (HALO3_METAL_DRAWABLE=window): the window's backing pixels
+    uint32_t drawable_fitted;           // drawableSize is set for drawable_revision
+    unsigned long drawable_revision;    // port_window_extent revision the drawableSize was decided for
     // shader library: Xenos modules are h3_module_<hash64> functions (T8b / T9 load it; the probe loads its own)
     id<MTLLibrary> library;
     NSMutableDictionary<NSNumber *, id<MTLFunction>> *functions; // module hash -> function (functions_lock)
@@ -427,9 +460,18 @@ uint64_t metal_now_ns();
 // The timings of a Metal backend (0 for another backend). C linkage for the frontend / tools.
 extern "C" int metal_gpu_frame_timings(const s_gpu_backend *gpu, s_metal_frame_timings *out);
 
-// Retirement: destroyed / released at the next frame_begin of the slot recording now (or being next recorded).
+// Retirement: destroyed / released at the first frame_begin after every command buffer committed so far (and the
+// frame being recorded) has completed - never while the GPU may still use it, no CPU wait.
 void metal_retire_call(MetalBackend &b, void (*destroy)(MetalBackend &b, void *object), void *object);
 void metal_retire_object(MetalBackend &b, id object);
+
+// Presentation (metal_backend.mm): schedules b.drawable on `commands` with the pacing below (once per frame).
+void metal_schedule_present(MetalBackend &b, id<MTLCommandBuffer> commands);
+// Re-reads the display refresh and the pacing mode, sets layer.displaySyncEnabled (swapchain_create).
+void metal_present_pacing_configure(MetalBackend &b);
+// metal_present.mm: sets layer.drawableSize for the render size and the window now (no-op while neither changed;
+// the window's resize handler resets drawableSize to its backing pixels). swapchain_create and _acquire call it.
+void metal_present_fit_drawable(MetalBackend &b);
 
 // ==== functions the sibling files provide (declared here, defined there) ====
 
