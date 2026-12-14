@@ -2,7 +2,7 @@
 // process ends on request (port_runtime.h: port_set_exit_flush, port_exit_flush). Both hosts.
 #include "port_runtime.h"
 
-// port/sdk/kernel (time_*.c, kernel_linux.c / win32_windows.c)
+// port/sdk/kernel (time_macos.c, kernel_macos.c)
 extern unsigned long PORT_MS_ABI GetTickCount(void);
 extern int PORT_MS_ABI SwitchToThread(void);
 

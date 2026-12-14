@@ -9,15 +9,7 @@ struct bot_waypoint {
     int link_kind;
 };
 
-#if defined(_WIN32) && !defined(__ELF__) && !defined(__APPLE__) && !defined(HALO3_MACHO)
-#ifdef H3NAV_BUILD
-#define BOT_NAV_API __declspec(dllexport)
-#else
-#define BOT_NAV_API __declspec(dllimport)
-#endif
-#else
 #define BOT_NAV_API __attribute__((visibility("default")))
-#endif
 enum bot_spot_kind {
     bot_spot_power = 0,
     bot_spot_tactical = 1,

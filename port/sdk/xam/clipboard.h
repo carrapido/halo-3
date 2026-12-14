@@ -1,11 +1,8 @@
 // port/sdk/xam (both hosts): the host's clipboard, for the guide's lobby codes (guide.c: Copy Lobby Code, and Ctrl+V in
-// a text field). clipboard.c keeps the port's own copy; the host's clipboard is clipboard_linux.c (the X11 CLIPBOARD
-// selection, through Xlib loaded at run time, on a display connection and thread of its own) or clipboard_windows.c
-// (the Win32 clipboard, CF_UNICODETEXT, through user32.dll loaded at run time). A host with no clipboard (no display:
+// a text field). clipboard.c keeps the port's own copy; the host's clipboard is the general NSPasteboard (window_macos.mm). A host with no clipboard (no display:
 // a headless run) still has the port's own: what was copied in this run can be pasted in it.
 //
-// Text is UTF-8. Both calls may wait for the host (X11: the selection's owner answering, at most
-// PORT_CLIPBOARD_WAIT_MILLISECONDS), so neither is called under a lock.
+// Text is UTF-8. Both calls may wait for the host (at most PORT_CLIPBOARD_WAIT_MILLISECONDS), so neither is called under a lock.
 #ifndef PORT_XAM_CLIPBOARD_H
 #define PORT_XAM_CLIPBOARD_H
 
@@ -23,7 +20,7 @@ int port_clipboard_set(const char *text);
 // text: the host's clipboard's, else (no host clipboard, or it could not be read) the port's own copy.
 int port_clipboard_get(char *text, unsigned long capacity);
 
-// ---- one per host (clipboard_linux.c, clipboard_windows.c) ----
+// ---- the host's (window_macos.mm) ----
 
 // 1 when the host's clipboard took the text, 0 when there is none.
 int port_clipboard_host_set(const char *text);

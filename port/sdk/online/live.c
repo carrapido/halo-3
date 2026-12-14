@@ -6,9 +6,6 @@
 #include "lan_host.h"
 #include "live_host.h"
 #include "../xam/xam_profile.h"
-#ifdef __ANDROID__
-#include "../runtime/platform_android.h"
-#endif
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -716,10 +713,6 @@ static void account_path_begin(sbuf *path, char *out)
     if (path->len == 0)
         return;
     const char last = out[path->len - 1];
-#ifdef _WIN32
-    if (last == '\\')
-        return;
-#endif
     if (last != '/')
         sb_char(path, '/');
 }
@@ -779,11 +772,6 @@ static void live_configure(void)
     g_live.relay_port = live_relay_port();
 
     const char *data = lan_host_getenv("HALO3_DATA");
-#ifdef __ANDROID__
-    // NativeActivity starts in /. Keep account tokens beside the local profiles.
-    if (!data || !*data)
-        data = port_android_files_directory();
-#endif
     if (data && data[0]) {
         const unsigned int data_len = str_len(data);
         g_live.data_path_fits = data_len < sizeof(g_live.data_path);
@@ -792,15 +780,6 @@ static void live_configure(void)
     } else {
         sbuf dp;
         sb_init(&dp, g_live.data_path, sizeof(g_live.data_path));
-#ifdef _WIN32
-        const char *base = lan_host_getenv("LOCALAPPDATA");
-        if (!base || !base[0])
-            base = lan_host_getenv("APPDATA");
-        if (base && base[0]) {
-            sb_str(&dp, base);
-            sb_str(&dp, "\\halo3");
-        }
-#else
         const char *xdg = lan_host_getenv("XDG_DATA_HOME");
         if (xdg && xdg[0]) {
             sb_str(&dp, xdg);
@@ -812,7 +791,6 @@ static void live_configure(void)
                 sb_str(&dp, "/.local/share/halo3");
             }
         }
-#endif
         g_live.data_path_fits = dp.len < dp.cap - 1;
         if (!g_live.data_path_fits)
             g_live.data_path[0] = 0;

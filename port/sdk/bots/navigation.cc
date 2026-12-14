@@ -6,12 +6,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
-#ifdef _WIN32
-#include <windows.h>
-#elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <vector>
-#endif
 
 namespace fs = std::filesystem;
 namespace {
@@ -38,11 +34,6 @@ std::vector<TacticalSpot> tactical_spots;
 std::vector<h3nav::Link> lifts;
 
 fs::path executable_directory() {
-#ifdef _WIN32
-    wchar_t path[32768];
-    auto n = GetModuleFileNameW(nullptr, path, 32768);
-    return n && n < 32768 ? fs::path(path).parent_path() : fs::path();
-#elif defined(__APPLE__)
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     if (size == 0)
@@ -53,11 +44,6 @@ fs::path executable_directory() {
     std::error_code ec;
     auto canon = fs::weakly_canonical(fs::path(buf.data()), ec);
     return (ec ? fs::path(buf.data()) : canon).parent_path();
-#else
-    std::error_code ec;
-    auto p = fs::read_symlink("/proc/self/exe", ec);
-    return ec ? fs::path() : p.parent_path();
-#endif
 }
 
 std::vector<fs::path> nav_search_dirs() {
@@ -69,11 +55,9 @@ std::vector<fs::path> nav_search_dirs() {
         if (!exe.empty()) {
             paths.push_back(exe);
             paths.push_back(exe / "navmeshes");
-#ifdef __APPLE__
             auto res = exe.parent_path() / "Resources";
             paths.push_back(res / "navmeshes");
             paths.push_back(res);
-#endif
             paths.push_back(exe / "data" / "maps");
             paths.push_back(exe / "maps");
             paths.push_back(exe / "maps" / "navmeshes");

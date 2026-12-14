@@ -1,10 +1,6 @@
 // port/sdk/xam (host code): the guide's own window (guide.h), HALO3_GUIDE_RENDER=window's way of showing it and the
-// stand-in while the in-game guide cannot draw (guide_ingame.h); one implementation per host: guide_linux.c (Xlib,
-// loaded at run time from libX11.so.6, on a display connection of its own) and guide_windows.c (user32.dll and
-// gdi32.dll, loaded at run time). Each runs the window on a host thread of its own, so the game's frames go on while
-// the guide shows and the window never waits for the game: it draws guide_view_get's view, again whenever
-// guide_host_wake says it changed, passes keys and clicks to guide_key / guide_click, and goes once the view is closed
-// or belongs to another opening.
+// stand-in while the in-game guide cannot draw (guide_ingame.h). The macOS host (runtime/guide_host_macos.c) has no
+// window of its own: the in-game guide always draws it, and guide_host_show reports 0.
 #ifndef PORT_XAM_GUIDE_HOST_H
 #define PORT_XAM_GUIDE_HOST_H
 
@@ -25,20 +21,6 @@ int guide_host_thread_start(void (*entry)(void *argument), void *argument);
 
 void guide_host_footer(char *text, unsigned long capacity, int closes);
 int guide_host_navigation_key(int code, int shift);
-
-// The guide's keys on this host's keyboard, for the guide's window and for the game window while the in-game guide
-// shows (guide_ingame.h): guide_key's key, or -1 for a key the guide does not use.
-#ifdef _WIN32
-// A WM_KEYDOWN's virtual key, Shift held or not (Shift+Insert: GUIDE_KEY_PASTE). Typed characters come as WM_CHAR:
-// guide_host_typed gives GUIDE_KEY_CHARACTER for one the guide takes, GUIDE_KEY_PASTE for Ctrl+V's (0x16), -1 else.
-int guide_host_virtual_key(unsigned int virtual_key, int shift);
-int guide_host_typed(unsigned int character);
-#else
-// An X11 key press: its keysym and modifier state as XLookupString gave them, with the text it typed (`*character` is
-// set for GUIDE_KEY_CHARACTER). Ctrl+V and Shift+Insert are GUIDE_KEY_PASTE.
-int guide_host_x11_key(unsigned long keysym, unsigned int state, const char *typed, int typed_count,
-                       unsigned long *character);
-#endif
 
 #ifdef __cplusplus
 }

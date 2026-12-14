@@ -505,16 +505,10 @@ int port_volume_information(const char *root, char *volume_name, unsigned int vo
             *error = PORT_ERROR_PATH_NOT_FOUND;
         return 0;
     }
-#ifdef __ANDROID__
-    // Android installs extracted maps on flash. Reporting optical media makes
-    // the title copy them to its DVD cache before opening them a second time.
-    const char *fs = "FATX";
-#else
     const char *rest = 0, *drive_name = 0;
     port_size drive_name_length = 0;
     port_drive_kind drive = port_parse_drive(root != 0 ? root : "d:\\", &rest, &drive_name, &drive_name_length);
     const char *fs = drive == PORT_DRIVE_DISC ? "GDFX" : "FATX";
-#endif
     port_size fs_len = port_str_len(fs);
 
     if (volume_name != 0 && volume_name_size > 0)

@@ -73,11 +73,7 @@ extern "C" void user_interface_memory_initialize(e_map_memory_configuration conf
     int pool_size;
     s_memory_pool *pool;
 #ifdef HALO3_64BIT
-#ifdef __ANDROID__
-    pool_size = 0x2000000; // 32 MB demand-paged guest pool on Android
-#else
     pool_size = 0x4000000; // 64 MB demand-paged guest pool on 64-bit PC for 4K HD map icons
-#endif
 #else
     pool_size = (configuration == 1) ? 0x2000000 : 0xd00000;
 #endif
@@ -85,11 +81,7 @@ extern "C" void user_interface_memory_initialize(e_map_memory_configuration conf
     if (use_small_pool)
     {
 #ifdef HALO3_64BIT
-#ifdef __ANDROID__
-        pool_size = 0x1000000;
-#else
         pool_size = 0x2000000;
-#endif
 #else
         pool_size = (configuration == 6) ? 0x80000 : 0x100000;
 #endif

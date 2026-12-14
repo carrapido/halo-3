@@ -1,5 +1,5 @@
-// port/sdk/kernel: what the shared Xbox file API (xapi_io.c) needs from each host's kernel (kernel_linux.c,
-// win32_windows.c). Host code: no XDK headers.
+// port/sdk/kernel: what the shared Xbox file API (xapi_io.c) needs from the host's kernel (kernel_macos.c).
+// Host code: no XDK headers.
 #ifndef PORT_KERNEL_XAPI_IO_H
 #define PORT_KERNEL_XAPI_IO_H
 

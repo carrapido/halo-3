@@ -1,6 +1,5 @@
-// port/sdk/xhv (host code): what the voice runtime (xhv_voice.c) needs from the host, one implementation per host:
-// xhv_capture_linux.c (PulseAudio / PipeWire through libpulse-simple.so.0, else ALSA through libasound.so.2, both
-// loaded at run time) and xhv_capture_windows.c (winmm's waveIn, loaded at run time). No link-time dependencies.
+// port/sdk/xhv (host code): what the voice runtime (xhv_voice.c) needs from the host, implemented by
+// xhv_capture_macos.c. No link-time dependencies.
 #ifndef PORT_XHV_HOST_H
 #define PORT_XHV_HOST_H
 

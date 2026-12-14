@@ -49,11 +49,7 @@ static const char *const k_sections[k_section_count] = { "display", "audio", "ne
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_aspect_ratios[] = { "auto", "16:9", "16:10", "21:9", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
-#ifdef __APPLE__
 static const char *const k_renderers[] = { "auto", "vulkan", "metal", 0 };
-#else
-static const char *const k_renderers[] = { "auto", "vulkan", 0 };
-#endif
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_antialiasings[] = { "off", "fxaa", "smaa", 0 };
@@ -86,11 +82,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
       "vertical sync: auto (on at 30 frames a second, off above), 1 (on) or 0 (off)" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
-#ifdef __APPLE__
       "the graphics API: auto, metal, or vulkan" },
-#else
-      "the graphics API: auto (Vulkan) or vulkan" },
-#endif
     { k_section_display, "hd_text", "HALO3_HD_TEXT", k_kind_flag, 1, 0, 0, 0, "1",
       "1: use high-resolution fonts, menu logos, and map icons where available; 0: use the original assets" },
     { k_section_display, "draw_distance", "HALO3_DRAW_DISTANCE", k_kind_choice, 1, 0, 0, k_draw_distances, "2",
@@ -108,7 +100,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "language", "HALO3_LANGUAGE", k_kind_choice, 1, 0, 0, k_languages, "auto",
       "UI, subtitle and announcer language: auto (system locale, fallback English), en, fr, de, es, es-mx, it, pt, ja, ko, zh-tw" },
     { k_section_audio, "backend", "HALO3_AUDIO_BACKEND", k_kind_text, 0, 0, 0, 0, "auto",
-      "auto (the system's sound), null (no sound), pulse, alsa or pipe (Linux), wasapi or winmm (Windows)" },
+      "auto (the system's sound: Core Audio) or null (no sound)" },
     { k_section_audio, "microphone", "HALO3_MIC_DEVICE", k_kind_text, 1, 0, 0, 0, "off",
       "voice chat microphone: off (disabled), default (system default microphone), or a capture device name/ID" },
     { k_section_network, "lan", "HALO3_LAN", k_kind_flag, 0, 0, 0, 0, "1",
@@ -194,7 +186,7 @@ static struct {
     int active;             // a halo3.ini is in use: read at start-up, written by port_config_save
     int interactive;        // a player's launch (port_config.h)
     int portable;
-    int crlf;               // write line ends as CRLF (a new file on Windows, or a file that has them)
+    int crlf;               // write line ends as CRLF (a file that has them)
     unsigned long revision; // port_config_revision
     unsigned int language_revision; // port_config_language_revision
     char path[PORT_STORAGE_PATH];      // halo3.ini, "" when none is in use
@@ -1043,26 +1035,15 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
 }
 
 static port_display_mode g_display_mode;
-#ifdef __ANDROID__
-static char g_android_resolution[24] = "native";
-#endif
 
 int port_display_native_size(unsigned *width, unsigned *height)
 {
-#ifdef __ANDROID__
-    port_display_mode mode;
-    port_config_host_display_mode(&mode);
-    *width = mode.width > mode.height ? mode.width : mode.height;
-    *height = mode.width > mode.height ? mode.height : mode.width;
-#else
     *width = g_display_mode.width;
     *height = g_display_mode.height;
-#endif
     return *width && *height;
 }
 
 // Seed only the saved values. Launch overrides stay in g_config.launch and never leak into the INI.
-#ifndef __ANDROID__
 static void first_display_defaults(void)
 {
     port_display_mode mode = g_display_mode;
@@ -1084,17 +1065,14 @@ static void first_display_defaults(void)
     }
 }
 
-#endif
 
 static const char *load_or_create(void)
 {
     unsigned int size = 0;
     unsigned long error = port_host_read_file(g_config.path, g_file, sizeof(g_file), &size);
     if (error == CONFIG_ERROR_FILE_NOT_FOUND || error == CONFIG_ERROR_PATH_NOT_FOUND) {
-#ifndef __ANDROID__
         if (g_config.interactive)
             first_display_defaults();
-#endif
         bindings_from_preset();
         error = write_file(g_config.value, 1);
         if (error == CONFIG_ERROR_ALREADY_EXISTS) {
@@ -1147,12 +1125,10 @@ void port_config_init(void)
         exe_directory[0] = 0;
     if (!port_config_host_current_directory(current, sizeof(current)))
         current[0] = 0;
-#ifndef __ANDROID__
     if (exe_directory[0] != 0 && portable_folder(exe_directory))
         copy_string(g_config.root, PORT_STORAGE_PATH, exe_directory);
     else if (current[0] != 0 && portable_folder(current))
         copy_string(g_config.root, PORT_STORAGE_PATH, current);
-#endif
     g_config.portable = g_config.root[0] != 0;
     if (!g_config.portable && !port_host_user_data_directory(data_directory, sizeof(data_directory)))
         data_directory[0] = 0;
@@ -1176,10 +1152,7 @@ void port_config_init(void)
         parent_of(g_config.path, g_config.directory);
     if (!g_config.active) // no halo3.ini: a launch behaves as one did before it existed (System Link when asked for)
         copy_string(g_config.value[PORT_SETTING_LAN], PORT_CONFIG_VALUE, "0");
-#ifdef _WIN32
-    g_config.crlf = 1;
-#endif
-    // Linux's bounded monitor probe forks, so take the snapshot before starting game threads.
+    // Take the display snapshot before starting game threads.
     const char *window_option = port_config_host_getenv("HALO3_WINDOW");
     if (!prewarm_only && (g_config.interactive || (window_option && same(window_option, "1") &&
         !(headless && same(headless, "1")) && port_config_host_display()))) {
@@ -1190,20 +1163,6 @@ void port_config_init(void)
             g_display_mode.height = width;
         }
     }
-#ifdef __ANDROID__
-    // Mobile defaults keep Halo 3 locked at 60 FPS on phones without desktop-level overhead.
-    // Explicit halo3.ini and launch settings still take precedence.
-    copy_string(g_config.value[PORT_SETTING_DRAW_DISTANCE], PORT_CONFIG_VALUE, "1");
-    copy_string(g_config.value[PORT_SETTING_ANISOTROPY], PORT_CONFIG_VALUE, "0");
-    copy_string(g_config.value[PORT_SETTING_ANTIALIASING], PORT_CONFIG_VALUE, "off");
-    copy_string(g_config.value[PORT_SETTING_SHADOW_RES], PORT_CONFIG_VALUE, "512");
-    unsigned tier_width = port_resolution_tier_width(g_display_mode.width, g_display_mode.height, 720);
-    if (!set_other_than_1("HALO3_RES_SCALE") && port_resolution_supported(tier_width, 720)) {
-        number_text(tier_width, g_android_resolution);
-        copy_string(g_android_resolution + length_of(g_android_resolution), 5, "x720");
-        copy_string(g_config.value[PORT_SETTING_RESOLUTION], PORT_CONFIG_VALUE, g_android_resolution);
-    }
-#endif
     // 3. halo3.ini: read, or written with the defaults when it does not exist
     const char *state = "none";
     if (g_config.active && (!prewarm_only || port_config_host_file_exists(g_config.path)))
@@ -1330,13 +1289,6 @@ const char *port_config_default(int setting)
 {
     if (!valid(setting))
         return "";
-#ifdef __ANDROID__
-    if (setting == PORT_SETTING_RESOLUTION) return g_android_resolution;
-    if (setting == PORT_SETTING_DRAW_DISTANCE) return "1";
-    if (setting == PORT_SETTING_ANISOTROPY) return "0";
-    if (setting == PORT_SETTING_ANTIALIASING) return "off";
-    if (setting == PORT_SETTING_SHADOW_RES) return "512";
-#endif
     if (binding_setting(setting)) { // the preset's
         config_lock();
         const int preset = preset_now();
@@ -1911,8 +1863,8 @@ int PORT_MS_ABI port_hd_map_icon_read(const char *blf_path, void **out_data, uns
 
     // Search order:
     //   1. <HALO3_DATA>/hd_map_icons/<stem>.{jpg,png}        (user override)
-    //   2. <exe_dir>/hd_map_icons/<stem>.{jpg,png}           (Windows / portable / AppImage bin)
-    //   3. <exe_dir>/../share/halo3/hd_map_icons/<stem>...   (AppImage / Flatpak share)
+    //   2. <exe_dir>/hd_map_icons/<stem>.{jpg,png}           (portable)
+    //   3. <exe_dir>/../share/halo3/hd_map_icons/<stem>...   (installed share layout)
     const char *roots[3] = { data_dir, has_exe_dir ? exe_dir : 0, has_exe_dir ? exe_dir : 0 };
     const char *subdirs[3] = { "/hd_map_icons/", "/hd_map_icons/", "/../share/halo3/hd_map_icons/" };
     static const char *const k_exts[2] = { ".jpg", ".png" };

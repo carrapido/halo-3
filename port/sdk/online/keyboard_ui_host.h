@@ -1,7 +1,6 @@
 // port/sdk/online (host code): the dialog that stands in for the guide's virtual keyboard (XShowKeyboardUI,
-// keyboard_ui.cpp), one implementation per host: keyboard_ui_linux.c (Xlib, loaded at run time from libX11.so.6, on a
-// display connection of its own) and keyboard_ui_windows.c (user32.dll, loaded at run time). Each runs the dialog on a
-// host thread of its own, so the game's frames go on while the player types and the dialog never waits for the game.
+// keyboard_ui.cpp). The macOS host (runtime/guide_host_macos.c) shows no dialog of its own: the in-game keyboard
+// stands in, and HALO3_KBD_TEXT scripts the text.
 // Text is UTF-16 (the game's wchar_t), as unsigned short.
 #ifndef PORT_ONLINE_KEYBOARD_UI_HOST_H
 #define PORT_ONLINE_KEYBOARD_UI_HOST_H
@@ -31,8 +30,7 @@ struct keyboard_ui_host_request {
 };
 
 // Shows the dialog for `request` over the game window (port_window.h). Returns 1 when the dialog's thread runs:
-// request->done follows, once (a dialog whose windows cannot be made on that thread, which only Windows makes there,
-// closes cancelled). Returns 0 when this host cannot show one (no game window, no display, the window library or a
+// request->done follows, once . Returns 0 when this host cannot show one (no game window, no display, the window library or a
 // thread unavailable; a failure other than no game window is logged): done is not called.
 PORT_MS_ABI int keyboard_ui_host_show(keyboard_ui_host_request *request);
 

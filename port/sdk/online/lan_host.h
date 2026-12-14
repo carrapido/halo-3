@@ -1,5 +1,5 @@
 // port/sdk/online (host code): the few host services System Link needs (lan.c), one implementation per host:
-// lan_linux.c (POSIX sockets, pthreads) and lan_windows.c (Winsock 2 loaded at run time, Win32 threads).
+// lan_macos.c (POSIX sockets, pthreads).
 // Addresses and ports are numbers in host order (192.168.1.5 is 0xc0a80105), as the game sees them.
 #ifndef PORT_ONLINE_LAN_HOST_H
 #define PORT_ONLINE_LAN_HOST_H
@@ -27,8 +27,8 @@ typedef struct lan_host_interface {
     unsigned int broadcast; // the interface's directed broadcast address
 } lan_host_interface;
 
-// Loads the host's socket library (Windows) or resolves the host's socket functions (Linux: the game's Winsock
-// defines socket, bind, sendto, ... with the Xbox's meaning, so the host's are reached by dlsym). 0 on success.
+// Resolves the host's socket functions (the game's Winsock defines socket, bind, sendto, ... with the Xbox's meaning,
+// so the host's are reached by dlsym). 0 on success.
 int lan_host_startup(void);
 
 // A non-blocking UDP socket with SO_BROADCAST, bound to INADDR_ANY:port.

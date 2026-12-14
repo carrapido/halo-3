@@ -1,9 +1,5 @@
 // port/sdk/online (both hosts): game invites (invite.h): the lobby, lobby codes, invites received, accepting one.
-#ifdef _WIN32
-__declspec(dllimport) char *__cdecl getenv(const char *name);
-#else
 char *getenv(const char *name);
-#endif
 
 #include "../runtime/port_cpu.h"
 #include "invite.h"

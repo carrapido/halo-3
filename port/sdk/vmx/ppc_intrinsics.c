@@ -109,19 +109,10 @@ void *PORT_MS_ABI _blkmov(void *dst, const void *src, unsigned int size)
 }
 
 // Per-thread bank of 128 x 16-byte VMX registers for /QVMXReserve (__VMXGetReg / __VMXSetReg in Havok).
-#if defined(_WIN32)
-static __declspec(thread) unsigned char port_tls_vmx_regs[128 * 16 + 16];
-#elif defined(__ELF__) && !defined(__ANDROID__)
-__thread __attribute__((aligned(16), tls_model("initial-exec"))) unsigned char port_tls_vmx_regs[128 * 16];
-#else
 __thread __attribute__((aligned(16))) unsigned char port_tls_vmx_regs[128 * 16];
-#endif
 
 void *PORT_MS_ABI port_vmx_reg_bank(void)
 {
     __UINTPTR_TYPE__ addr = (__UINTPTR_TYPE__)port_tls_vmx_regs;
-#if defined(_WIN32)
-    addr = (addr + (__UINTPTR_TYPE__)15u) & ~(__UINTPTR_TYPE__)15u;
-#endif
     return (void *)addr;
 }

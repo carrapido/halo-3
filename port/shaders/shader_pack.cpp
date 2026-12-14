@@ -6,12 +6,7 @@
 
 #include "../data/data_crt.h"
 
-// halo3_gpu uses the host compiler flags, without the game and SDK defines.
-#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__) && !defined(HALO3_64BIT)
-#define HALO3_64BIT 1
-#endif
-
-#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(_WIN32)
+#if defined(__aarch64__)
 // z_inflate* live in halo3_sdk (Win64 ms_abi, LLP64 where uLong is 32-bit); match its z_stream layout and ABI.
 extern "C" {
 #define ZLIB_VERSION "1.1.4"

@@ -1,7 +1,7 @@
 // port/sdk/xam (both hosts): the console settings a title reads (XConfig): its language and its video mode.
 //
 // Language: the console's language is the host user's. The host names it by ISO 639 language and ISO 3166 region
-// (port_host_language, locale_linux.c / locale_windows.c); it maps to the Xbox's language codes, and a language the
+// (port_host_language, locale_macos.c); it maps to the Xbox's language codes, and a language the
 // Xbox does not have reads as English, the Xbox's own default.
 //
 // Video mode: 1280x720, progressive, widescreen, high definition, 60 Hz: the HD mode the game was made for. The port

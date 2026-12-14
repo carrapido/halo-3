@@ -10,11 +10,7 @@
 #define PORT_CRT_STDCALL
 #endif
 
-#ifdef _WIN32
-#define PORT_CRT_HELPER(name) __asm__("_" #name)
-#else
 #define PORT_CRT_HELPER(name) __asm__(#name)
-#endif
 
 // Shift-and-subtract: it must not use 64-bit division itself.
 static unsigned long long port_udivmod(unsigned long long dividend, unsigned long long divisor,
@@ -74,19 +70,3 @@ PORT_CRT_STDCALL long long port_allrem(long long dividend, long long divisor)
     return dividend < 0 ? (long long)(0 - remainder) : (long long)remainder;
 }
 
-#ifdef _WIN32
-// libgcc's names for the unsigned 64-bit helpers (cdecl), which MinGW's import library code calls (libmsvcrt.a's
-// _time64 shim): the same arithmetic.
-unsigned long long port_udivdi3(unsigned long long dividend, unsigned long long divisor) __asm__("___udivdi3");
-unsigned long long port_umoddi3(unsigned long long dividend, unsigned long long divisor) __asm__("___umoddi3");
-unsigned long long port_udivdi3(unsigned long long dividend, unsigned long long divisor)
-{
-    return port_udivmod(dividend, divisor, 0);
-}
-unsigned long long port_umoddi3(unsigned long long dividend, unsigned long long divisor)
-{
-    unsigned long long remainder;
-    port_udivmod(dividend, divisor, &remainder);
-    return remainder;
-}
-#endif

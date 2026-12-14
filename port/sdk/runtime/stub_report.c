@@ -7,11 +7,7 @@
 // such gap on the way; other stubs still stop. Results after a skipped call or datum are not meaningful.
 #include "port_runtime.h"
 
-#ifdef _WIN32
-__declspec(dllimport) char *__cdecl getenv(const char *name);
-#else
 char *getenv(const char *name);
-#endif
 
 #define PORT_REPORTED_CAPACITY 4096
 static const char *port_reported[PORT_REPORTED_CAPACITY];

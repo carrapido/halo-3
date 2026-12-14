@@ -9,10 +9,7 @@
 // small latency (ring PORT_AUDIO_RING_FRAMES plus the device buffer). With no device (none found, or
 // HALO3_AUDIO_BACKEND=null) a null sink drains the ring at the wall-clock rate, so the game's timing is unchanged.
 //
-// Backends, in order (HALO3_AUDIO_BACKEND forces one): Linux: PulseAudio / PipeWire-pulse through
-// libpulse-simple.so.0, ALSA through libasound.so.2 (both dlopened, 32-bit), then a pw-cat / pacat child process fed
-// through a pipe (no 32-bit library needed), then null. Windows: WASAPI shared-mode (event-driven, with mix-format
-// conversion fallback), then winmm waveOut (float, else 16-bit PCM), then null.
+// Backends, in order (HALO3_AUDIO_BACKEND forces one): Core Audio's HALOutput unit (audio_macos.c), then null.
 // HALO3_AUDIO_BACKEND=wav:PATH renders as fast as the engine can into a WAV file (tests); wavrt:PATH writes the WAV
 // at the wall-clock rate, like a device, with silence where the engine fell behind (captures of a run). Channels: stereo unless
 // HALO3_AUDIO_CHANNELS=6 asks the host for 5.1 (FL FR FC LFE BL BR, the Xbox order).
@@ -58,7 +55,7 @@ void *port_waves_load_library(const char *name);
 // The export of a module from port_waves_load_library by ordinal (a name pointer below 0x10000), or 0.
 void *port_waves_get_procedure(void *module, const char *name);
 
-// ---- host services the engine uses (audio_linux.c / audio_windows.c) ----
+// ---- host services the engine uses (audio_thread_macos.c) ----
 // Copies the value of an environment variable (truncated to capacity - 1); returns 0 if it is not set.
 int PORT_MS_ABI port_audio_getenv(const char *name, char *value, unsigned capacity);
 // Writes a line to the log (stderr).

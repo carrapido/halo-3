@@ -30,11 +30,7 @@
 // calling the request's completion when it ended; accepting an invite (XN_LIVE_INVITE_ACCEPTED, so after the guide's
 // XN_SYS_UI (0)); the trace; waking the window. Those that wait on the network, the clipboard or the disk (halo3.ini)
 // run on the guide's worker thread (see "the worker"), the rest on the thread that acted.
-#ifdef _WIN32
-__declspec(dllimport) char *__cdecl getenv(const char *name);
-#else
 char *getenv(const char *name);
-#endif
 
 #include "../runtime/port_cpu.h"
 #include "guide.h"
