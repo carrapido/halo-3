@@ -30,9 +30,9 @@ static port_setting_descriptor k_display_rows[] = {
       { "auto", "16:9", "16:10", "21:9" }, { "Auto (Display)", "16:9", "16:10", "21:9 (Ultrawide)" } },
     { PORT_SETTING_RESOLUTION, "Resolution", "The size the game renders at. Presets follow the chosen aspect ratio.",
       { "native" }, { "Original (1152x640)" } },
-    { PORT_SETTING_FPS_CAP, "FPS Cap", "Frames a second. Above 30 the frames between the game's ticks are blended.",
+    { PORT_SETTING_FPS_CAP, "FPS Cap", "Frames a second (default Uncapped). 30 is perfectly paced on 60 Hz displays. Above 30 the frames between the game's ticks are blended.",
       { "30", "60", "120", "144", "240", "0" }, { "30", "60", "120", "144", "240", "Uncapped" } },
-    { PORT_SETTING_VSYNC, "VSync", "Waits for the display's refresh. Auto: on at 30 FPS, off above.",
+    { PORT_SETTING_VSYNC, "VSync", "Waits for the display's refresh. Auto: on at 30 FPS and Uncapped, off above.",
       { "auto", "1", "0" }, { "Auto", "On", "Off" } },
 };
 

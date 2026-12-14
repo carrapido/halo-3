@@ -77,10 +77,12 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "1280x720, 1920x1080, 2560x1440, 3840x2160, ultrawide 2560x1080 or 3440x1440, ... (res_scale is then 1)" },
     { k_section_display, "res_scale", "HALO3_RES_SCALE", k_kind_number, 0, 1, 3, 0, "1",
       "with resolution = native: 1 (the game's own 1152x640), 2 (about 1440p) or 3 (about 4K)" },
-    { k_section_display, "fps_cap", "HALO3_FPS", k_kind_rate, 1, 30, 1000, 0, "60",
-      "frames a second: 30 (as on the console), 60, 120, 144, 240 (up to 1000), or 0 for no cap" },
+    { k_section_display, "fps_cap", "HALO3_FPS", k_kind_rate, 1, 30, 1000, 0, "0",
+      "frames a second: 0 (the default: unlocked, up to the display's refresh with vsync auto; a variable-refresh\n"
+      "display paces it), 30 (locked: every frame shown for exactly two refreshes of a 60 Hz display, the console's\n"
+      "cadence), 60, 120, 144, 240 (up to 1000; a cap that divides the refresh is locked to it)" },
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
-      "vertical sync: auto (on at 30 frames a second, off above), 1 (on) or 0 (off)" },
+      "vertical sync: auto (on unlocked (fps_cap 0) and at 30 frames a second, off at higher caps), 1 (on) or 0 (off)" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
       "the graphics API: auto or metal (native Metal is the only renderer)" },
     { k_section_display, "hd_text", "HALO3_HD_TEXT", k_kind_flag, 1, 0, 0, 0, "1",
@@ -1054,14 +1056,8 @@ static void first_display_defaults(void)
     // An explicit native render scale also requests the game's original frame.
     if (!set_other_than_1("HALO3_RES_SCALE"))
         normalize_string(PORT_SETTING_RESOLUTION, text, g_config.value[PORT_SETTING_RESOLUTION]);
-    if (mode.hz != 0) {
-        const config_setting *rate = &k_settings[PORT_SETTING_FPS_CAP];
-        unsigned long hz = mode.hz;
-        if (hz < rate->minimum) hz = rate->minimum;
-        if (hz > rate->maximum) hz = rate->maximum;
-        number_text(hz, text);
-        normalize_string(PORT_SETTING_FPS_CAP, text, g_config.value[PORT_SETTING_FPS_CAP]);
-    }
+    // fps_cap keeps its compiled default, 0 (unlocked): with vsync auto the display paces the frames, up to its refresh
+    // (any refresh rate, variable-refresh displays included). 30 (locked) and the other caps stay a player's choice.
 }
 
 
@@ -1214,7 +1210,7 @@ void port_config_init(void)
         v = g_config.locked[PORT_SETTING_WINDOW_MODE] ? g_config.launch[PORT_SETTING_WINDOW_MODE] : g_config.value[PORT_SETTING_WINDOW_MODE];
         __atomic_store_n(&g_config_cache.window_mode, same(v, "windowed") ? PORT_WINDOW_MODE_WINDOWED : same(v, "borderless") ? PORT_WINDOW_MODE_BORDERLESS : PORT_WINDOW_MODE_FULLSCREEN, __ATOMIC_RELAXED);
         v = g_config.locked[PORT_SETTING_FPS_CAP] ? g_config.launch[PORT_SETTING_FPS_CAP] : g_config.value[PORT_SETTING_FPS_CAP];
-        __atomic_store_n(&g_config_cache.fps_cap, number_of(v, length_of(v), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 60ul, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_config_cache.fps_cap, number_of(v, length_of(v), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 0ul, __ATOMIC_RELAXED);
         v = g_config.locked[PORT_SETTING_VSYNC] ? g_config.launch[PORT_SETTING_VSYNC] : g_config.value[PORT_SETTING_VSYNC];
         __atomic_store_n(&g_config_cache.vsync, same(v, "1") ? 1 : same(v, "0") ? 0 : -1, __ATOMIC_RELAXED);
         v = g_config.locked[PORT_SETTING_HD_TEXT] ? g_config.launch[PORT_SETTING_HD_TEXT] : g_config.value[PORT_SETTING_HD_TEXT];
@@ -1353,7 +1349,7 @@ int port_config_set(int setting, const char *value)
                 __atomic_store_n(&g_config_cache.window_mode, same(v, "windowed") ? PORT_WINDOW_MODE_WINDOWED : same(v, "borderless") ? PORT_WINDOW_MODE_BORDERLESS : PORT_WINDOW_MODE_FULLSCREEN, __ATOMIC_RELAXED);
                 break;
             case PORT_SETTING_FPS_CAP:
-                __atomic_store_n(&g_config_cache.fps_cap, number_of(v, length_of(v), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 60ul, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_config_cache.fps_cap, number_of(v, length_of(v), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 0ul, __ATOMIC_RELAXED);
                 break;
             case PORT_SETTING_VSYNC:
                 __atomic_store_n(&g_config_cache.vsync, same(v, "1") ? 1 : same(v, "0") ? 0 : -1, __ATOMIC_RELAXED);
@@ -1492,18 +1488,24 @@ unsigned long port_config_fps_cap(void)
     current(PORT_SETTING_FPS_CAP, value);
     config_unlock();
     unsigned long n;
-    return number_of(value, length_of(value), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 60;
+    return number_of(value, length_of(value), &n) && (n == 0 || (n >= 30 && n <= 1000)) ? n : 0;
 }
 
+// vsync auto resolves to on while the frame rate is unlocked (fps_cap 0): the display paces the frames, up to its
+// refresh, instead of the GPU racing ahead and tearing. Any other cap leaves auto (-1) to the renderer (on at 30).
 int port_config_vsync(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_config.initialized, __ATOMIC_ACQUIRE), 1))
-        return __atomic_load_n(&g_config_cache.vsync, __ATOMIC_RELAXED);
-    char value[PORT_CONFIG_VALUE];
-    config_lock();
-    current(PORT_SETTING_VSYNC, value);
-    config_unlock();
-    return same(value, "1") ? 1 : same(value, "0") ? 0 : -1;
+    int vsync;
+    if (__builtin_expect(__atomic_load_n(&g_config.initialized, __ATOMIC_ACQUIRE), 1)) {
+        vsync = __atomic_load_n(&g_config_cache.vsync, __ATOMIC_RELAXED);
+    } else {
+        char value[PORT_CONFIG_VALUE];
+        config_lock();
+        current(PORT_SETTING_VSYNC, value);
+        config_unlock();
+        vsync = same(value, "1") ? 1 : same(value, "0") ? 0 : -1;
+    }
+    return vsync < 0 && port_config_fps_cap() == 0 ? 1 : vsync;
 }
 
 static int flag_now(int setting, int fallback)

@@ -10,6 +10,54 @@ HALO3_METAL_CAPTURE_FRAME (in-game PPM captures only), scratch MSL archives in /
 Numbers marked (*) were taken under contention; A/B pairs inside one trace or one lockf-serialized batch are
 comparable to each other. From 22:30 all timed runs use `lockf /tmp/h3-gpu.lock`.
 
+## Benchmark (T14g): repeatable menu and gameplay runs
+
+Why a HEAD run once "reached gameplay by frame ~1100": not attract mode and not an autostart. With no input the game
+stays at the main menu (verified: focused run, frames 700-1300 all menu), whose background is a live 3D flyover of the
+Ark (GPU 26-38 ms). A real level only loads after a button press, and the game ignores all input, scripted too, while
+its window is unfocused (port/sdk/xam/xam.c zeroes the pad). The default user data (`~/Library/Application
+Support/Halo3`) also has a campaign save, so the first menu item there is "Resume solo game": one A press goes straight
+into Sierra 117. A fresh `HALO3_DATA` folder gives a fixed menu instead ("Start solo game" first). The T14f run most likely got
+one such press (not recorded); its "gameplay" may also have been the menu's 3D background.
+
+Repeatable gameplay: a fresh data folder plus a scripted pad (`HALO3_INPUT_SCRIPT`, ms after the first controller poll):
+main menu -> Custom Games -> Start Game = a 1-player Slayer on **Last Resort** (the lobby default), in play from
+~48 s (frame ~1450 at the 30 lock). The player stands at his spawn (spawns may differ between runs: compare
+distributions, not single frames).
+
+```bash
+D=$(mktemp -d)                                  # fresh profile: fixed menus, no saved campaign
+HALO3_DATA=$D HALO3_METAL_STATS=1 HALO3_METAL_STATS_FILE=/tmp/h3-game.csv \
+HALO3_INPUT_SCRIPT="34000:down,35000:down,36000:down,37500:space,43000:space" \
+  /Users/crpd/halo-3-OSX/h3run.sh build-pc/<dir>/halo3 150 /tmp/h3-game.log  # gameplay window: 55-145 s
+# menu: the same without HALO3_INPUT_SCRIPT, 125 s; menu window: 30-120 s
+# the 30 lock: add HALO3_FPS=30 (the default is unlocked, fps_cap 0)
+```
+
+The run is only valid while the screen is unlocked and awake and the game window is frontmost: keep the display on
+(`caffeinate -du`) and bring the window forward after it opens (click it, or `osascript -e 'tell application "System
+Events" to set frontmost of (first process whose unix id is <pid>) to true'`). The stats line then must not say
+`window unfocused`, and the CSV's `presented` column must be 1 (0 = never shown: locked screen or hidden window;
+no present intervals then). Window: frames whose elapsed time (sum of `cpu_ms`) falls in the window; histogram of
+`present_interval_ms` in refresh buckets (16.7 / 33.3 / 50 ms), avg fps, 1% low (mean of the worst 1% frame times),
+max, GPU ms p50/p90/p99/max.
+
+Results (build-pc/macos-opt-g = 50a7197 + T14g, display clock on, 2560x1600 render):
+
+| case | presents (33.3 / 16.7 / 50 ms) | avg fps | 1% low | max ms | GPU p50 / p99 / max ms | GPU > 33.3 ms |
+|---|---|---|---|---|---|---|
+| menu, 30 lock, screen unlocked (24 s) | 668 / 26 / 26 of 721 (92.7 % at 33.3) | 30.00 | 24.7 | 41.5 | 28.3 / 33.3 / 37.3 | 7 of 721 |
+| menu, 30 lock, screen LOCKED (90 s) | not shown | 28.31 | 22.6 | 84.9 | 39.9 / 45.2 / 47.6 | 2122 of 2548 |
+| menu, unlocked, screen LOCKED (90 s) | not shown | 27.77 | 21.4 | 48.8 | 43.3 / 52.1 / 55.4 | 2499 of 2499 |
+| gameplay, 30 lock, screen LOCKED (90 s) | not shown | 25.38 | 21.3 | 56.2 | 42.0 / 45.0 / 50.9 | 2284 of 2284 |
+| gameplay, unlocked, screen LOCKED (90 s) | not shown | 25.18 | 21.8 | 48.1 | 42.4 / 45.5 / 49.9 | 2266 of 2266 |
+
+The display slept and locked the screen during T14g: the LOCKED rows ran with the window never shown and not fullscreen
+(3360x1904 window pixels), and their GPU times are 10-15 ms higher than the same menu while it was shown. Rerun them
+with the screen unlocked. Even so, gameplay is GPU-bound above 33.3 ms: the 30 lock needs more GPU headroom first (S10).
+The 16.7 / 50 ms pairs at the menu follow GPU frames over 33.3 ms: the late frame is shown one refresh late and the next
+one catches up a refresh early (afterMinimumDuration does not hold it back).
+
 ## Baseline (b3cc659, menu, 2560x1600)
 
 | metric | value |
