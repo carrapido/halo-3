@@ -602,7 +602,7 @@ uint32_t run_kernel(MetalBackend &b, const char *name, uint32_t kernel, id<MTLTe
     if (encoder == nil)
         return 0;
     encode_kernel(encoder, pipeline, kernel, source, destination, extra, parameters, parameters_offset, width, height);
-    metal_end_encoders(b);
+    // The compute encoder stays open so back-to-back helper kernels share it; whatever opens the next encoder closes it.
     return 1;
 }
 
