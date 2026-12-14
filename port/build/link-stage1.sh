@@ -80,7 +80,7 @@ link() {
   "$macho_ld" -arch arm64 -platform_version macos "$minimum" "$sdk_version" -syslibroot "$sdk" \
     -pie -o "$output" -filelist "$objects" "$@" -lSystem -lobjc -lc++ -lz \
     -framework Cocoa -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreText \
-    -framework GameController -framework CoreHaptics -framework AudioUnit -framework AudioToolbox -framework CoreAudio
+    -framework GameController -framework CoreHaptics -framework AudioUnit -framework AudioToolbox -framework CoreAudio -framework Security
 }
 trial_flags=(--error-limit=0)
 

@@ -1,5 +1,5 @@
 // port/sdk/online (all hosts): one-shot release update check when arriving at Main Menu or Pregame Lobby.
-// Uses live_host.h TCP/TLS primitives (OpenSSL) and posts
+// Uses live_host.h TCP/TLS primitives (Secure Transport) and posts
 // the same bottom notification banner achievements use (guide_toast_post, GUIDE_TOAST_UPDATE).
 //
 // Zero polling: each arrival at Main Menu / Pregame Lobby (initial boot, or returning after leaving menus for a match)
