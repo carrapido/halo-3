@@ -330,8 +330,10 @@ file(GLOB halo3_gpu_sources CONFIGURE_DEPENDS "${HALO3_PORT}/shaders/*.cpp" "${H
 add_library(halo3_gpu OBJECT ${halo3_gpu_sources})
 set_target_properties(halo3_gpu PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 if(HALO3_PORT_TARGET STREQUAL "macos")
-  target_sources(halo3_gpu PRIVATE "${HALO3_PORT}/sdk/d3d/metal_backend.mm")
-  set_source_files_properties("${HALO3_PORT}/sdk/d3d/metal_backend.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  # The native Metal backend: metal_backend.mm with metal_resources/pipeline/commands/present.mm (metal_internal.h).
+  file(GLOB halo3_metal_sources CONFIGURE_DEPENDS "${HALO3_PORT}/sdk/d3d/metal_*.mm")
+  target_sources(halo3_gpu PRIVATE ${halo3_metal_sources})
+  set_source_files_properties(${halo3_metal_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 if(HALO3_PORT_ARCH MATCHES "^(x86_64|aarch64)$")
   target_compile_definitions(halo3_gpu PRIVATE HALO3_64BIT=1)
