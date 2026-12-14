@@ -3202,6 +3202,12 @@ void restore_color_snapshot(s_target_entry *target)
     if (!target || !target->snapshot_texture)
         return;
     s_gpu_image *snapshot = g_textures.items[target->snapshot_texture - 1u].image;
+    if (tracing()) {
+        char text[160];
+        snprintf(text, sizeof(text), "trace color snapshot restore %ux%u into %p\n", target->host_width,
+                 target->host_height, target->key);
+        port_write_error(text);
+    }
     gpu_cmd_copy_image(g_gpu, snapshot, 0, 0, target->host_width, target->host_height,
                        target->image, 0, 0, 0, 0, target->host_width, target->host_height);
     clear_pass_attachments();
@@ -7517,7 +7523,8 @@ uint32_t swapchain_fifo()
     } else {
         vsync = port_config_vsync();
     }
-    return vsync >= 0 ? (uint32_t)vsync : configured_frame_rate() == 30u ? 1u : 0u;
+    const uint32_t rate = configured_frame_rate();
+    return vsync >= 0 ? (uint32_t)vsync : (rate == 30u || rate == 0u) ? 1u : 0u;
 }
 
 // The CAMetalLayer scales the drawable to the window: the swapchain keeps the render size.
@@ -10738,6 +10745,75 @@ static bool resolve_promote_storage(s_texture_entry *entry)
     return true;
 }
 
+// A whole-surface color resolve without conversion hands the render target's image to the texture instead of copying
+// it (a full-resolution RGBA16 copy is 1-1.5 ms on an M1 at 2560x1600): the texture takes the RT's backing, the RT
+// keeps the texture's old image as its spare, and the reciprocal snapshot indices say the RT's pixels now live in the
+// texture. A later full clear of the RT discards the link; a load or a partial write copies the pixels back first
+// (restore_color_snapshot), which is the copy the resolve would have made, so no frame pays more than before. A second
+// resolve of the same unchanged RT into the same texture costs nothing. The texture's image is made once with the RT's
+// own description (attachment usage) so the two can trade places; the pixels are bit-identical to the copy's.
+// HALO3_RESOLVE_HANDOFF=0: always copy (A/B of the handoff).
+static bool handoff_color_snapshot(s_target_entry *source, s_texture_entry *entry)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("HALO3_RESOLVE_HANDOFF");
+        enabled = env != 0 && env[0] == '0' ? 0 : 1;
+    }
+    auto refuse = [&](const char *why) {
+        if (tracing()) {
+            char text[200];
+            snprintf(text, sizeof(text), "trace resolve handoff of %p refused: %s\n", source->key, why);
+            port_write_error(text);
+        }
+        return false;
+    };
+    if (!enabled || source->depth || source->msaa || source->back_buffer || source->shell_image)
+        return refuse("kind");
+    if (!has_logical_target(source) || !source->content)
+        return refuse("no logical target or contents");
+    if (source->color_exp_bias || source->pending_clear_flags || entry->cpu_read)
+        return refuse("bias, pending clear or CPU read");
+    if (g_present_resolve >= 0 || resolve_dumping() || source->image == 0 || entry->image == 0)
+        return refuse("dumping or no image");
+    if (target_host_format(entry->d3d_format, 0) != source->host_format)
+        return refuse("format");
+    if (logical_needs_sync(source))
+        return refuse("logical sync");
+    const uint32_t texture = uint32_t(entry - g_textures.items) + 1u;
+    if (source->snapshot_texture)
+        return source->snapshot_texture == texture ? true : refuse("lent to another texture");
+    s_gpu_image_desc rt = {}, current = {};
+    gpu_image_get_desc(g_gpu, source->image, &rt);
+    return_color_snapshot(entry); // its old target keeps the pixels we are about to replace
+    gpu_image_get_desc(g_gpu, entry->image, &current);
+    if (memcmp(&current, &rt, sizeof(rt)) != 0) {
+        if (current.format != rt.format || current.width != rt.width || current.height != rt.height ||
+            current.view_type != rt.view_type || current.mip_levels != 1 || current.array_layers != 1 ||
+            rt.mip_levels != 1 || rt.array_layers != 1 || (rt.usage & k_gpu_image_color_attachment) == 0 ||
+            (rt.usage & current.usage) != current.usage)
+            return refuse("image description");
+        s_gpu_image *swappable = gpu_image_create(g_gpu, &rt);
+        if (swappable == 0)
+            return refuse("image creation");
+        gpu_image_retire(g_gpu, entry->image); // draws already recorded may still sample it
+        entry->image = swappable;
+        resolve_state_changed();
+    }
+    materialize_pending_7e3_for_owner(source);
+    end_pass();
+    exchange_resolve_images(source, entry);
+    source->snapshot_texture = texture;
+    entry->snapshot_target = uint32_t(source - g_targets.items) + 1u;
+    clear_pass_attachments();
+    if (tracing()) {
+        char text[160];
+        snprintf(text, sizeof(text), "trace resolve handoff of %p to texture %u\n", source->key, texture);
+        port_write_error(text);
+    }
+    return true;
+}
+
 // A resolve's exponent bias (D3DRESOLVE_EXPONENTBIAS, a 6-bit signed field at bit 26 of the flags): the colors leave
 // EDRAM scaled by 2^bias. The source rectangle is scaled into a scratch image of the source's size and format, which the
 // resolve then copies from; NULL when it cannot be (the resolve copies unscaled, reported). `clamp`: the destination
@@ -11030,7 +11106,11 @@ void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const i
                     const int32_t bias = (int32_t)(((flags >> 26) ^ 0x20u) & 0x3fu) - 0x20;
                     float low = 0.0f, high = 1.0f;
                     const bool clamp = resolve_clamp_range(source->host_format, desc.d3d_format, &low, &high);
-                    bool direct_logical = false;
+                    const bool full_copy = !bias && !clamp && !fill && !dest_level && !dest_slice && !x0 && !y0 &&
+                        !dest_x && !dest_y && w == source->width && h == source->height && w == desc.width &&
+                        h == desc.height && hw == source->host_width && hh == source->host_height &&
+                        desc.dimension == k_xenos_dimension_2d && levels == 1 && layers == 1;
+                    bool direct_logical = full_copy && handoff_color_snapshot(source, entry);
                     if (!direct_logical && entry->snapshot_target)
                         restore_color_snapshot(&g_targets.items[entry->snapshot_target - 1u]);
                     if (!direct_logical && source->pending_clear_flags == 0 && bias == 0 && !clamp && fill == 0 &&

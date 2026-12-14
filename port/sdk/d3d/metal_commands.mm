@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #include "metal_bind.h"
 #include "../../shaders/xenos_spirv_abi.h"
+#include <atomic>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,8 @@
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+static int g_debug_label = -1; // HALO3_METAL_LABELS (see op_cmd_end_rendering)
 
 namespace {
 
@@ -359,6 +362,13 @@ id<MTLBlitCommandEncoder> blit_encoder(MetalBackend &b, MetalCommandState &c, id
         batch.reads[batch.read_count++] = src;
     if (dst != nullptr && !blit_listed(batch, batch.writes, batch.write_count, dst))
         batch.writes[batch.write_count++] = dst;
+    if (g_debug_label > 0 && [destination conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)destination;
+        NSString *item = [NSString stringWithFormat:@"[%lux%lu f%lu]", (unsigned long)t.width, (unsigned long)t.height,
+                                                    (unsigned long)t.pixelFormat];
+        encoder.label = encoder.label.length < 400 ? [(encoder.label ?: @"blit ") stringByAppendingString:item]
+                                                   : encoder.label;
+    }
     c.blits++;
     return encoder;
 }
@@ -647,8 +657,8 @@ void apply_viewport_scissor(MetalBackend &b, MetalCommandState &c, id<MTLRenderC
 }
 
 // HALO3_METAL_LABELS=1: each render encoder is labelled with its size, formats and draws ([vertex hash low 16 bits /
-// fragment hash, vertex or index count, instances]) for Metal System Trace / Instruments (profiling only).
-static int g_debug_label = -1;
+// fragment hash, vertex or index count, instances]) for Metal System Trace / Instruments (profiling only); blit encoders
+// list their destination textures. g_debug_label is declared above blit_encoder.
 static std::string g_debug_text;
 // The open rendering's encoder, made from MetalCommandState::pass when the rendering has none yet; nil outside a
 // rendering (also after a helper pass or copy ended it: metal_end_encoders clears MetalBackend::rendering).
@@ -665,6 +675,10 @@ id<MTLRenderCommandEncoder> render_encoder(MetalBackend &b, MetalCommandState &c
         return nil;
     }
     b.render_encoder = encoder;
+    if (g_debug_label > 0) // relabelled with its draws at op_cmd_end_rendering; kept when a helper or copy ends it
+        encoder.label = [NSString stringWithFormat:@"%ux%u c%u d%u (ended by a helper) %s", b.rendering_width,
+                                                   b.rendering_height, c.color_formats[0], c.depth_format,
+                                                   g_debug_text.substr(0, 200).c_str()];
     render_cache_reset(c, encoder, b.rendering_width, b.rendering_height);
     c.passes++;
     fence_wait_render(c, encoder);
@@ -1382,6 +1396,8 @@ bool prepare_draw(MetalBackend &b, MetalCommandState &c, id<MTLRenderCommandEnco
             metal_log(b, "metal: a draw without a graphics pipeline (skipped)");
         return false;
     }
+    // pairs with the release fence the async pipeline worker issues after filling in a skipped pipeline's state
+    std::atomic_thread_fence(std::memory_order_acquire);
     RenderCache &rc = c.render;
     if (rc.encoder != encoder) // an encoder this file did not open (cmd_begin_rendering makes them all)
         render_cache_reset(c, encoder, b.rendering_width, b.rendering_height);
