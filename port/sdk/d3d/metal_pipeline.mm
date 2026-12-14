@@ -1384,10 +1384,13 @@ id<MTLRenderPipelineState> build_render(MetalBackend &b, PsoJob &job)
             // the Xenos tessellator as the translated TES declares it (xenos_spirv translate.odin: Triangles,
             // SpacingFractionalEven, VertexOrderCw; Xenia: continuous / adaptive), one factor set a patch from the
             // factor kernel (metal_commands.mm), no control points (the shader fetches its corners by patch index).
-            // Metal and Vulkan share the upper-left domain origin, and this backend keeps D3D's winding (no y flip).
+            // Winding: SPIR-V's VertexOrderCw is clockwise in Vulkan's upper-left (y-down) domain; Metal measures its
+            // output winding the other way round (MoltenVK reverses it too), so the TES's Cw is Metal's
+            // CounterClockwise. With Clockwise the tessellated triangles came out mirrored against the pipeline's
+            // front face: the water's cull mode dropped every patch but the wave faces that flip (thin stripes).
             d.tessellationPartitionMode = MTLTessellationPartitionModeFractionalEven;
             d.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
-            d.tessellationOutputWindingOrder = MTLWindingClockwise;
+            d.tessellationOutputWindingOrder = MTLWindingCounterClockwise;
             d.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeNone;
             d.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
             d.tessellationFactorScaleEnabled = NO;
