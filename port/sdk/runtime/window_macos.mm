@@ -10,6 +10,9 @@ extern "C" {
 #include "port_runtime.h"
 #include "../input/port_input.h"
 #include "../xam/clipboard.h"
+#include "../xam/guide.h"
+#include "../xam/guide_host.h"
+#include "../xam/guide_ingame.h"
 int PORT_MS_ABI port_game_main(void);
 }
 
@@ -61,6 +64,92 @@ static bool focused = true;
 static bool closed;
 static bool modifiers[128];
 static bool fullscreen_entered; // the window has been fullscreen once (main thread)
+static bool guide_input;        // the in-game guide had the window's input at the last event (main thread)
+
+// While the in-game guide shows (guide_ingame.h), the window's keys and mouse go to it instead of the game, as the
+// X11 and Win32 hosts pass theirs: the game's keyboard-as-controller mapping sends nothing in the guide's context
+// (keyboard_mouse.c), so without this a keyboard could not act in the guide (Enter on a SIGN IN tile did nothing).
+// The guide's lock is taken by the guide's entries and by guide_ingame_input, so they run outside the window's input
+// lock (the game thread may hold the guide's while it reads input).
+static int guide_key_of(NSEvent *e, unsigned long *character);
+static bool guide_follow(void)
+{
+    const bool guide = guide_ingame_input() != 0;
+    if (guide != guide_input) {
+        guide_input = guide;
+        port_window_input_lock();
+        port_input_release_all();
+        port_window_input_unlock();
+    }
+    return guide;
+}
+
+// A window point (AppKit's, y up) for guide_ingame_pointer: y down, in a window of the content view's size.
+static void guide_pointer(NSWindow *w, NSEvent *e, int event, int button)
+{
+    NSRect bounds = w.contentView.bounds;
+    NSPoint p = [w.contentView convertPoint:e.locationInWindow fromView:nil];
+    guide_ingame_pointer(event, button, (int)p.x, (int)(NSMaxY(bounds) - p.y), (int)bounds.size.width,
+                         (int)bounds.size.height);
+}
+
+// Passes `e` to the in-game guide while it shows (outside the input lock). Returns whether the game must not also see
+// it: a press, a move or a wheel notch the guide took; releases still reach the game (a key held as the guide opened
+// is let go).
+static bool guide_route(NSWindow *w, NSEvent *e)
+{
+    if (!guide_follow()) return false;
+    switch (e.type) {
+    case NSEventTypeKeyDown: case NSEventTypeKeyUp: {
+        unsigned long character;
+        const int key = guide_key_of(e, &character);
+        const bool press = e.type == NSEventTypeKeyDown;
+        if (key >= 0)
+            guide_ingame_key_action(key, character, !press ? GUIDE_KEY_RELEASED :
+                                    e.isARepeat ? GUIDE_KEY_REPEATED : GUIDE_KEY_PRESSED);
+        return press;
+    }
+    case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+        guide_pointer(w, e, GUIDE_POINTER_PRESS, e.buttonNumber == 0 ? 1 : e.buttonNumber == 1 ? 3 : 2);
+        return true;
+    case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged:
+    case NSEventTypeOtherMouseDragged:
+        guide_pointer(w, e, GUIDE_POINTER_MOVE, 0);
+        return true;
+    case NSEventTypeScrollWheel: {
+        const int notch = (e.scrollingDeltaY > 0) - (e.scrollingDeltaY < 0);
+        if (notch) guide_pointer(w, e, GUIDE_POINTER_WHEEL, -notch);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+// A key event as guide_key's key (guide_host_navigation_key for Enter, Esc, the arrows, Tab...; the text typed for a
+// printable key, which the guide uses as A / LB / RB / Y outside a text field), -1 for one the guide does not use.
+static int guide_key_of(NSEvent *e, unsigned long *character)
+{
+    *character = 0;
+    const NSEventModifierFlags flags = e.modifierFlags;
+    const int code = port_window_key_code(e.keyCode, 0);
+    if (code == k_port_key_v && (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)))
+        return GUIDE_KEY_PASTE;
+    if (code == k_port_key_insert && (flags & NSEventModifierFlagShift))
+        return GUIDE_KEY_PASTE;
+    if (flags & NSEventModifierFlagCommand)
+        return -1; // Cmd shortcuts stay AppKit's
+    const int navigation = guide_host_navigation_key(code, (flags & NSEventModifierFlagShift) != 0);
+    if (navigation >= 0) return navigation;
+    NSString *typed = e.characters;
+    if (typed.length == 1) {
+        const unichar c = [typed characterAtIndex:0];
+        if (c >= 0x20 && c < 0x7f) {
+            *character = c;
+            return GUIDE_KEY_CHARACTER;
+        }
+    }
+    return -1;
+}
 
 @implementation H3Window
 - (void)windowDidResize:(NSNotification *)note
@@ -105,11 +194,13 @@ static bool fullscreen_entered; // the window has been fullscreen once (main thr
     memset(modifiers, 0, sizeof(modifiers));
     port_input_release_all();
     port_window_input_unlock();
+    guide_keys_released(); // the guide's held arrows stop repeating
 }
 - (void)sendEvent:(NSEvent *)e
 {
+    const bool guide_took = guide_route(self, e);
     port_window_input_lock();
-    switch (e.type) {
+    switch (guide_took ? NSEventTypeApplicationDefined : e.type) {
     case NSEventTypeFlagsChanged: {
         unsigned key = e.keyCode;
         if (key < 128) {
