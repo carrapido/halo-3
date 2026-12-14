@@ -455,9 +455,18 @@ if(HALO3_PORT_TARGET STREQUAL "macos")
     add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/halo3.metallib"
       COMMAND "${HALO3_PYTHON}" "${HALO3_PORT}/tools/metal/shaders.py" --output "${CMAKE_BINARY_DIR}/halo3.metallib"
       DEPENDS "${HALO3_PORT}/tools/metal/shaders.py" "${HALO3_PORT}/sdk/d3d/metal_rect.metal" VERBATIM)
+    # "Halo 3.app": the Cocoa launcher (first-run setup from the user's disc), halo3 and the disc tools; and its DMG.
+    set(HALO3_TOOLS_DIR "" CACHE PATH "Prebuilt xiso/xex2pe/shaderpack for the macOS app (empty: build with Odin)")
     add_custom_target(halo3_app
-      COMMAND bash "${HALO3_PORT}/packaging/macos/package.sh" "${CMAKE_BINARY_DIR}"
-      DEPENDS halo3 "${CMAKE_BINARY_DIR}/halo3.metallib" VERBATIM)
+      COMMAND "${CMAKE_COMMAND}" -E env "HALO3_TOOLS_DIR=${HALO3_TOOLS_DIR}"
+        bash "${HALO3_PORT}/packaging/macos/package.sh" "${CMAKE_BINARY_DIR}"
+      DEPENDS halo3 "${CMAKE_BINARY_DIR}/halo3.metallib" USES_TERMINAL VERBATIM)
+    add_custom_target(halo3_dmg
+      COMMAND bash "${HALO3_PORT}/packaging/macos/make-dmg.sh" "${CMAKE_BINARY_DIR}/Halo 3.app"
+        "${CMAKE_BINARY_DIR}/Halo3-macOS-arm64.dmg"
+      BYPRODUCTS "${CMAKE_BINARY_DIR}/Halo3-macOS-arm64.dmg" "${CMAKE_BINARY_DIR}/Halo3-macOS-arm64.dmg.sha256"
+      DEPENDS halo3_app USES_TERMINAL VERBATIM
+      COMMENT "Packaging the macOS Apple Silicon DMG")
   endif()
   return()
 endif()
