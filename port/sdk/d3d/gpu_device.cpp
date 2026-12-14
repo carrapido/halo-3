@@ -8008,7 +8008,8 @@ bool shell_pixel_coordinates(s_shader_entry &entry, const s_shader_pack_xenos &p
 // Skip their modules during eager loading too, before they reach the backend.
 static bool preload_source_module(s_shader_pack *pack, uint32_t module)
 {
-    // Metal has neither stage: its library holds no such modules, and their draws take the fallbacks.
+    // Metal has no geometry stage (rect lists take the fallbacks); its tessellation runs the TES as a post-tessellation
+    // vertex function with a backend factor kernel in place of the control helper (metal_commands.mm).
     if (!g_gpu->caps.tessellation || !g_gpu->caps.geometry) {
         size_t bytes = 0;
         const uint32_t *code = shader_pack_module_code(pack, module, &bytes);
