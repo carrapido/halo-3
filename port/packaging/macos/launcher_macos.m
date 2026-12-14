@@ -17,6 +17,9 @@
 //   Halo3Launcher [game args...]                  launch (setup window when needed; hold Option to re-run setup)
 //   Halo3Launcher --setup-only <iso-or-dir> [--data <dir>]   headless setup, exit status 0 on success
 //   Halo3Launcher --print-launch [--data <dir>]  print the game command/environment instead of launching
+//   Halo3Launcher --validate-disc <path>         (test) print iso|folder <resolved path> or invalid <reason>
+// The disc can also be dropped on the setup window or on the app icon (Dock / Finder "Open With";
+// CFBundleDocumentTypes in Info.plist -> application:openURLs:). Every path goes through ValidateDiscInput().
 // HALO3_TOOLS_DIR overrides where xiso, xex2pe and shaderpack are found (default: Contents/MacOS);
 // HALO3_METAL_TOOLS_DIR overrides where spirv-cross is found (default: the tools directory).
 // The game receives the MSL archive path in HALO3_METAL_MSL_ARCHIVE. (No setup-time Metal shader cache warm-up: the
@@ -100,6 +103,38 @@ static NSString *NormalizeDiscDir(NSString *path) {
 
 static BOOL IsIsoPath(NSString *path) {
     return [[path pathExtension] caseInsensitiveCompare:@"iso"] == NSOrderedSame && FileExists(path);
+}
+
+typedef NS_ENUM(NSInteger, DiscInputKind) { DiscInputInvalid, DiscInputIso, DiscInputFolder };
+
+// The one validation of a user-chosen disc source (open panel, window drop, app icon, --validate-disc):
+// an .iso file (any case), or a disc folder / its maps/ subfolder. *resolved is the path to set up from (the
+// ISO, or the disc folder); *reason says why an input is invalid.
+static DiscInputKind ValidateDiscInput(NSString *path, NSString **resolved, NSString **reason) {
+    NSString *std = path.length ? [path stringByStandardizingPath] : nil;
+    BOOL dir = NO;
+    if (!std.length || ![[NSFileManager defaultManager] fileExistsAtPath:std isDirectory:&dir]) {
+        if (reason) *reason = @"no such file or folder";
+        return DiscInputInvalid;
+    }
+    if (!dir) {
+        if (IsIsoPath(std)) {
+            if (resolved) *resolved = std;
+            return DiscInputIso;
+        }
+        if (reason) *reason = @"not an .iso file";
+        return DiscInputInvalid;
+    }
+    NSString *disc = NormalizeDiscDir(std);
+    if (disc) {
+        if (resolved) *resolved = disc;
+        return DiscInputFolder;
+    }
+    if (reason)
+        *reason = FileExists([std stringByAppendingPathComponent:@"default.xex"])
+                      ? @"folder has default.xex but no maps/mainmenu.map"
+                      : @"folder does not contain default.xex and maps/mainmenu.map (nor does its parent as maps/)";
+    return DiscInputInvalid;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -229,6 +264,12 @@ static NSError *SetupError(NSString *title, NSString *detail) {
                                code:1
                            userInfo:@{ NSLocalizedDescriptionKey : title,
                                        NSLocalizedRecoverySuggestionErrorKey : detail ?: @"" }];
+}
+
+// The alert shown for every rejected disc source (open panel, window drop, app icon).
+static NSError *InvalidDiscError(void) {
+    return SetupError(@"Invalid Halo 3 Disc", @"Select a Halo 3 .iso file, or an extracted disc folder that "
+                                              @"contains default.xex and maps/mainmenu.map.");
 }
 
 static NSString *ToolPath(NSString *name) { return [ToolsDir() stringByAppendingPathComponent:name]; }
@@ -717,8 +758,80 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
 // ---------------------------------------------------------------------------------------------
 // UI
 
-@interface LauncherDelegate : NSObject <NSApplicationDelegate, NSOpenSavePanelDelegate, NSWindowDelegate>
+@protocol DiscDropTarget
+- (BOOL)canAcceptDiscDrop;
+- (void)openDiscURLs:(NSArray<NSURL *> *)urls fromAppIcon:(BOOL)fromAppIcon;
+@end
+
+static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
+    return [info.draggingPasteboard readObjectsForClasses:@[ [NSURL class] ]
+                                                  options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }]
+               ?: @[];
+}
+
+// The setup window's content view: a file-URL drop target that highlights while a valid disc is dragged over it.
+@interface DiscDropView : NSView
+@property(weak) id<DiscDropTarget> target;
+@property(nonatomic) BOOL highlighted;
+@end
+
+@implementation DiscDropView
+
+- (void)setHighlighted:(BOOL)highlighted {
+    if (_highlighted == highlighted) return;
+    _highlighted = highlighted;
+    self.needsDisplay = YES;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSArray<NSURL *> *urls = DraggedFileURLs(sender);
+    if (!urls.count || ![self.target canAcceptDiscDrop]) {
+        self.highlighted = NO;
+        return NSDragOperationNone;
+    }
+    // Invalid items are still accepted so the drop explains why (the same alert as the open panel).
+    self.highlighted = urls.count == 1 && ValidateDiscInput(urls[0].path, NULL, NULL) != DiscInputInvalid;
+    return NSDragOperationCopy;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return [self.target canAcceptDiscDrop] ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender { self.highlighted = NO; }
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender { return [self.target canAcceptDiscDrop]; }
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.highlighted = NO;
+    NSArray<NSURL *> *urls = DraggedFileURLs(sender);
+    if (!urls.count) return NO;
+    // Let the drag session finish before a sheet (alert) can appear.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self.target openDiscURLs:urls fromAppIcon:NO]; });
+    return YES;
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender { self.highlighted = NO; }
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    if (!self.highlighted) return;
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 3, 3) xRadius:8 yRadius:8];
+    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.10] setFill];
+    [path fill];
+    path.lineWidth = 3;
+    [[NSColor controlAccentColor] setStroke];
+    [path stroke];
+}
+
+@end
+
+@interface LauncherDelegate : NSObject <NSApplicationDelegate, NSOpenSavePanelDelegate, NSWindowDelegate, DiscDropTarget>
 @property(strong) NSArray<NSString *> *gameArgs;
+@property BOOL autoLaunch;                       // launch the game at startup when setup is ready (no Option key)
+@property BOOL launched;                         // applicationDidFinishLaunching ran
+@property BOOL documentDelivered;                // the app was opened with a disc (app icon / Open With)
+@property(strong) NSMutableArray<NSURL *> *pendingURLs;   // documents delivered before launch finished
 @property(strong) NSWindow *window;
 @property(strong) NSTextField *status;
 @property(strong) NSProgressIndicator *bar;
@@ -760,6 +873,10 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
     self.window.title = @"Halo 3 Setup";
     self.window.delegate = self;
     self.window.releasedWhenClosed = NO;
+    DiscDropView *drop = [[DiscDropView alloc] initWithFrame:NSMakeRect(0, 0, 560, 330)];
+    drop.target = self;
+    [drop registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+    self.window.contentView = drop;
     [self label:@"Halo 3 — First-Time Setup" frame:NSMakeRect(20, 285, 520, 26)
            font:[NSFont boldSystemFontOfSize:18]];
     NSTextField *info = [self label:@"Select your Halo 3 Xbox 360 ISO or an extracted disc folder (with default.xex). "
@@ -776,15 +893,18 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
     self.bar.maxValue = 1;
     [self.window.contentView addSubview:self.bar];
 
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 60, 520, 124)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 72, 520, 112)];
     scroll.hasVerticalScroller = YES;
     scroll.borderType = NSBezelBorder;
-    self.log = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 520, 124)];
+    self.log = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 520, 112)];
     self.log.editable = NO;
     self.log.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
     self.log.autoresizingMask = NSViewWidthSizable;
     scroll.documentView = self.log;
     [self.window.contentView addSubview:scroll];
+    NSTextField *hint = [self label:@"or drag your Halo 3 ISO or disc folder here" frame:NSMakeRect(20, 52, 520, 16)
+                               font:[NSFont systemFontOfSize:11]];
+    hint.textColor = [NSColor secondaryLabelColor];
 
     self.chooseButton = [NSButton buttonWithTitle:@"Select Halo 3 ISO or Disc Folder…" target:self
                                            action:@selector(chooseDisc:)];
@@ -806,11 +926,74 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
                                                            : @"Setup required.");
 }
 
-- (void)applicationDidFinishLaunching:(NSNotification *)note {
-    [self buildMenu];
-    [self buildWindow];
+- (void)showWindow {
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    [self buildMenu];
+    [self buildWindow];
+}
+
+// Documents (app icon drop, Finder "Open With") arrive between will- and didFinishLaunching, so the auto-launch
+// decision is made here: a delivered disc wins over launching the game.
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    self.launched = YES;
+    if (self.pendingURLs.count) {
+        NSArray<NSURL *> *urls = [self.pendingURLs copy];
+        self.pendingURLs = nil;
+        [self showWindow];
+        [self openDiscURLs:urls fromAppIcon:YES];
+        return;
+    }
+    if (!self.documentDelivered && self.autoLaunch && ReadyDiscPath()) {
+        [self play:nil];   // execs the game; on failure it shows the window with the error
+        return;
+    }
+    [self showWindow];
+}
+
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    self.documentDelivered = YES;
+    if (!self.launched) {
+        if (!self.pendingURLs) self.pendingURLs = [NSMutableArray array];
+        [self.pendingURLs addObjectsFromArray:urls];
+        return;
+    }
+    [self openDiscURLs:urls fromAppIcon:YES];
+}
+
+- (BOOL)canAcceptDiscDrop { return !self.busy && !self.window.attachedSheet; }
+
+// A disc dropped on the window or the app icon: validate, then run setup (the same flow as the open panel).
+// From the app icon, an existing valid setup is only replaced after confirmation.
+- (void)openDiscURLs:(NSArray<NSURL *> *)urls fromAppIcon:(BOOL)fromAppIcon {
+    if (![self canAcceptDiscDrop]) {   // setup running (or an alert/panel is open): ignore
+        NSBeep();
+        return;
+    }
+    if (fromAppIcon) [self showWindow];
+    NSString *resolved = nil;
+    if (urls.count != 1 || !urls[0].isFileURL ||
+        ValidateDiscInput(urls[0].path, &resolved, NULL) == DiscInputInvalid) {
+        [self showError:InvalidDiscError()];
+        return;
+    }
+    if (!fromAppIcon || !ReadyDiscPath()) {
+        [self runSetup:resolved];
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Use this disc and run setup again?";
+    alert.informativeText = [NSString stringWithFormat:@"Halo 3 is already set up. Setup will run again from:\n%@",
+                                                       resolved];
+    [alert addButtonWithTitle:@"Run Setup"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      if (response == NSAlertFirstButtonReturn && !self.busy) [self runSetup:resolved];
+                  }];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
@@ -836,11 +1019,9 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
     [panel beginSheetModalForWindow:self.window
                   completionHandler:^(NSModalResponse response) {
                       if (response != NSModalResponseOK || !panel.URL) return;
-                      NSString *path = panel.URL.path;
-                      if (!IsIsoPath(path) && !NormalizeDiscDir(path)) {
-                          [self showError:SetupError(@"Invalid Halo 3 Disc",
-                                                     @"Select a Halo 3 .iso file, or an extracted disc folder that "
-                                                     @"contains default.xex and maps/mainmenu.map.")];
+                      NSString *path = nil;
+                      if (ValidateDiscInput(panel.URL.path, &path, NULL) == DiscInputInvalid) {
+                          [self showError:InvalidDiscError()];
                           return;
                       }
                       [self runSetup:path];
@@ -919,14 +1100,15 @@ static NSString *ExecGame(NSArray<NSString *> *argv) {
 static int Usage(void) {
     fprintf(stderr, "usage: Halo3Launcher [game args...]\n"
                     "       Halo3Launcher --setup-only <iso-or-disc-dir> [--data <dir>]\n"
-                    "       Halo3Launcher --print-launch [--data <dir>] [game args...]\n");
+                    "       Halo3Launcher --print-launch [--data <dir>] [game args...]\n"
+                    "       Halo3Launcher --validate-disc <iso-or-disc-dir>\n");
     return 2;
 }
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *all = [NSProcessInfo processInfo].arguments;
-        NSString *setupInput = nil;
+        NSString *setupInput = nil, *validateInput = nil;
         BOOL setupOnly = NO, printLaunch = NO;
         NSMutableArray<NSString *> *gameArgs = [NSMutableArray array];
         g_dataDir = DefaultDataDir();
@@ -942,9 +1124,23 @@ int main(int argc, const char *argv[]) {
                 g_dataOverride = YES;
             } else if ([arg isEqualToString:@"--print-launch"]) {
                 printLaunch = YES;
+            } else if ([arg isEqualToString:@"--validate-disc"]) {
+                if (++i >= all.count) return Usage();
+                validateInput = all[i];
             } else {
                 [gameArgs addObject:arg];
             }
+        }
+
+        if (validateInput) {   // test hook for the drop / app-icon validation (no setup, no launch)
+            NSString *resolved = nil, *reason = nil;
+            DiscInputKind kind = ValidateDiscInput(validateInput, &resolved, &reason);
+            if (kind == DiscInputInvalid) {
+                printf("invalid %s\n", reason.UTF8String);
+                return 1;
+            }
+            printf("%s %s\n", kind == DiscInputIso ? "iso" : "folder", resolved.fileSystemRepresentation);
+            return 0;
         }
 
         if (setupOnly) {
@@ -974,16 +1170,15 @@ int main(int argc, const char *argv[]) {
             printf("exec %s\n", [cmd componentsJoinedByString:@" "].UTF8String);
             return 0;
         }
-        if (disc) {
-            NSString *failure = ExecGame(PrepareLaunch(disc, gameArgs));
-            fprintf(stderr, "Halo3Launcher: could not start the game: %s\n", failure.UTF8String);
-            // Fall through to the setup window so the user sees the problem.
-        }
-
+        // The game is launched from applicationDidFinishLaunching (not here) so a disc dropped on the app icon,
+        // delivered by application:openURLs: during launch, is handled instead of auto-launching the game.
+        // Launcher/game arguments (e.g. --data <dir>) are not documents to open.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{ @"NSTreatUnknownArgumentsAsOpen" : @"NO" }];
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         LauncherDelegate *delegate = [LauncherDelegate new];
         delegate.gameArgs = gameArgs;
+        delegate.autoLaunch = disc != nil;
         NSApp.delegate = delegate;
         [NSApp run];
         (void)argc;

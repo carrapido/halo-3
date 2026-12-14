@@ -14,7 +14,8 @@ die() { echo "package.sh: $*" >&2; exit 1; }
 for input in halo3 halo3.metallib; do
   [[ -s "$build/$input" ]] || die "missing $build/$input"
 done
-if [[ ! -s "$build/Halo3Launcher" ]]; then
+# (Re)build the launcher when it is missing or older than its source, so a stale build-dir binary is never packaged.
+if [[ ! -s "$build/Halo3Launcher" || "$here/launcher_macos.m" -nt "$build/Halo3Launcher" ]]; then
   [[ -f "$here/build-launcher.sh" ]] || die "missing $build/Halo3Launcher and $here/build-launcher.sh"
   bash "$here/build-launcher.sh" "$build"
   [[ -s "$build/Halo3Launcher" ]] || die "build-launcher.sh did not produce $build/Halo3Launcher"
