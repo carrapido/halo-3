@@ -33,13 +33,13 @@ Interfaces between units:
 - T3 [S2] Fix macOS compile errors so `halo3` links — inline — commit cceafab — done (Mach-O binary links, starts, reaches renderer selection)
 - T4 [S2] ~~Vulkan on MoltenVK~~ — dropped by S7 (worker cancelled before any edit)
 - T8 [S7] Native Metal backend = fill all 113 ops of s_gpu_backend_ops (port/sdk/d3d/gpu_backend.h:627-802); vulkan_device.cpp is API-neutral and stays. Metal runs ABI 5 Xenos packs only (ABI 6 is Vulkan-only), caps.shader_module_format = SPIR-V (pack check), modules resolved as `h3_module_<hash64>` in a metallib. Shared private header `port/sdk/d3d/metal_internal.h` (owned by T8a) defines the backend struct and resource structs every Metal file uses.
-  - T8a core + resources: metal_internal.h, metal_backend.mm (create/caps/ops table/backend ops/frames), metal_resources.mm (buffers, images, views, samplers, 67-format map, render targets) — worker — commit
+  - T8a core + resources: metal_internal.h, metal_backend.mm (create/caps/ops table/backend ops/frames), metal_resources.mm (buffers, images, views, samplers, 67-format map, render targets) — worker — commit (see git log) — done (builds; --metal-smoke 59.9 fps, gpu 0.75 ms; game stops at NULL xenos_layout → T8b)
   - T8b shaders + pipelines: metal_pipeline.mm — worker (after T8a) — commit
   - T8c bind groups + commands + occlusion: metal_commands.mm — worker (after T8a) — commit
   - T8d helper compute passes + presentation/blit: metal_present.mm — worker (after T8a) — commit
   - T8e frontend: gate Vulkan-only `caps.kind` paths and prewarm in vulkan_device.cpp, gpu_backend.cpp ordering/gather_depth for Metal — worker — commit db2a2a0 — done (ABI5-only pack on Metal, prewarm off, CPU rect-list expansion; tess water skipped, point lists need caps.point_sprites=1)
 - T10 [S8] Inventory of every non-macOS file/branch/reference — explore — no commit
-- T11 [S8] Remove non-macOS build system, toolchains, container, packaging, launchers, tools-only-for-other-OS, docs (README) — worker (after T8a releases CMakeLists.txt) — commit
+- T11 [S8] Remove non-macOS build system, toolchains, container, packaging, launchers, tools-only-for-other-OS, docs (README) — worker (after T8a releases CMakeLists.txt) — commit 2bee0cc — done (CMakeLists non-macOS branches moved to T12; leftover comments in launcher_macos.m, test_hooks_noop.cpp, stubgen main.odin)
 - T12 [S8] Runtime/SDK: delete *_windows/*_android/*_linux not used by macOS; rename used *_linux → *_macos; strip non-Apple #if branches in port/ — worker — commit
 - T13 [S8,S7] Delete Vulkan backend, rename vulkan_device.cpp → gpu_device.cpp — worker (after Metal draws) — commit
 - T14 [S9] Performance: frame-time instrumentation (fps/frame-time overlay or log), measure on this MacBook Air M1 at 2560x1600 (first-boot default picked 3360x2100 — fix to the panel's native pixels), pipeline/MTLBinaryArchive warm cache built at setup, upload/argument-buffer reuse, profile with Metal System Trace; iterate until 60 fps — workers + verify — commits
