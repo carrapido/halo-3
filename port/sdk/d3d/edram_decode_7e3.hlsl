@@ -6,9 +6,8 @@
 // Decodes the 10-bit codeword back into linear float for the R16G16B16A16_SFLOAT target (bit-exact inverse of
 // edram_7e3.hlsl for all 1024 codewords).
 //
-// Built into edram_decode_7e3_spirv.h (do not edit that file by hand):
+// Built into halo3.metallib by port/tools/metal/shaders.py (SPIR-V, then MSL through SPIRV-Cross):
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/edram_decode_7e3.hlsl -Fo <out>.spv
-//   od -An -tx4 -v <out>.spv  (one 0x...u word per entry)
 
 #include "helper_binding.hlsli"
 

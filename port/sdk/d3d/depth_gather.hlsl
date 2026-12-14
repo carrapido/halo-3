@@ -1,5 +1,5 @@
 // dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 depth_gather.hlsl -Fo depth_gather.spv
-// od -An -tx4 -v depth_gather.spv (one 0x...u word per entry in depth_gather_spirv.h).
+// (port/tools/metal/shaders.py builds it into halo3.metallib.)
 
 [[vk::binding(0, 0)]] Texture2D<float> depth;
 [[vk::binding(1, 0)]] Texture2D<uint> stencil;

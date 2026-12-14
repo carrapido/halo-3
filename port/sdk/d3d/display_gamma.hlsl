@@ -16,13 +16,10 @@
 // Output: [0, 1] for an R8G8B8A8_UNORM display image (presented to a UNORM swapchain as it is: the gamma is already
 // in the values).
 //
-// Built into display_gamma_spirv.h (do not edit that file by hand):
+// Built into halo3.metallib by port/tools/metal/shaders.py (SPIR-V, then MSL through SPIRV-Cross):
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/display_gamma.hlsl -Fo <out>.spv
 //   spirv-opt --target-env=vulkan1.3 -O <out>.spv -o <optimized>.spv
 //   spirv-val --target-env vulkan1.3 <optimized>.spv
-//   od -An -tx4 -v <optimized>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/display_gamma.hlsl -Fo <out>.dxil
 
 #include "helper_binding.hlsli"
 

@@ -1,6 +1,6 @@
 // Halo 3 macOS launcher: the bundle's CFBundleExecutable.
 //
-// Mirrors the Linux Easy Setup flow (port/packaging/launcher_linux.c): turn the user's retail
+// Easy Setup: turn the user's retail
 // Halo 3 ISO (or an extracted disc folder) into the managed files in
 // ~/Library/Application Support/Halo3, then exec Contents/MacOS/halo3.
 //
@@ -33,7 +33,7 @@
 
 extern char **environ;
 
-static NSString *const kSetupVersion = @"1";   // launcher_prepare.h SETUP_VERSION
+static NSString *const kSetupVersion = @"1";   // the managed data's setup.ready version
 static NSString *const kXenosAbi = @"5";       // port/shaders/xenos_spirv_abi.h XE_ABI_VERSION
 static NSString *const kErrorDomain = @"Halo3Launcher";
 
@@ -79,13 +79,13 @@ static unsigned long long FileSize(NSString *path) {
     return attrs ? [attrs fileSize] : 0;
 }
 
-// launcher_linux.c is_valid_disc_dir: default.xex and maps/mainmenu.map.
+// A disc folder holds default.xex and maps/mainmenu.map.
 static BOOL IsValidDiscDir(NSString *dir) {
     return dir.length && DirExists(dir) && FileExists([dir stringByAppendingPathComponent:@"default.xex"]) &&
            FileExists([dir stringByAppendingPathComponent:@"maps/mainmenu.map"]);
 }
 
-// A disc folder, or its maps/ subfolder (launcher_linux.c normalize_disc_dir). nil when invalid.
+// A disc folder, or its maps/ subfolder. nil when invalid.
 static NSString *NormalizeDiscDir(NSString *path) {
     NSString *dir = [path stringByStandardizingPath];
     if (IsValidDiscDir(dir)) return dir;
@@ -670,7 +670,7 @@ static NSArray<NSString *> *PrepareLaunch(NSString *disc, NSArray<NSString *> *g
     setenv("HALO3_DISC", disc.fileSystemRepresentation, 1);
     if (g_dataOverride) setenv("HALO3_DATA", g_dataDir.fileSystemRepresentation, 1);
     else unsetenv("HALO3_DATA");
-    // macOS uses only the native Metal renderer: no Vulkan loader, no MoltenVK, no fallback.
+    // The native Metal renderer only, with no fallback.
     setenv("HALO3_RENDERER", "metal", 0);
     setenv("HALO3_RENDERER_FALLBACK", "0", 1);
     setenv("HALO3_METAL_MSL_ARCHIVE", MslArchivePath().fileSystemRepresentation, 1);

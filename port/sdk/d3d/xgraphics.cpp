@@ -7,7 +7,7 @@
 #include <string.h>
 #include "d3d_port_buffer.h"
 #include "d3d_port_texture.h"
-#include "vulkan_device.h"
+#include "gpu_device.h"
 
 namespace {
 
@@ -473,7 +473,7 @@ UINT WINAPI XGSetSurfaceHeader(UINT Width, UINT Height, D3DFORMAT Format, D3DMUL
         // RB_SURFACE_INFO as the retail XGSetSurfaceHeader (0x825a4758) writes it: the pitch in pixels, whole EDRAM
         // tiles wide (80 fragments: 80 pixels, 40 with 4x multisampling, whose pixels are 2x2 fragments), the sample
         // count, and the hierarchical Z pitch (32 pixels, 16 with 4x). The renderer reads the sample count to know how
-        // a multisampled view's pixels lie over another surface's EDRAM (vulkan_device.cpp edram_sync_owner).
+        // a multisampled view's pixels lie over another surface's EDRAM (gpu_device.cpp edram_sync_owner).
         const UINT tile_width = MultiSampleType == D3DMULTISAMPLE_4_SAMPLES ? 40u : 80u;
         const UINT hiz_width = MultiSampleType == D3DMULTISAMPLE_4_SAMPLES ? 16u : 32u;
         pSurface->SurfaceInfo.SurfacePitch = XGNextMultiple(Width, tile_width);
@@ -615,7 +615,7 @@ VOID WINAPI XGSetVertexBufferHeader(UINT Length, DWORD Usage, D3DPOOL Pool, UINT
     // memory D3D did not write: Xenos byte order (d3d_port_buffer.h)
     pVertexBuffer->Identifier = PORT_D3D_BUFFER_ID_XENOS_ORDER;
     if (Offset != 0)
-        port_vk_memory_placed((const void *)port_tag_decode(Offset), Length);
+        port_gpu_memory_placed((const void *)port_tag_decode(Offset), Length);
 }
 
 VOID WINAPI XGSetIndexBufferHeader(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, UINT Offset,
@@ -631,7 +631,7 @@ VOID WINAPI XGSetIndexBufferHeader(UINT Length, DWORD Usage, D3DFORMAT Format, D
     pIndexBuffer->Size = Length;
     pIndexBuffer->Identifier = PORT_D3D_BUFFER_ID_XENOS_ORDER;
     if (Offset != 0)
-        port_vk_memory_placed((const void *)port_tag_decode(Offset), Length);
+        port_gpu_memory_placed((const void *)port_tag_decode(Offset), Length);
 }
 
 VOID WINAPI XGSetConstantBufferHeader(UINT VectorCount, DWORD Usage, UINT Offset, IDirect3DConstantBuffer9 *pConstantBuffer)
@@ -654,13 +654,13 @@ VOID WINAPI XGOffsetResourceAddress(IDirect3DResource9 *pResource, VOID *pBaseAd
     case D3DCOMMON_TYPE_VERTEXBUFFER: {
         D3DVertexBuffer *vb = (D3DVertexBuffer *)pResource;
         vb->Format.BaseAddress += (base >> 2);
-        port_vk_memory_placed((const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
+        port_gpu_memory_placed((const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
         break;
     }
     case D3DCOMMON_TYPE_INDEXBUFFER: {
         D3DIndexBuffer *ib = (D3DIndexBuffer *)pResource;
         ib->Address += base;
-        port_vk_memory_placed((const void *)port_tag_decode(ib->Address), ib->Size);
+        port_gpu_memory_placed((const void *)port_tag_decode(ib->Address), ib->Size);
         break;
     }
     case D3DCOMMON_TYPE_TEXTURE: {
@@ -668,7 +668,7 @@ VOID WINAPI XGOffsetResourceAddress(IDirect3DResource9 *pResource, VOID *pBaseAd
         tex->Format.BaseAddress += (base >> 12);
         if (tex->Format.MipAddress != 0)
             tex->Format.MipAddress += (base >> 12);
-        port_vk_texture_header_changed();
+        port_gpu_texture_header_changed();
         break;
     }
     default:
@@ -685,7 +685,7 @@ VOID WINAPI XGOffsetBaseTextureAddress(IDirect3DBaseTexture9 *pTexture, VOID *pB
     if (pMipAddress && pTexture->Format.MaxMipLevel > 0)
         pTexture->Format.MipAddress += (port_tag_encode(pMipAddress) >> 12);
     if (pBaseAddress || (pMipAddress && pTexture->Format.MaxMipLevel > 0))
-        port_vk_texture_header_changed();
+        port_gpu_texture_header_changed();
 }
 
 VOID WINAPI XGOffsetSurfaceAddress(IDirect3DSurface9 *pSurface, INT SurfaceOffset, INT HierarchicalZOffset)

@@ -1,5 +1,5 @@
-// port/sdk/d3d: the Direct3D devices (plan stage 3: a headless game with null graphics; with HALO3_VULKAN=1 the GPU
-// work goes to the Vulkan renderer, vulkan_device.h). Built like the game, against the XDK's d3d9.h, because the
+// port/sdk/d3d: the Direct3D devices (plan stage 3: a headless game with null graphics; with HALO3_GPU=1 the GPU
+// work goes to the Metal renderer, gpu_device.h). Built like the game, against the XDK's d3d9.h, because the
 // game's inline D3D code (d3d9.h D3DINLINE functions compiled into the game's units) reads and writes the device
 // structure and resource headers directly.
 //
@@ -27,7 +27,7 @@
 // land at the render target's origin as in EDRAM, VPOS is tile relative and the shaders' p_tiling_vpos_offset (c108)
 // makes it a screen position again), the per-tile clear, and SetPredication: a command recorded under a
 // predication mask runs only for the tiles the mask selects (D3DPRED_TILE(t) = 3 << 2t). Tiled surfaces are tile
-// sized (UI shell: 4 tiles of 1152x160). The Vulkan UI shell can promote a verified stream to full-frame backing. The window applies
+// sized (UI shell: 4 tiles of 1152x160). The GPU UI shell can promote a verified stream to full-frame backing. The window applies
 // only while the bracket's own surfaces are bound (window_applies): a shadow map rendered inside the bracket is
 // rendered, cleared and resolved whole in every tile, as Xbox D3D does.
 //
@@ -40,7 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include "vulkan_device.h"
+#include "gpu_device.h"
 #include "d3d_port_buffer.h"
 #include "d3d9/device.h"
 #include "render/render_mesh.h"
@@ -48,27 +48,27 @@
 #include "rasterizer/rasterizer_device_states.h"
 #include "multithreading/threads_externs.h"
 
-extern "C" int PORT_MS_ABI port_vk_buffer_was_mapped(const void *, const void *);
-extern "C" void PORT_MS_ABI port_vk_buffer_written(const void *, const void *);
-extern "C" void PORT_MS_ABI port_vk_record_resource_idle(const void *, const void *, uint32_t);
-extern "C" void PORT_MS_ABI port_vk_texture_lock_mode(const void *, uint32_t, uint32_t, int);
-extern "C" void PORT_MS_ABI port_vk_record_release(void);
-extern "C" int PORT_MS_ABI port_vk_query_result_flush(const void *, uint32_t *);
+extern "C" int PORT_MS_ABI port_gpu_buffer_was_mapped(const void *, const void *);
+extern "C" void PORT_MS_ABI port_gpu_buffer_written(const void *, const void *);
+extern "C" void PORT_MS_ABI port_gpu_record_resource_idle(const void *, const void *, uint32_t);
+extern "C" void PORT_MS_ABI port_gpu_texture_lock_mode(const void *, uint32_t, uint32_t, int);
+extern "C" void PORT_MS_ABI port_gpu_record_release(void);
+extern "C" int PORT_MS_ABI port_gpu_query_result_flush(const void *, uint32_t *);
 extern "C" void *XPhysicalAlloc(SIZE_T dwSize, ULONG_PTR ulPhysicalAddress, ULONG_PTR ulAlignment, DWORD flProtect);
 extern "C" void XPhysicalFree(void *lpAddress);
 extern "C" void port_write_error(const char *text);
 // port/sdk/kernel time_*.c: sleeps until QueryPerformanceCounter reads at least `counter`, as exactly as the host's
-// timers allow (Win32 Sleep has millisecond steps, 15.6 ms ones at Windows' default timer resolution).
+// timers allow.
 extern "C" void port_sleep_until_counter(long long counter);
 extern "C" int PORT_MS_ABI port_config_resolution(unsigned int *width, unsigned int *height);
 #ifdef HALO3_64BIT
-extern "C" int PORT_MS_ABI port_vk_shell_available();
-extern "C" void PORT_MS_ABI port_vk_shell_trace(int, unsigned, unsigned, unsigned, const void *);
-extern "C" void PORT_MS_ABI port_vk_shell_analyze_shader(const void *, const uint32_t *, uint32_t, int, int);
-extern "C" int PORT_MS_ABI port_vk_shell_begin(const s_port_vk_surface *, uint32_t, uint32_t);
-extern "C" void PORT_MS_ABI port_vk_shell_apply_begin_clear(const s_port_vk_surface *, uint32_t);
-extern "C" void PORT_MS_ABI port_vk_shell_end(const s_port_vk_surface *, uint32_t, uint32_t, const void *);
-extern "C" int PORT_MS_ABI port_vk_shell_draw(const void *, const void *, uint32_t, uint32_t, uint32_t,
+extern "C" int PORT_MS_ABI port_gpu_shell_available();
+extern "C" void PORT_MS_ABI port_gpu_shell_trace(int, unsigned, unsigned, unsigned, const void *);
+extern "C" void PORT_MS_ABI port_gpu_shell_analyze_shader(const void *, const uint32_t *, uint32_t, int, int);
+extern "C" int PORT_MS_ABI port_gpu_shell_begin(const s_port_gpu_surface *, uint32_t, uint32_t);
+extern "C" void PORT_MS_ABI port_gpu_shell_apply_begin_clear(const s_port_gpu_surface *, uint32_t);
+extern "C" void PORT_MS_ABI port_gpu_shell_end(const s_port_gpu_surface *, uint32_t, uint32_t, const void *);
+extern "C" int PORT_MS_ABI port_gpu_shell_draw(const void *, const void *, uint32_t, uint32_t, uint32_t,
                                                int, int, const float *, uint32_t, uint32_t, const uint32_t *, int);
 #endif
 
@@ -78,7 +78,7 @@ const int k_render_state_count = D3DRS_MAX / 4;   // the state values are pre-sc
 const int k_sampler_state_count = D3DSAMP_MAX / 4;
 const int k_sampler_count = 32;
 const int k_fetch_count = GPU_D3D_TEXTURE_FETCH_CONSTANT_COUNT; // D3D samplers 0..25 = texture fetch constants 0..25
-const int k_stream_count = PORT_VK_MAX_STREAMS;
+const int k_stream_count = PORT_GPU_MAX_STREAMS;
 const int k_flow_dwords = GPU_D3D_VERTEX_CONSTANTB_COUNT / 32 + GPU_D3D_PIXEL_CONSTANTB_COUNT / 32 +
                           GPU_D3D_VERTEX_CONSTANTI_COUNT + GPU_D3D_PIXEL_CONSTANTI_COUNT;
 const int k_max_tiles = 16;
@@ -122,7 +122,7 @@ struct s_device_state
     // between the albedo and static lighting passes) unbinds every sampler, and the lighting entry points of
     // per-pixel lightmapped geometry fetch the lightprobe (samplers 12, 13) the albedo pass bound without binding it
     // again (GAME-CHANGES.md, section M).
-    s_port_vk_texture unbound[k_fetch_count];
+    s_port_gpu_texture unbound[k_fetch_count];
     bool unbound_valid[k_fetch_count];
     float viewport[6];
     RECT scissor;
@@ -147,7 +147,7 @@ struct s_port_device
     bool recording_noop;        // BeginCommandBuffer while !gpu(): bracket open without recording ops
     DWORD *ring;
     DWORD gpr_flags, gpr_vertex, gpr_pixel; // SetShaderGPRAllocation
-    s_port_vk_draw draw;
+    s_port_gpu_draw draw;
     uint64_t dirty_mask;
     uint32_t resource_touch_epoch;
     uint32_t resource_map_seq;
@@ -159,7 +159,7 @@ struct s_port_device
 inline uint32_t next_gen(uint32_t &g)
 {
     if (++g == 0) {
-        port_vk_invalidate_draw_caches();
+        port_gpu_invalidate_draw_caches();
         g = 1;
     }
     return g;
@@ -210,7 +210,7 @@ void dirty_pipeline(s_port_device *pd, uint64_t bits)
 
 void change_float_chunks(s_port_device *pd, bool pixel, UINT64 mask)
 {
-    pd->dirty_mask |= pixel ? PORT_VK_DIRTY_PS_CONST : PORT_VK_DIRTY_VS_CONST;
+    pd->dirty_mask |= pixel ? PORT_GPU_DIRTY_PS_CONST : PORT_GPU_DIRTY_VS_CONST;
     mark_chunks_mask(pixel ? pd->ps_chunk_gen : pd->vs_chunk_gen,
                      next_gen(pixel ? pd->draw.ps_float_gen : pd->draw.vs_float_gen), mask);
 }
@@ -219,14 +219,14 @@ void change_float_range(s_port_device *pd, bool pixel, DWORD first, DWORD count)
 {
     if (count == 0)
         return;
-    pd->dirty_mask |= pixel ? PORT_VK_DIRTY_PS_CONST : PORT_VK_DIRTY_VS_CONST;
+    pd->dirty_mask |= pixel ? PORT_GPU_DIRTY_PS_CONST : PORT_GPU_DIRTY_VS_CONST;
     mark_chunks_range(pixel ? pd->ps_chunk_gen : pd->vs_chunk_gen,
                       next_gen(pixel ? pd->draw.ps_float_gen : pd->draw.vs_float_gen), first, count);
 }
 
 void change_flow(s_port_device *pd)
 {
-    pd->dirty_mask |= PORT_VK_DIRTY_VS_CONST | PORT_VK_DIRTY_PS_CONST;
+    pd->dirty_mask |= PORT_GPU_DIRTY_VS_CONST | PORT_GPU_DIRTY_PS_CONST;
     next_gen(pd->draw.bool_loop_gen);
 }
 
@@ -258,43 +258,43 @@ static_assert(sizeof(void *) != 8 || (sizeof(s_port_d3d_texture_source) == 72 &&
     offsetof(s_port_d3d_texture_source, base) == 0 && offsetof(s_port_d3d_texture_source, mip) == 8 &&
     offsetof(s_port_d3d_texture_source, desc) == 16 && offsetof(s_port_d3d_texture_source, identifier) == 44 &&
     offsetof(s_port_d3d_texture_source, fetch_constant) == 48), "s_port_d3d_texture_source 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_surface) == 40 &&
-    offsetof(s_port_vk_surface, key) == 0 && offsetof(s_port_vk_surface, msaa_samples) == 32), "s_port_vk_surface 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_texture) == 88 &&
-    offsetof(s_port_vk_texture, key) == 0 && offsetof(s_port_vk_texture, generation) == 8 &&
-    offsetof(s_port_vk_texture, source) == 16), "s_port_vk_texture 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || sizeof(s_port_vk_sampler_state) == 52, "s_port_vk_sampler_state size mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_sampler) == 144 &&
-    offsetof(s_port_vk_sampler, texture) == 0 && offsetof(s_port_vk_sampler, state) == 88 &&
-    offsetof(s_port_vk_sampler, bound) == 140), "s_port_vk_sampler 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || sizeof(s_port_vk_render_state) == 148, "s_port_vk_render_state size mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_stream) == 32 &&
-    offsetof(s_port_vk_stream, key) == 0 && offsetof(s_port_vk_stream, data) == 8), "s_port_vk_stream 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_indices) == 32 &&
-    offsetof(s_port_vk_indices, key) == 0 && offsetof(s_port_vk_indices, data) == 8), "s_port_vk_indices 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_draw) == 4776 &&
-    offsetof(s_port_vk_draw, state) == 24 && offsetof(s_port_vk_draw, streams) == 216 &&
-    offsetof(s_port_vk_draw, indices) == 728 && offsetof(s_port_vk_draw, samplers) == 760 &&
-    offsetof(s_port_vk_draw, clip_plane_enable) == 4504 && offsetof(s_port_vk_draw, point_size_max) == 4620 &&
-    offsetof(s_port_vk_draw, samplers_any_gen) == 4748 && offsetof(s_port_vk_draw, vp_gen) == 4752 &&
-    offsetof(s_port_vk_draw, vs_chunk_gen) == 4760 && offsetof(s_port_vk_draw, ps_chunk_gen) == 4768),
-    "s_port_vk_draw 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_geometry) == 56 &&
-    offsetof(s_port_vk_geometry, stream0) == 0 && offsetof(s_port_vk_geometry, indices) == 32 &&
-    offsetof(s_port_vk_geometry, declaration) == 40 && offsetof(s_port_vk_geometry, stream_mask) == 48),
-    "s_port_vk_geometry 64-bit ABI mismatch");
-static_assert(PORT_VK_SAMPLER_COUNT == 26 && PORT_VK_DIRTY_SAMPLER(25) == (1ull << 63),
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_surface) == 40 &&
+    offsetof(s_port_gpu_surface, key) == 0 && offsetof(s_port_gpu_surface, msaa_samples) == 32), "s_port_gpu_surface 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_texture) == 88 &&
+    offsetof(s_port_gpu_texture, key) == 0 && offsetof(s_port_gpu_texture, generation) == 8 &&
+    offsetof(s_port_gpu_texture, source) == 16), "s_port_gpu_texture 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || sizeof(s_port_gpu_sampler_state) == 52, "s_port_gpu_sampler_state size mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_sampler) == 144 &&
+    offsetof(s_port_gpu_sampler, texture) == 0 && offsetof(s_port_gpu_sampler, state) == 88 &&
+    offsetof(s_port_gpu_sampler, bound) == 140), "s_port_gpu_sampler 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || sizeof(s_port_gpu_render_state) == 148, "s_port_gpu_render_state size mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_stream) == 32 &&
+    offsetof(s_port_gpu_stream, key) == 0 && offsetof(s_port_gpu_stream, data) == 8), "s_port_gpu_stream 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_indices) == 32 &&
+    offsetof(s_port_gpu_indices, key) == 0 && offsetof(s_port_gpu_indices, data) == 8), "s_port_gpu_indices 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_draw) == 4776 &&
+    offsetof(s_port_gpu_draw, state) == 24 && offsetof(s_port_gpu_draw, streams) == 216 &&
+    offsetof(s_port_gpu_draw, indices) == 728 && offsetof(s_port_gpu_draw, samplers) == 760 &&
+    offsetof(s_port_gpu_draw, clip_plane_enable) == 4504 && offsetof(s_port_gpu_draw, point_size_max) == 4620 &&
+    offsetof(s_port_gpu_draw, samplers_any_gen) == 4748 && offsetof(s_port_gpu_draw, vp_gen) == 4752 &&
+    offsetof(s_port_gpu_draw, vs_chunk_gen) == 4760 && offsetof(s_port_gpu_draw, ps_chunk_gen) == 4768),
+    "s_port_gpu_draw 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_geometry) == 56 &&
+    offsetof(s_port_gpu_geometry, stream0) == 0 && offsetof(s_port_gpu_geometry, indices) == 32 &&
+    offsetof(s_port_gpu_geometry, declaration) == 40 && offsetof(s_port_gpu_geometry, stream_mask) == 48),
+    "s_port_gpu_geometry 64-bit ABI mismatch");
+static_assert(PORT_GPU_SAMPLER_COUNT == 26 && PORT_GPU_DIRTY_SAMPLER(25) == (1ull << 63),
     "draw dirty mask ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_resource) == 24 &&
-    offsetof(s_port_vk_compute_resource, storage) == 0 && offsetof(s_port_vk_compute_resource, binding) == 8),
-    "s_port_vk_compute_resource 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_constants) == 24 &&
-    offsetof(s_port_vk_compute_constants, data) == 8), "s_port_vk_compute_constants 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_dispatch) == 40 &&
-    offsetof(s_port_vk_compute_dispatch, resources) == 0 && offsetof(s_port_vk_compute_dispatch, constants) == 8 &&
-    offsetof(s_port_vk_compute_dispatch, explicit_index) == 16), "s_port_vk_compute_dispatch 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_resource) == 24 &&
+    offsetof(s_port_gpu_compute_resource, storage) == 0 && offsetof(s_port_gpu_compute_resource, binding) == 8),
+    "s_port_gpu_compute_resource 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_constants) == 24 &&
+    offsetof(s_port_gpu_compute_constants, data) == 8), "s_port_gpu_compute_constants 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_dispatch) == 40 &&
+    offsetof(s_port_gpu_compute_dispatch, resources) == 0 && offsetof(s_port_gpu_compute_dispatch, constants) == 8 &&
+    offsetof(s_port_gpu_compute_dispatch, explicit_index) == 16), "s_port_gpu_compute_dispatch 64-bit ABI mismatch");
 
-bool gpu() { return port_vulkan_device_active_fast() != 0; }
+bool gpu() { return port_gpu_device_active_fast() != 0; }
 
 s_port_device *port_of(D3DDevice *device)
 {
@@ -535,7 +535,7 @@ DWORD host_address(DWORD clamp)
     }
 }
 
-void sampler_state_for_host(s_port_device *pd, DWORD sampler, s_port_vk_sampler_state *out)
+void sampler_state_for_host(s_port_device *pd, DWORD sampler, s_port_gpu_sampler_state *out)
 {
     const GPUTEXTURE_FETCH_CONSTANT *f = fetch_of(pd, sampler);
     const DWORD *row = pd->state.sampler_states[sampler];
@@ -562,7 +562,7 @@ void write_blend_control(s_port_device *pd, DWORD index, DWORD value)
     pd->state.blend_control[index] = value;
     if (publishes_draw(pd) && pd->draw.state.blend_control[index] != value) {
         pd->draw.state.blend_control[index] = value;
-        dirty_pipeline(pd, PORT_VK_DIRTY_BLEND);
+        dirty_pipeline(pd, PORT_GPU_DIRTY_BLEND);
     }
     GPU_CONTROLPACKET &packet = pd->device->m_ControlPacket;
     GPU_BLENDCONTROL *controls[4] = { &packet.BlendControl0, &packet.BlendControl1, &packet.BlendControl2,
@@ -597,13 +597,13 @@ DWORD blend_control_of_render_states(const s_port_device *pd)
 
 void publish_render_state(s_port_device *pd, DWORD index, DWORD value)
 {
-    s_port_vk_draw &d = pd->draw;
+    s_port_gpu_draw &d = pd->draw;
     switch (index * 4) {
 #define DRAW_RS(reg, field, group) \
     case D3DRS_##reg: \
         if (d.state.field != value) { \
             d.state.field = value; \
-            dirty_pipeline(pd, PORT_VK_DIRTY_##group); \
+            dirty_pipeline(pd, PORT_GPU_DIRTY_##group); \
         } \
         break
     DRAW_RS(ZENABLE, z_enable, DS);
@@ -643,24 +643,24 @@ void publish_render_state(s_port_device *pd, DWORD index, DWORD value)
     case D3DRS_ALPHATESTENABLE:
     case D3DRS_ALPHAFUNC: {
         if ((index == D3DRS_ALPHATESTENABLE / 4 ? d.state.alpha_test_enable : d.state.alpha_func) != value)
-            pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+            pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
         const bool specialized = d.state.alpha_test_enable && (d.state.alpha_func & 7u) != 7u;
         if (index == D3DRS_ALPHATESTENABLE / 4)
             d.state.alpha_test_enable = value;
         else
             d.state.alpha_func = value;
         if (specialized != (d.state.alpha_test_enable && (d.state.alpha_func & 7u) != 7u))
-            dirty_pipeline(pd, PORT_VK_DIRTY_RAST);
+            dirty_pipeline(pd, PORT_GPU_DIRTY_RAST);
         break;
     }
     case D3DRS_ALPHAREF:
         if (d.state.alpha_ref != value) {
             d.state.alpha_ref = value;
-            pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+            pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
         }
         break;
     case D3DRS_CLIPPLANEENABLE:
-        if (d.clip_plane_enable != (value & 0x3fu)) pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+        if (d.clip_plane_enable != (value & 0x3fu)) pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
         d.clip_plane_enable = value & 0x3fu;
         break;
     case D3DRS_POINTSIZE_MIN:
@@ -669,7 +669,7 @@ void publish_render_state(s_port_device *pd, DWORD index, DWORD value)
         const float diameter = point_minmax_diameter(value);
         if (limit != diameter) {
             limit = diameter;
-            pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+            pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
         }
         break;
     }
@@ -754,9 +754,9 @@ void reset_device_state(s_port_device *pd)
     publish_draw(pd);
 }
 
-// ---- descriptions for the Vulkan renderer ----
+// ---- descriptions for the GPU renderer ----
 
-void surface_info(D3DSurface *surface, DWORD depth, s_port_vk_surface *out)
+void surface_info(D3DSurface *surface, DWORD depth, s_port_gpu_surface *out)
 {
     out->key = surface;
     out->depth = depth;
@@ -781,7 +781,7 @@ void surface_info(D3DSurface *surface, DWORD depth, s_port_vk_surface *out)
     out->reserved = 0;
 }
 
-bool texture_info(D3DBaseTexture *texture, s_port_vk_texture *out)
+bool texture_info(D3DBaseTexture *texture, s_port_gpu_texture *out)
 {
     out->key = texture;
     out->generation = 0;
@@ -805,7 +805,7 @@ struct s_texture_header {
     DWORD common, identifier;
     DWORD format[6];
 };
-s_texture_header g_texture_headers[PORT_VK_SAMPLER_COUNT];
+s_texture_header g_texture_headers[PORT_GPU_SAMPLER_COUNT];
 
 bool texture_header_unchanged(const s_texture_header &header, const D3DBaseTexture *texture)
 {
@@ -916,7 +916,7 @@ void publish_window(s_port_device *pd)
     if (!publishes_draw(pd))
         return;
     const s_device_state &st = pd->state;
-    s_port_vk_draw &d = pd->draw;
+    s_port_gpu_draw &d = pd->draw;
     float viewport[6];
     __builtin_memcpy(viewport, st.viewport, sizeof(viewport));
     int scissor[] = { (int)st.scissor.left, (int)st.scissor.top, (int)st.scissor.right, (int)st.scissor.bottom };
@@ -958,7 +958,7 @@ void publish_window(s_port_device *pd)
         d.state.scissor_test_enable = effective_enable;
     if (d.pixel_center_offset != center)
         d.pixel_center_offset = center;
-    pd->dirty_mask |= PORT_VK_DIRTY_VP;
+    pd->dirty_mask |= PORT_GPU_DIRTY_VP;
     next_gen(d.vp_gen);
 }
 
@@ -980,7 +980,7 @@ bool publish_stream(s_port_device *pd, DWORD index)
 {
     const s_stream_binding &binding = pd->state.streams[index];
     D3DVertexBuffer *vb = binding.buffer;
-    s_port_vk_draw &d = pd->draw;
+    s_port_gpu_draw &d = pd->draw;
     const uint32_t bit = 1u << index;
     if (!vb) {
         if ((d.stream_mask & bit) == 0 && d.streams[index].data == 0 && d.streams[index].key == 0 &&
@@ -989,16 +989,16 @@ bool publish_stream(s_port_device *pd, DWORD index)
             return false;
         d.streams[index] = {};
         d.stream_mask &= ~bit;
-        pd->dirty_mask |= PORT_VK_DIRTY_STREAMS;
+        pd->dirty_mask |= PORT_GPU_DIRTY_STREAMS;
         next_gen(d.stream_gen);
         return true;
     }
-    s_port_vk_stream stream;
+    s_port_gpu_stream stream;
     const DWORD common = vb->Common;
     const DWORD base_addr = (DWORD)vb->Format.BaseAddress;
     const DWORD fmt_size = (DWORD)vb->Format.Size;
     if (__builtin_expect((common & D3DCOMMON_D3DCREATED) == 0, 1)) {
-        const uint32_t cur_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t cur_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         const uint32_t cur_seq = current_tag_map_seq();
         const DWORD identifier = vb->Identifier;
         const uint64_t sh = (uintptr_t)vb * 11400714819323198485ull;
@@ -1013,7 +1013,7 @@ bool publish_stream(s_port_device *pd, DWORD index)
             stream.big_endian = sc.big_endian;
         } else {
             stream.data = (const void *)port_tag_decode(base_addr << 2);
-            stream.key = port_vk_buffer_was_mapped(vb, stream.data) ? 0 : vb;
+            stream.key = port_gpu_buffer_was_mapped(vb, stream.data) ? 0 : vb;
             stream.size = fmt_size * 4u;
             stream.big_endian = xenos_order(vb);
             if ((cur_seq & 1u) == 0u && current_tag_map_seq() == cur_seq) {
@@ -1046,7 +1046,7 @@ bool publish_stream(s_port_device *pd, DWORD index)
         return false;
     d.streams[index] = stream;
     d.stream_mask |= bit;
-    pd->dirty_mask |= PORT_VK_DIRTY_STREAMS;
+    pd->dirty_mask |= PORT_GPU_DIRTY_STREAMS;
     next_gen(d.stream_gen);
     return true;
 }
@@ -1058,7 +1058,7 @@ void publish_declaration(s_port_device *pd)
     const void *elements = declaration ? (const void *)port_tag_decode(((s_null_object *)declaration)->payload[0]) : 0;
     if (pd->draw.declaration != elements) {
         pd->draw.declaration = elements;
-        pd->dirty_mask |= PORT_VK_DIRTY_VDECL;
+        pd->dirty_mask |= PORT_GPU_DIRTY_VDECL;
     }
     pd->cached_binding = binding;
     for (uint32_t mask = pd->draw.stream_mask; mask != 0; mask &= mask - 1u) {
@@ -1073,7 +1073,7 @@ void apply_vertex_shader(s_port_device *pd, D3DVertexShader *shader)
     pd->state.vertex_shader = shader;
     if (publishes_draw(pd) && pd->draw.vertex_shader != shader) {
         pd->draw.vertex_shader = shader;
-        dirty_pipeline(pd, PORT_VK_DIRTY_VS);
+        dirty_pipeline(pd, PORT_GPU_DIRTY_VS);
         publish_declaration(pd);
     }
 }
@@ -1083,7 +1083,7 @@ void apply_pixel_shader(s_port_device *pd, D3DPixelShader *shader)
     pd->state.pixel_shader = shader;
     if (publishes_draw(pd) && pd->draw.pixel_shader != shader) {
         pd->draw.pixel_shader = shader;
-        dirty_pipeline(pd, PORT_VK_DIRTY_PS);
+        dirty_pipeline(pd, PORT_GPU_DIRTY_PS);
     }
 }
 
@@ -1109,17 +1109,17 @@ void apply_indices(s_port_device *pd, D3DIndexBuffer *buffer)
     pd->state.index_buffer = buffer;
     if (!publishes_draw(pd))
         return;
-    s_port_vk_indices indices = {};
+    s_port_gpu_indices indices = {};
     if (buffer) {
         indices.data = (const void *)port_tag_decode(buffer->Address);
-        indices.key = ((buffer->Common & D3DCOMMON_D3DCREATED) || port_vk_buffer_was_mapped(buffer, indices.data)) ? 0 : buffer;
+        indices.key = ((buffer->Common & D3DCOMMON_D3DCREATED) || port_gpu_buffer_was_mapped(buffer, indices.data)) ? 0 : buffer;
         indices.size = buffer->Size;
         indices.index_size = (buffer->Common & D3DINDEXBUFFER_INDEX32) ? 4u : 2u;
         indices.big_endian = xenos_order(buffer);
     }
     if (!raw_equal(pd->draw.indices, indices)) {
         pd->draw.indices = indices;
-        pd->dirty_mask |= PORT_VK_DIRTY_IB;
+        pd->dirty_mask |= PORT_GPU_DIRTY_IB;
     }
 }
 
@@ -1156,22 +1156,22 @@ struct s_texture_info_cache_entry {
     DWORD common, identifier;
     DWORD format[6];
     bool bound;
-    s_port_vk_texture info;
+    s_port_gpu_texture info;
 };
 constexpr uint32_t k_texture_info_cache_size = 512;
 s_texture_info_cache_entry g_texture_info_cache[k_texture_info_cache_size];
 
 void publish_texture(s_port_device *pd, DWORD slot)
 {
-    if (slot >= PORT_VK_SAMPLER_COUNT)
+    if (slot >= PORT_GPU_SAMPLER_COUNT)
         return;
     const s_device_state &st = pd->state;
     D3DBaseTexture *texture = st.textures[slot];
     s_texture_header &header = g_texture_headers[slot];
-    s_port_vk_sampler &s = pd->draw.samplers[slot];
+    s_port_gpu_sampler &s = pd->draw.samplers[slot];
     if (texture && texture_header_unchanged(header, texture))
         return;
-    s_port_vk_texture info = {};
+    s_port_gpu_texture info = {};
     bool bound = false;
     header.texture = texture;
     if (texture) {
@@ -1180,7 +1180,7 @@ void publish_texture(s_port_device *pd, DWORD slot)
         header.common = texture->Common;
         header.identifier = texture->Identifier;
         __builtin_memcpy(header.format, texture->Format.dword, sizeof(header.format));
-        const uint32_t cur_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t cur_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         const uint64_t th = (uintptr_t)texture * 11400714819323198485ull;
         auto &tc = g_texture_info_cache[(uint32_t)(th >> 55) & (k_texture_info_cache_size - 1u)];
         if (tc.texture == texture && tc.touch_epoch == cur_epoch &&
@@ -1212,19 +1212,19 @@ void publish_texture(s_port_device *pd, DWORD slot)
     if (s.bound != bound || !raw_equal(s.texture, info)) {
         s.bound = bound;
         s.texture = info;
-        dirty_sampler(pd, slot, PORT_VK_DIRTY_TEXTURE(slot));
+        dirty_sampler(pd, slot, PORT_GPU_DIRTY_TEXTURE(slot));
     }
 }
 
 void publish_sampler(s_port_device *pd, DWORD slot)
 {
-    if (slot >= PORT_VK_SAMPLER_COUNT)
+    if (slot >= PORT_GPU_SAMPLER_COUNT)
         return;
-    s_port_vk_sampler_state state;
+    s_port_gpu_sampler_state state;
     sampler_state_for_host(pd, slot, &state);
     if (!raw_equal(pd->draw.samplers[slot].state, state)) {
         pd->draw.samplers[slot].state = state;
-        dirty_sampler(pd, slot, PORT_VK_DIRTY_SAMPLER(slot));
+        dirty_sampler(pd, slot, PORT_GPU_DIRTY_SAMPLER(slot));
     }
 }
 
@@ -1255,35 +1255,35 @@ void publish_draw(s_port_device *pd)
             publish_render_state(pd, i, pd->state.render_states[i]);
     if (__builtin_memcmp(pd->draw.clip_planes, pd->device->m_ClipPlanes, sizeof(pd->draw.clip_planes)) != 0) {
         __builtin_memcpy(pd->draw.clip_planes, pd->device->m_ClipPlanes, sizeof(pd->draw.clip_planes));
-        pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+        pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
     }
     publish_window(pd);
-    for (DWORD i = 0; i < PORT_VK_MAX_STREAMS; i++)
+    for (DWORD i = 0; i < PORT_GPU_MAX_STREAMS; i++)
         publish_stream(pd, i);
     apply_indices(pd, pd->state.index_buffer);
-    for (DWORD i = 0; i < PORT_VK_SAMPLER_COUNT; i++) {
+    for (DWORD i = 0; i < PORT_GPU_SAMPLER_COUNT; i++) {
         publish_texture(pd, i);
         publish_sampler(pd, i);
     }
     change_float_chunks(pd, false, ~0ull);
     change_float_chunks(pd, true, ~0ull);
     change_flow(pd);
-    pd->dirty_mask |= PORT_VK_DIRTY_RT;
+    pd->dirty_mask |= PORT_GPU_DIRTY_RT;
 }
 
 // Resource placement and streaming notifications may come from the pager thread. Only inspect bound headers on the
 // render thread, and only after a notification. Same-pointer SetTexture also checks the header directly.
 void refresh_placed_resources(s_port_device *pd)
 {
-    const uint32_t epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+    const uint32_t epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
     const uint32_t seq = current_tag_map_seq();
     if (pd->resource_touch_epoch == epoch && (seq & 1u) == 0u && pd->resource_map_seq == seq)
         return;
     if (epoch < pd->resource_touch_epoch)
-        port_vk_invalidate_draw_caches();
+        port_gpu_invalidate_draw_caches();
     pd->resource_touch_epoch = epoch;
     pd->resource_map_seq = (seq & 1u) == 0u ? seq : 1u;
-    for (DWORD i = 0; i < PORT_VK_SAMPLER_COUNT; i++)
+    for (DWORD i = 0; i < PORT_GPU_SAMPLER_COUNT; i++)
         if (pd->state.textures[i])
             publish_texture(pd, i);
     if (pd->state.index_buffer)
@@ -1295,7 +1295,7 @@ void refresh_placed_resources(s_port_device *pd)
 uint64_t take_draw_dirty(s_port_device *pd)
 {
     D3DTAGCOLLECTION &pending = pd->device->m_Pending;
-    const uint32_t fetch_mask = 0xffffffffu << (32u - PORT_VK_SAMPLER_COUNT);
+    const uint32_t fetch_mask = 0xffffffffu << (32u - PORT_GPU_SAMPLER_COUNT);
     uint32_t fetches = (uint32_t)pending.m_Mask[3] & fetch_mask;
     if (fetches != 0) {
         pending.m_Mask[3] &= ~(UINT64)fetches;
@@ -1329,16 +1329,16 @@ void register_shader(const void *object, uint32_t stage, const DWORD *header, co
 {
     const auto word = [&](DWORD i) { return host ? header[i] : swap32(header[i]); };
     const DWORD size = word(2);
-    port_vk_shader_register(object, stage, physical, size, host);
+    port_gpu_shader_register(object, stage, physical, size, host);
 #ifdef HALO3_64BIT
-    if (stage == PORT_VK_STAGE_PIXEL && physical && word(1) >= 0x24) {
+    if (stage == PORT_GPU_STAGE_PIXEL && physical && word(1) >= 0x24) {
         const DWORD record = word(6);
         if (!(record & 3) && record >= 0x24 && record <= word(1) - 8) {
             const DWORD offset = word(record / 4), bytes = word(record / 4 + 1);
             if (!(offset & 3) && bytes && !(bytes % 12) && offset <= size && bytes <= size - offset) {
                 const DWORD defs = word(5);
                 const bool dynamic_loops = !defs || (!(defs & 3) && defs <= word(1) - 20 && !word(defs / 4 + 2));
-                port_vk_shell_analyze_shader(object, (const uint32_t *)physical + offset / 4, bytes / 4, host, dynamic_loops);
+                port_gpu_shell_analyze_shader(object, (const uint32_t *)physical + offset / 4, bytes / 4, host, dynamic_loops);
             }
         }
     }
@@ -1367,7 +1367,7 @@ void register_tag_object(const void *object, uint32_t stage)
 {
     if (!gpu() || !object)
         return;
-    const DWORD container = stage == PORT_VK_STAGE_PIXEL ? 0x28u : 0x368u;
+    const DWORD container = stage == PORT_GPU_STAGE_PIXEL ? 0x28u : 0x368u;
     const DWORD *words = (const DWORD *)((const char *)object + container);
     const DWORD identifier = ((const D3DResource *)object)->Identifier;
     if ((words[0] & 0xffffff00u) == k_container_magic)
@@ -1379,20 +1379,20 @@ void register_tag_object(const void *object, uint32_t stage)
 void forward_render_target(DWORD index, D3DSurface *surface)
 {
     if (!surface) {
-        port_vk_set_render_target(index, 0);
+        port_gpu_set_render_target(index, 0);
         return;
     }
-    s_port_vk_surface info;
+    s_port_gpu_surface info;
     surface_info(surface, 0, &info);
-    port_vk_set_render_target(index, &info);
+    port_gpu_set_render_target(index, &info);
 }
 
 void forward_depth_stencil(D3DSurface *surface)
 {
-    s_port_vk_surface info;
+    s_port_gpu_surface info;
     if (surface)
         surface_info(surface, 1, &info);
-    port_vk_set_depth_stencil(surface ? &info : 0);
+    port_gpu_set_depth_stencil(surface ? &info : 0);
 }
 
 void forward_surfaces(s_port_device *pd)
@@ -1708,7 +1708,7 @@ void apply_render_target(s_port_device *pd, DWORD index, D3DSurface *surface)
         return;
     pd->state.render_targets[index] = surface;
     if (publishes_draw(pd)) {
-        pd->dirty_mask |= PORT_VK_DIRTY_RT;
+        pd->dirty_mask |= PORT_GPU_DIRTY_RT;
         publish_window(pd);
     }
     if (live(pd))
@@ -1721,7 +1721,7 @@ void apply_depth_stencil(s_port_device *pd, D3DSurface *surface)
         return;
     pd->state.depth_stencil = surface;
     if (publishes_draw(pd)) {
-        pd->dirty_mask |= PORT_VK_DIRTY_RT;
+        pd->dirty_mask |= PORT_GPU_DIRTY_RT;
         publish_window(pd);
     }
     if (live(pd))
@@ -1745,7 +1745,7 @@ void apply_clip_plane(s_port_device *pd, DWORD index, const float *plane)
     pd->device->m_Pending.m_Mask[4] |= tag_bit(k_tag_clip_plane_first + index);
     if (publishes_draw(pd)) {
         __builtin_memcpy(pd->draw.clip_planes[index], plane, 16);
-        pd->dirty_mask |= PORT_VK_DIRTY_RAST;
+        pd->dirty_mask |= PORT_GPU_DIRTY_RAST;
     }
 }
 
@@ -1770,7 +1770,7 @@ void apply_draw(s_port_device *pd, DWORD primitive, DWORD start, DWORD count, IN
     if (!live(pd) || direct_tile_predicated_out(pd))
         return;
     refresh_placed_resources(pd);
-    port_vk_draw(&pd->draw, take_draw_dirty(pd), primitive, start, count, base_vertex, indexed, 0);
+    port_gpu_draw(&pd->draw, take_draw_dirty(pd), primitive, start, count, base_vertex, indexed, 0);
 }
 
 void apply_draw_up(s_port_device *pd, DWORD primitive, DWORD vertex_count, const void *vertices, DWORD stride)
@@ -1778,10 +1778,10 @@ void apply_draw_up(s_port_device *pd, DWORD primitive, DWORD vertex_count, const
     if (!live(pd) || !vertices || direct_tile_predicated_out(pd))
         return;
     refresh_placed_resources(pd);
-    const uint64_t dirty = take_draw_dirty(pd) | PORT_VK_DIRTY_STREAMS;
-    const s_port_vk_geometry geometry = { { 0, vertices, vertex_count * stride, 0, stride, 0 }, 0, 0,
+    const uint64_t dirty = take_draw_dirty(pd) | PORT_GPU_DIRTY_STREAMS;
+    const s_port_gpu_geometry geometry = { { 0, vertices, vertex_count * stride, 0, stride, 0 }, 0, 0,
                                           pd->draw.stream_mask | 1u, 0 };
-    port_vk_draw(&pd->draw, dirty, primitive, 0, vertex_count, 0, 0, &geometry);
+    port_gpu_draw(&pd->draw, dirty, primitive, 0, vertex_count, 0, 0, &geometry);
 }
 
 void apply_draw_indexed_up(s_port_device *pd, DWORD primitive, DWORD vertex_bytes, DWORD index_count,
@@ -1790,12 +1790,12 @@ void apply_draw_indexed_up(s_port_device *pd, DWORD primitive, DWORD vertex_byte
     if (!live(pd) || !vertices || !indices || direct_tile_predicated_out(pd))
         return;
     refresh_placed_resources(pd);
-    const uint64_t dirty = take_draw_dirty(pd) | PORT_VK_DIRTY_STREAMS | PORT_VK_DIRTY_IB;
+    const uint64_t dirty = take_draw_dirty(pd) | PORT_GPU_DIRTY_STREAMS | PORT_GPU_DIRTY_IB;
     const uint32_t index_size = index_format == D3DFMT_INDEX32 ? 4u : 2u;
-    const s_port_vk_indices index = { 0, indices, index_count * index_size, index_size, 0, 0 };
-    const s_port_vk_geometry geometry = { { 0, vertices, vertex_bytes, 0, stride, 0 }, &index, 0,
+    const s_port_gpu_indices index = { 0, indices, index_count * index_size, index_size, 0, 0 };
+    const s_port_gpu_geometry geometry = { { 0, vertices, vertex_bytes, 0, stride, 0 }, &index, 0,
                                           pd->draw.stream_mask | 1u, 0 };
-    port_vk_draw(&pd->draw, dirty, primitive, 0, index_count, 0, 1, &geometry);
+    port_gpu_draw(&pd->draw, dirty, primitive, 0, index_count, 0, 1, &geometry);
 }
 
 // rects: count rectangles (x1, y1, x2, y2), screen coordinates; count 0 clears the whole surface (the window).
@@ -1857,7 +1857,7 @@ void apply_clear(s_port_device *pd, DWORD flags, const float color[4], float z, 
         moved[3] = g_window.height;
         n = 1;
     }
-    port_vk_clear(flags, color, z, stencil, n ? moved : 0, n);
+    port_gpu_clear(flags, color, z, stencil, n ? moved : 0, n);
 }
 
 // The tile a tiling bracket's replay is in (D3DDevice_EndTiling), 0 outside one: a tiled occlusion query adds the
@@ -1870,9 +1870,9 @@ void apply_query(s_port_device *pd, D3DQuery *query, DWORD flags)
         direct_tile_predicated_out(pd))
         return;
     if (flags & D3DISSUE_BEGIN)
-        port_vk_query_begin(query, g_tiling_replay_tile != 0 ? 1u : 0u);
+        port_gpu_query_begin(query, g_tiling_replay_tile != 0 ? 1u : 0u);
     else if (flags & D3DISSUE_END)
-        port_vk_query_end(query);
+        port_gpu_query_end(query);
 }
 
 void apply_resolve(s_port_device *pd, DWORD flags, const int *source_rect, D3DBaseTexture *destination,
@@ -1907,11 +1907,11 @@ void apply_resolve(s_port_device *pd, DWORD flags, const int *source_rect, D3DBa
         point[0] += rect[0] + g_window.x - x1; // what the window clipped off the left / top moves the destination
         point[1] += rect[1] + g_window.y - y1;
     }
-    s_port_vk_texture texture;
+    s_port_gpu_texture texture;
     const bool has_destination = destination && texture_info(destination, &texture);
     const float color[4] = { clear_color ? clear_color[0] : 0.0f, clear_color ? clear_color[1] : 0.0f,
                              clear_color ? clear_color[2] : 0.0f, clear_color ? clear_color[3] : 0.0f };
-    port_vk_resolve(flags, flags & 3u, has_rect ? rect : 0, has_destination ? &texture : 0, (uint32_t)point[0],
+    port_gpu_resolve(flags, flags & 3u, has_rect ? rect : 0, has_destination ? &texture : 0, (uint32_t)point[0],
                     (uint32_t)point[1], level, slice, color, clear_z, clear_stencil);
 }
 
@@ -2123,7 +2123,7 @@ void execute(s_port_device *pd, const DWORD *ops, DWORD count, DWORD select)
 
 #ifdef HALO3_64BIT
 struct s_shell_plan {
-    s_port_vk_surface targets[16];
+    s_port_gpu_surface targets[16];
     unsigned target_count, draws, resolves;
     int width, height, band_height;
     D3DSurface *bound[5], *registered[5], *setup_color;
@@ -2249,7 +2249,7 @@ bool shell_draw(s_shell_plan &p, const unsigned roles[5])
     if (p.viewport[2] <= 0 || p.viewport[3] <= 0)
         return false; // an implicit attachment-sized viewport would change when enlarged
     ++p.draws;
-    return port_vk_shell_draw(p.vs, p.ps, scene, forbidden, p.point_samples, p.origin, shadow,
+    return port_gpu_shell_draw(p.vs, p.ps, scene, forbidden, p.point_samples, p.origin, shadow,
                               p.screen_texel, p.width, p.height, p.flow + k_flow_dwords - 32, first_band) != 0;
 }
 
@@ -2523,7 +2523,7 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
 
 bool shell_preflight(s_shell_plan &p, const s_recording &r)
 {
-    if (!port_vk_shell_available() || g_tiling.count != 4 ||
+    if (!port_gpu_shell_available() || g_tiling.count != 4 ||
         g_tiling.flags != D3DTILING_SKIP_FIRST_TILE_CLEAR || r.failed || r.count < 4)
         return false;
     p.width = g_tiling.rects[0][2];
@@ -2619,18 +2619,18 @@ void execute_shell(s_port_device *pd, const s_recording &r)
 bool try_execute_shell(s_port_device *pd, const s_recording &r)
 {
     s_shell_plan shell = {};
-    const bool single_pass = shell_preflight(shell, r) && port_vk_shell_begin(shell.targets, shell.target_count, shell.height);
-    port_vk_shell_trace(single_pass, shell.draws, shell.resolves, shell.op, shell.ps);
+    const bool single_pass = shell_preflight(shell, r) && port_gpu_shell_begin(shell.targets, shell.target_count, shell.height);
+    port_gpu_shell_trace(single_pass, shell.draws, shell.resolves, shell.op, shell.ps);
     if (!single_pass) return false;
     g_window = {true, 0, 0, shell.width, shell.height};
     snapshot_restore(pd, &g_tiling.begin);
     const int later_bands[] = {0, shell.band_height, shell.width, shell.height};
-    port_vk_clear_logical_targets((g_tiling.clear_color_given ? (DWORD)D3DCLEAR_TARGET : 0u) |
+    port_gpu_clear_logical_targets((g_tiling.clear_color_given ? (DWORD)D3DCLEAR_TARGET : 0u) |
         D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, g_tiling.clear_color, g_tiling.clear_z,
         g_tiling.clear_stencil, later_bands);
-    port_vk_shell_apply_begin_clear(shell.targets, shell.target_count);
+    port_gpu_shell_apply_begin_clear(shell.targets, shell.target_count);
     execute_shell(pd, r);
-    port_vk_shell_end(shell.targets, shell.target_count, g_tiling.rects[3][1], shell.setup_color);
+    port_gpu_shell_end(shell.targets, shell.target_count, g_tiling.rects[3][1], shell.setup_color);
     return true;
 }
 #endif
@@ -2644,7 +2644,7 @@ bool recording_command(s_port_device *pd)
     return true;
 }
 
-// ---- vertical blank (60 Hz, as the console's display; HALO3_FPS: port_vk_vertical_blank_rate) ----
+// ---- vertical blank (60 Hz, as the console's display; HALO3_FPS: port_gpu_vertical_blank_rate) ----
 
 struct s_vblank
 {
@@ -2661,7 +2661,7 @@ s_vblank g_vblank;
 // The vertical blank interrupt: D3D calls the title's callback with the blank's counter and the most recent swap
 // shown (D3DVBLANK_SWAPDONE when this blank showed a new one). rasterizer_globals.cpp counts blanks, paces frames
 // on them (main_time.cpp waits for events[3] / events[4], which the callback sets) and times presents by swap.
-// Above HALO3_FPS=30 the blanks come at the frame rate (port_vk_vertical_blank_rate): the game measures a frame's time
+// Above HALO3_FPS=30 the blanks come at the frame rate (port_gpu_vertical_blank_rate): the game measures a frame's time
 // in blanks of that rate (port_d3d_vertical_blank_rate below), while the video mode keeps reporting 60 Hz.
 DWORD WINAPI vblank_thread(LPVOID)
 {
@@ -2672,7 +2672,7 @@ DWORD WINAPI vblank_thread(LPVOID)
     const bool fast_sim = !gpu() && fast_env != 0 && fast_env[0] != '\0' && fast_env[0] != '0';
     for (;;) {
         // the rate as it is now: the frame rate cap changes live (Start Menu > Settings, port_vk_frame_rate)
-        const LONGLONG rate = fast_sim ? 600ll : (LONGLONG)port_vk_vertical_blank_rate(1);
+        const LONGLONG rate = fast_sim ? 600ll : (LONGLONG)port_gpu_vertical_blank_rate(1);
         if (rate >= 500ll) {
             Sleep(1); // high-rate callbacks can use a coarse wait without spinning
             QueryPerformanceCounter(&next); // anchor precise pacing here if the cap is enabled again
@@ -2811,21 +2811,21 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, void *
     g_hal.state.render_states[D3DRS_PRESENTINTERVAL / 4] =
         pPresentationParameters != 0 ? pPresentationParameters->PresentationInterval : D3DPRESENT_INTERVAL_DEFAULT;
 
-    // The PC renderer (HALO3_VULKAN=1): this device keeps every header and shadow the game's inline code uses and
-    // forwards the GPU work (vulkan_device.h).
-    if (port_vulkan_device_startup(width, height)) {
-        s_port_vk_shadows shadows;
+    // The PC renderer (HALO3_GPU=1): this device keeps every header and shadow the game's inline code uses and
+    // forwards the GPU work (gpu_device.h).
+    if (port_gpu_device_startup(width, height)) {
+        s_port_gpu_shadows shadows;
         shadows.vertex_float = &g_hal_device.m_Constants.VertexShaderF[0].x;
         shadows.pixel_float = &g_hal_device.m_Constants.PixelShaderF[0].x;
         shadows.vertex_bool = (const uint32_t *)g_hal_device.m_Constants.VertexShaderB;
         shadows.pixel_bool = (const uint32_t *)g_hal_device.m_Constants.PixelShaderB;
         shadows.vertex_int = (const uint32_t *)g_hal_device.m_Constants.VertexShaderI;
         shadows.pixel_int = (const uint32_t *)g_hal_device.m_Constants.PixelShaderI;
-        port_vk_set_shadows(&shadows);
-        s_port_vk_surface back;
+        port_gpu_set_shadows(&shadows);
+        s_port_gpu_surface back;
         surface_info(&g_back_buffer, 0, &back);
-        port_vk_set_back_buffer(&back);
-        port_vk_set_render_target(0, &back);
+        port_gpu_set_back_buffer(&back);
+        port_gpu_set_render_target(0, &back);
     }
 
     *ppReturnedDeviceInterface = &g_hal_device;
@@ -2915,16 +2915,16 @@ static void wait_resource_storage(D3DResource *resource)
     switch (resource->Common & D3DCOMMON_TYPE_MASK) {
     case D3DCOMMON_TYPE_VERTEXBUFFER: {
         const auto *vb = (D3DVertexBuffer *)resource;
-        port_vk_record_resource_idle(0, (const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
+        port_gpu_record_resource_idle(0, (const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
         break;
     }
     case D3DCOMMON_TYPE_INDEXBUFFER: {
         const auto *ib = (D3DIndexBuffer *)resource;
-        port_vk_record_resource_idle(0, (const void *)port_tag_decode(ib->Address), ib->Size);
+        port_gpu_record_resource_idle(0, (const void *)port_tag_decode(ib->Address), ib->Size);
         break;
     }
     case D3DCOMMON_TYPE_TEXTURE:
-        port_vk_record_resource_idle(resource, 0, 0);
+        port_gpu_record_resource_idle(resource, 0, 0);
         break;
     }
 }
@@ -2948,14 +2948,14 @@ ULONG WINAPI D3DResource_Release(D3DResource *pThis)
         }
         if (!bound) {
             if (gpu())
-                port_vk_release_surface(pThis);
+                port_gpu_release_surface(pThis);
             pThis->Common &= ~D3DCOMMON_D3DCREATED;
             RtlFreeHeap(GetProcessHeap(), 0, pThis);
         }
     } else if ((pThis->Common & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_TEXTURE &&
                (pThis->Common & D3DCOMMON_D3DCREATED) != 0) {
         bool bound = false;
-        for (DWORD i = 0; i < PORT_VK_SAMPLER_COUNT; i++) {
+        for (DWORD i = 0; i < PORT_GPU_SAMPLER_COUNT; i++) {
             if (g_hal.state.textures[i] == (D3DBaseTexture *)pThis) {
                 bound = true;
                 break;
@@ -2963,8 +2963,8 @@ ULONG WINAPI D3DResource_Release(D3DResource *pThis)
         }
         if (!bound) {
             if (gpu())
-                port_vk_release_texture(pThis);
-            for (DWORD i = 0; i < PORT_VK_SAMPLER_COUNT; i++) {
+                port_gpu_release_texture(pThis);
+            for (DWORD i = 0; i < PORT_GPU_SAMPLER_COUNT; i++) {
                 if (g_texture_headers[i].texture == (const D3DBaseTexture *)pThis)
                     g_texture_headers[i].texture = 0;
             }
@@ -3112,7 +3112,7 @@ D3DVertexShader *WINAPI D3DDevice_CreateVertexShader(CONST DWORD *pFunction)
         memcpy((char *)sh + k_vertex_shader_container, pFunction, container_size);
     sh->Common = D3DCOMMON_TYPE_VERTEXSHADER | D3DCOMMON_D3DCREATED;
     sh->ReferenceCount = 1;
-    register_function(sh, PORT_VK_STAGE_VERTEX, pFunction);
+    register_function(sh, PORT_GPU_STAGE_VERTEX, pFunction);
     return (D3DVertexShader *)sh;
 }
 
@@ -3123,7 +3123,7 @@ D3DPixelShader *WINAPI D3DDevice_CreatePixelShader(CONST DWORD *pFunction)
         return 0;
     sh->Common = D3DCOMMON_TYPE_PIXELSHADER | D3DCOMMON_D3DCREATED;
     sh->ReferenceCount = 1;
-    register_function(sh, PORT_VK_STAGE_PIXEL, pFunction);
+    register_function(sh, PORT_GPU_STAGE_PIXEL, pFunction);
     return (D3DPixelShader *)sh;
 }
 
@@ -3184,7 +3184,7 @@ HRESULT WINAPI D3DQuery_GetData(D3DQuery *pThis, void *pData, DWORD Size, DWORD 
         return S_OK;
     uint32_t samples = 0;
     const bool flush = (GetDataFlags & 1u) != 0; // D3DGETDATA_FLUSH
-    if (!(flush ? port_vk_query_result_flush(pThis, &samples) : port_vk_query_result(pThis, &samples)))
+    if (!(flush ? port_gpu_query_result_flush(pThis, &samples) : port_gpu_query_result(pThis, &samples)))
         return S_FALSE; // rasterizer_occlusions_retrieve keeps it pending and asks again next frame
     if (pData && Size >= sizeof(DWORD))
         ((D3DOCCLUSIONSTATS *)pData)->ZPass = samples;
@@ -3219,7 +3219,7 @@ void WINAPI D3DDevice_SetRenderTarget_External(D3DDevice *pDevice, DWORD RenderT
     if (RenderTargetIndex == 0) {
         D3DSurface *surface = pRenderTarget ? pRenderTarget : pd->state.depth_stencil;
         if (surface) {
-            s_port_vk_surface info;
+            s_port_gpu_surface info;
             surface_info(surface, 0, &info);
             D3DVIEWPORT9 viewport;
             viewport.X = 0;
@@ -3253,7 +3253,7 @@ void WINAPI D3DDevice_SetDepthStencilSurface(D3DDevice *pDevice, D3DSurface *pZS
             a[0] = port_tag_encode(pZStencilSurface);
     }
     if (pd->state.render_targets[0] == 0 && pZStencilSurface) {
-        s_port_vk_surface info;
+        s_port_gpu_surface info;
         surface_info(pZStencilSurface, 0, &info);
         D3DVIEWPORT9 viewport;
         viewport.X = 0;
@@ -3358,7 +3358,7 @@ static UINT lock_size(UINT length, UINT OffsetToLock, UINT SizeToLock)
 }
 
 // A buffer Lock's effect on the device: what memory exports wrote there is read back for the CPU to read
-// (port_vk_buffer_lock), and the device's copies of the buffer are made again from its bytes at their next draw unless
+// (port_gpu_buffer_lock), and the device's copies of the buffer are made again from its bytes at their next draw unless
 // the lock leaves them as they were: D3DLOCK_READONLY with no export read back. The game read-locks the structure's
 // render geometry to sample object lighting (geometry_sampling.cpp read_lock, flags 0x11); counting that as a write
 // demoted those vertex buffers from their device copies to a per-draw copy of the draw's vertex range, which the water's
@@ -3366,11 +3366,11 @@ static UINT lock_size(UINT length, UINT OffsetToLock, UINT SizeToLock)
 static void buffer_lock_gpu(const D3DResource *buffer, char *base, UINT offset, UINT size, DWORD Flags)
 {
     const int read_only = (Flags & D3DLOCK_READONLY) != 0;
-    const int read_back = port_vk_buffer_lock(base + offset, size, read_only);
+    const int read_back = port_gpu_buffer_lock(base + offset, size, read_only);
     if (!read_only && !(buffer->Common & D3DCOMMON_D3DCREATED))
-        port_vk_buffer_written(buffer, base);
+        port_gpu_buffer_written(buffer, base);
     else if (read_back || !read_only)
-        port_vk_resource_touched(buffer);
+        port_gpu_resource_touched(buffer);
 }
 
 void *WINAPI D3DVertexBuffer_Lock(D3DVertexBuffer *pThis, UINT OffsetToLock, UINT SizeToLock, DWORD Flags)
@@ -3399,9 +3399,9 @@ void WINAPI D3DTexture_LockRect(D3DTexture *pThis, UINT Level, D3DLOCKED_RECT *p
     if (!pThis || !pLockedRect)
         return;
     if (gpu()) {
-        port_vk_texture_lock_mode(pThis, Level, 0, (Flags & D3DLOCK_READONLY) != 0);
+        port_gpu_texture_lock_mode(pThis, Level, 0, (Flags & D3DLOCK_READONLY) != 0);
         if ((Flags & D3DLOCK_READONLY) == 0)
-            port_vk_texture_written(pThis);
+            port_gpu_texture_written(pThis);
     }
     XGTEXTURE_DESC desc;
     XGGetTextureDesc(pThis, Level, &desc);
@@ -3419,9 +3419,9 @@ void WINAPI D3DCubeTexture_LockRect(D3DCubeTexture *pThis, D3DCUBEMAP_FACES Face
     if (!pThis || !pLockedRect)
         return;
     if (gpu()) {
-        port_vk_texture_lock_mode(pThis, Level, (UINT)FaceType, (Flags & D3DLOCK_READONLY) != 0);
+        port_gpu_texture_lock_mode(pThis, Level, (UINT)FaceType, (Flags & D3DLOCK_READONLY) != 0);
         if ((Flags & D3DLOCK_READONLY) == 0)
-            port_vk_texture_written(pThis);
+            port_gpu_texture_written(pThis);
     }
     XGTEXTURE_DESC desc;
     XGGetTextureDesc(pThis, Level, &desc);
@@ -3439,9 +3439,9 @@ void WINAPI D3DArrayTexture_LockRect(D3DArrayTexture *pThis, UINT ArrayIndex, UI
     if (!pThis || !pLockedRect)
         return;
     if (gpu()) {
-        port_vk_texture_lock_mode(pThis, Level, ArrayIndex, (Flags & D3DLOCK_READONLY) != 0);
+        port_gpu_texture_lock_mode(pThis, Level, ArrayIndex, (Flags & D3DLOCK_READONLY) != 0);
         if ((Flags & D3DLOCK_READONLY) == 0)
-            port_vk_texture_written(pThis);
+            port_gpu_texture_written(pThis);
     }
     XGTEXTURE_DESC desc;
     XGGetTextureDesc(pThis, Level, &desc);
@@ -3459,9 +3459,9 @@ void WINAPI D3DVolumeTexture_LockBox(D3DVolumeTexture *pThis, UINT Level, D3DLOC
     if (!pThis || !pLockedVolume)
         return;
     if (gpu()) {
-        port_vk_texture_lock_mode(pThis, Level, 0, (Flags & D3DLOCK_READONLY) != 0);
+        port_gpu_texture_lock_mode(pThis, Level, 0, (Flags & D3DLOCK_READONLY) != 0);
         if ((Flags & D3DLOCK_READONLY) == 0)
-            port_vk_texture_written(pThis);
+            port_gpu_texture_written(pThis);
     }
     XGTEXTURE_DESC desc;
     XGGetTextureDesc(pThis, Level, &desc);
@@ -3598,32 +3598,32 @@ HRESULT WINAPI D3DDevice_Reset(D3DDevice *pDevice, D3DPRESENT_PARAMETERS *pPrese
     __builtin_memset(g_hal.state.unbound, 0, sizeof(g_hal.state.unbound));
     g_hal.state.render_states[D3DRS_PRESENTINTERVAL / 4] = pPresentationParameters->PresentationInterval;
     publish_draw(&g_hal);
-    port_vk_invalidate_draw_caches();
-    if (port_vulkan_device_active()) {
+    port_gpu_invalidate_draw_caches();
+    if (port_gpu_device_active()) {
         unsigned int custom_w = 0, custom_h = 0;
         const unsigned int res_scale = port_config_resolution(&custom_w, &custom_h) ? 1u : 0u;
-        port_vk_resize_back_buffer(width, height, res_scale);
-        s_port_vk_surface back;
+        port_gpu_resize_back_buffer(width, height, res_scale);
+        s_port_gpu_surface back;
         surface_info(&g_back_buffer, 0, &back);
-        port_vk_set_back_buffer(&back);
-        port_vk_set_render_target(0, &back);
+        port_gpu_set_back_buffer(&back);
+        port_gpu_set_render_target(0, &back);
     }
     return S_OK;
 }
 
 void WINAPI D3DDevice_AcquireThreadOwnership(D3DDevice *pDevice)
 {
-    if (pDevice == g_hal.device) port_vk_record_acquire();
+    if (pDevice == g_hal.device) port_gpu_record_acquire();
 }
 void WINAPI D3DDevice_ReleaseThreadOwnership(D3DDevice *pDevice)
 {
-    if (pDevice == g_hal.device) port_vk_record_release();
+    if (pDevice == g_hal.device) port_gpu_record_release();
 }
 void WINAPI D3DDevice_Suspend(D3DDevice *pDevice)
 {
-    if (pDevice == g_hal.device) port_vk_record_drain();
+    if (pDevice == g_hal.device) port_gpu_record_drain();
 }
-void WINAPI D3DDevice_BlockUntilIdle(D3DDevice *pDevice) { (void)pDevice; port_vk_record_drain(); }
+void WINAPI D3DDevice_BlockUntilIdle(D3DDevice *pDevice) { (void)pDevice; port_gpu_record_drain(); }
 // The CPU waits until the frame being finished may be shown: D3DRS_PRESENTINTERVAL vertical blanks after the
 // previous Swap (ONE: the next blank, TWO: the second, ...; IMMEDIATE: no wait). This is what paces the game's frames
 // to the display: the title submits at most one frame per presentation interval. Without blanks (no vertical blank
@@ -3647,10 +3647,10 @@ void WINAPI D3DDevice_SynchronizeToPresentationInterval(D3DDevice *pDevice)
     // camera_set_animation_relative) and every object move only on ticks, so every other frame repeats the last, and
     // effects that compare a frame with the previous one alternate (c_screen_postprocess::postprocess_player_view's
     // motion blur: last_world_to_view == world_to_view, no blur; then a whole tick of motion, blur). HALO3_FRAME_BLANKS
-    // (port_vk_frame_blanks, default 2) is the least number of blanks a frame takes; 1 shows frames at the display's rate.
+    // (port_gpu_frame_blanks, default 2) is the least number of blanks a frame takes; 1 shows frames at the display's rate.
     // Above HALO3_FPS=30 the blanks come at the frame rate and the default is 1: the game draws the frames between two
     // ticks interpolated (its render-side interpolation), so no frame repeats the last.
-    const DWORD minimum_blanks = port_vk_frame_blanks();
+    const DWORD minimum_blanks = port_gpu_frame_blanks();
     if (port_vk_frame_rate() == 0u && minimum_blanks <= 1u)
         return;
     if (blanks != 0 && blanks < minimum_blanks)
@@ -3676,14 +3676,14 @@ void WINAPI D3DDevice_Present(D3DDevice *pDevice)
     InterlockedIncrement(&g_vblank.swaps);
     g_vblank.swap_count = g_vblank.count;
     if (gpu())
-        port_vk_present(0);
+        port_gpu_present(0);
 }
 
 void WINAPI D3DDevice_Swap(D3DDevice *pDevice, D3DBaseTexture *pFrontBuffer, CONST D3DVIDEO_SCALER_PARAMETERS *pParameters)
 {
     (void)pDevice; (void)pParameters;
     if (gpu())
-        port_vk_present(pFrontBuffer);
+        port_gpu_present(pFrontBuffer);
     InterlockedIncrement(&g_vblank.swaps); // shown at the next vertical blank
     g_vblank.swap_count = g_vblank.count;
 }
@@ -3693,7 +3693,7 @@ void WINAPI D3DDevice_Swap(D3DDevice *pDevice, D3DBaseTexture *pFrontBuffer, CON
 // calls it only in its PC build (port/GAME-CHANGES.md section M).
 extern "C" unsigned long port_d3d_vertical_blank_rate(void)
 {
-    return port_vk_vertical_blank_rate(0);
+    return port_gpu_vertical_blank_rate(0);
 }
 
 // Whether the game draws frames between two ticks (HALO3_FPS above 30): main_loop_body then publishes every frame in
@@ -3703,11 +3703,11 @@ extern "C" unsigned long port_d3d_frames_between_ticks(void)
     return port_vk_frame_rate() != 30u;
 }
 
-// Whether those frames are interpolated (port_vk_frame_interpolation; HALO3_INTERPOLATE=0 draws them as published):
+// Whether those frames are interpolated (port_gpu_frame_interpolation; HALO3_INTERPOLATE=0 draws them as published):
 // the game's render-side interpolation asks before each frame it draws.
 extern "C" unsigned long port_d3d_frame_interpolation(void)
 {
-    return port_vk_frame_interpolation();
+    return port_gpu_frame_interpolation();
 }
 
 // rasterizer_globals_initialize installs rasterizer_vblank_callback (it reads D3DVBLANKDATA::Swap). The blanks run
@@ -3726,7 +3726,7 @@ void WINAPI D3DDevice_SetVerticalBlankCallback(D3DDevice *pDevice, D3DVBLANKCALL
     }
 }
 
-// The display's gamma: the display controller's LUT, applied to every presented frame (port_vk_set_display_gamma).
+// The display's gamma: the display controller's LUT, applied to every presented frame (port_gpu_set_display_gamma).
 // Halo 3's PWL ramp decodes the 7e3 front buffer to linear and applies the display gamma (rasterizer_LUT_control).
 //
 // The XDK's D3D adapts every ramp to the display before it reaches the LUT (retail d3d9 state.obj: SetGammaRamp at
@@ -3772,11 +3772,11 @@ static float display_linear_to_bt709(float x)
     return x * 4.5f;
 }
 
-// VdGetCurrentDisplayGamma as the port reports it (see above; port_vk_display_gamma_query reads the setting).
+// VdGetCurrentDisplayGamma as the port reports it (see above; port_gpu_display_gamma_query reads the setting).
 static void display_gamma_query(DWORD *type, float *power)
 {
     uint32_t t = 2;
-    port_vk_display_gamma_query(&t, power);
+    port_gpu_display_gamma_query(&t, power);
     *type = t;
 }
 
@@ -3823,7 +3823,7 @@ void WINAPI D3DDevice_SetGammaRamp(D3DDevice *pDevice, DWORD UnusedFlags, CONST 
         display.green[i] = (WORD)(table[pRamp->green[i] >> 6] << 6);
         display.blue[i] = (WORD)(table[pRamp->blue[i] >> 6] << 6);
     }
-    port_vk_set_display_gamma(k_port_vk_display_gamma_ramp, &display.red[0]);
+    port_gpu_set_display_gamma(k_port_gpu_display_gamma_ramp, &display.red[0]);
 }
 
 void WINAPI D3DDevice_GetGammaRamp(D3DDevice *pDevice, D3DGAMMARAMP *pRamp)
@@ -3864,7 +3864,7 @@ void WINAPI D3DDevice_SetPWLGamma(D3DDevice *pDevice, DWORD Flags, CONST D3DPWLG
             out[c][i].Base = (WORD)(table[start] << 6);
             out[c][i].Delta = (WORD)(((DWORD)table[end & 0xffffu] - table[start]) << 6);
         }
-    port_vk_set_display_gamma(k_port_vk_display_gamma_pwl, &display.red[0].Base);
+    port_gpu_set_display_gamma(k_port_gpu_display_gamma_pwl, &display.red[0].Base);
 }
 
 void WINAPI D3DDevice_GetPWLGamma(D3DDevice *pDevice, D3DPWLGAMMA *pRamp)
@@ -3911,12 +3911,12 @@ DWORD WINAPI D3DDevice_InsertFence(D3DDevice *pDevice)
 {
     (void)pDevice;
     const DWORD fence = (DWORD)InterlockedIncrement(&g_null_fence_counter);
-    port_vk_record_fence(fence);
+    port_gpu_record_fence(fence);
     return fence;
 }
 
-void WINAPI D3DDevice_BlockOnFence(DWORD Fence) { port_vk_record_fence_pending(Fence, 1); }
-BOOL WINAPI D3DDevice_IsFencePending(DWORD Fence) { return port_vk_record_fence_pending(Fence, 0); }
+void WINAPI D3DDevice_BlockOnFence(DWORD Fence) { port_gpu_record_fence_pending(Fence, 1); }
+BOOL WINAPI D3DDevice_IsFencePending(DWORD Fence) { return port_gpu_record_fence_pending(Fence, 0); }
 
 // ---- clears and resolves ----
 
@@ -4112,7 +4112,7 @@ void WINAPI D3DDevice_DrawIndexedVerticesUP(D3DDevice *pDevice, D3DPRIMITIVETYPE
                           pVertexStreamZeroData, VertexStreamZeroStride);
 }
 
-// Tessellated patches: the Vulkan layer expands them on the CPU (port_vk_draw_tessellated). Halo 3 draws only its
+// Tessellated patches: the GPU layer expands them on the CPU (port_gpu_draw_tessellated). Halo 3 draws only its
 // water this way (render_water.cpp render_water_draw_indexed_tessellated_primitive: D3DTPT_TRIPATCH, D3DTM_ADAPTIVE,
 // levels 1..15, the factor buffer the water_tessellation pass exported as the index buffer).
 void WINAPI D3DDevice_DrawIndexedTessellatedVertices(D3DDevice *pDevice, D3DTESSPRIMITIVETYPE PrimitiveType,
@@ -4129,7 +4129,7 @@ void WINAPI D3DDevice_DrawIndexedTessellatedVertices(D3DDevice *pDevice, D3DTESS
         return;
     const s_device_state &st = pd->state;
     refresh_placed_resources(pd);
-    port_vk_draw_tessellated(&pd->draw, take_draw_dirty(pd), (DWORD)PrimitiveType, BaseVertexIndex, StartIndex,
+    port_gpu_draw_tessellated(&pd->draw, take_draw_dirty(pd), (DWORD)PrimitiveType, BaseVertexIndex, StartIndex,
                              IndexCount,
                              st.render_states[D3DRS_TESSELLATIONMODE / 4],
                              bits_float(st.render_states[D3DRS_MINTESSELLATIONLEVEL / 4]),
@@ -4137,11 +4137,11 @@ void WINAPI D3DDevice_DrawIndexedTessellatedVertices(D3DDevice *pDevice, D3DTESS
 }
 
 // Memory export (memexport): the draws between BeginExport and EndExport write the resource's memory from their shaders.
-// The renderer keeps a device copy of that memory, which the exporting shaders write (port_vk_begin_export). The
+// The renderer keeps a device copy of that memory, which the exporting shaders write (port_gpu_begin_export). The
 // GPU-effect updates export into vertex buffers (their vertex shaders run as compute shaders); the water tessellation
 // factors into an index buffer; the tiled screenshot into a texture, from its pixel shader
 // (rasterizer_dx9_dynamic_geometry.cpp rasterizer_export_screenshot_tile: the screenshot buffer, which the CPU then
-// locks and encodes: port_vk_begin_texture_export, port_vk_texture_lock).
+// locks and encodes: port_gpu_begin_texture_export, port_gpu_texture_lock).
 void WINAPI D3DDevice_BeginExport(D3DDevice *pDevice, DWORD Index, D3DResource *pResource, DWORD Flags)
 {
     (void)Flags;
@@ -4154,14 +4154,14 @@ void WINAPI D3DDevice_BeginExport(D3DDevice *pDevice, DWORD Index, D3DResource *
     }
     if ((pResource->Common & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_INDEXBUFFER) {
         // Halo 3's water tessellation factors (render_water.cpp render_water_part, entry point water_tessellation):
-        // one 32-bit float an edge into the index buffer the tessellated draw then reads. The Vulkan layer computes
-        // them on the CPU (vulkan_device.cpp water_tessellation_factors).
+        // one 32-bit float an edge into the index buffer the tessellated draw then reads. The GPU layer computes
+        // them on the CPU (gpu_device.cpp water_tessellation_factors).
         const D3DIndexBuffer *ib = (const D3DIndexBuffer *)pResource;
-        port_vk_begin_export(Index, (const void *)port_tag_decode(ib->Address), ib->Size, 4u);
+        port_gpu_begin_export(Index, (const void *)port_tag_decode(ib->Address), ib->Size, 4u);
         return;
     }
     if ((pResource->Common & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_TEXTURE) {
-        port_vk_begin_texture_export(Index, pResource);
+        port_gpu_begin_texture_export(Index, pResource);
         return;
     }
     if ((pResource->Common & D3DCOMMON_TYPE_MASK) != D3DCOMMON_TYPE_VERTEXBUFFER) {
@@ -4175,14 +4175,14 @@ void WINAPI D3DDevice_BeginExport(D3DDevice *pDevice, DWORD Index, D3DResource *
     for (int i = 0; i < k_stream_count && stride == 0; i++)
         if (pd->state.streams[i].buffer == vb)
             stride = pd->state.streams[i].stride ? pd->state.streams[i].stride : binding ? binding->strides[i] : 0u;
-    port_vk_begin_export(Index, (const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u, stride);
+    port_gpu_begin_export(Index, (const void *)port_tag_decode((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u, stride);
 }
 
 void WINAPI D3DDevice_EndExport(D3DDevice *pDevice, DWORD Index, D3DResource *pResource, DWORD Flags)
 {
     (void)pDevice; (void)pResource; (void)Flags;
     if (gpu())
-        port_vk_end_export(Index);
+        port_gpu_end_export(Index);
 }
 
 // The game opens a survey with its own inlined writer (d3d_device_issue_occlusion_query, retail 0x8218f138): it pushes
@@ -4222,7 +4222,7 @@ int port_d3d_tag_shell_bracket()
         const char *v = getenv("HALO3_SHELL_SINGLE_PASS");
         return !v || v[0] != '0';
     }();
-    g_shell.tagged = enabled && g_hal.recording == &g_tiling.recording && port_vk_shell_available();
+    g_shell.tagged = enabled && g_hal.recording == &g_tiling.recording && port_gpu_shell_available();
     return g_shell.tagged;
 }
 
@@ -4294,7 +4294,7 @@ void WINAPI D3DDevice_BeginTiling(D3DDevice *pDevice, DWORD Flags, DWORD Count, 
             clear &= ~(DWORD)(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
         if (clear && live(pd)) {
             const int tile_rect[4] = { 0, 0, g_window.width, g_window.height };
-            port_vk_clear_logical_targets(clear, g_tiling.clear_color, g_tiling.clear_z, g_tiling.clear_stencil, tile_rect);
+            port_gpu_clear_logical_targets(clear, g_tiling.clear_color, g_tiling.clear_z, g_tiling.clear_stencil, tile_rect);
         }
         return;
     }
@@ -4382,7 +4382,7 @@ HRESULT WINAPI D3DDevice_EndTiling(D3DDevice *pDevice, DWORD ResolveFlags, CONST
         // (the tile-size G-buffer, light and depth surfaces), not only the full-size surfaces bound at BeginTiling
         if (clear && live(pd)) {
             const int tile_rect[4] = { 0, 0, g_window.width, g_window.height };
-            port_vk_clear_logical_targets(clear, g_tiling.clear_color, g_tiling.clear_z, g_tiling.clear_stencil, tile_rect);
+            port_gpu_clear_logical_targets(clear, g_tiling.clear_color, g_tiling.clear_z, g_tiling.clear_stencil, tile_rect);
         }
         execute(pd, r->ops + k_payload_header_dwords, r->count - k_payload_header_dwords, D3DPRED_TILE(t));
         pd->state.predication = 0;
@@ -4809,7 +4809,7 @@ void WINAPI D3DDevice_SetTexture(D3DDevice *pDevice, DWORD Sampler, D3DBaseTextu
     if (!pTexture && !pd->state.textures[Sampler])
         return;
     if (pTexture && publishes_draw(pd) && pd->state.textures[Sampler] == pTexture &&
-        Sampler < PORT_VK_SAMPLER_COUNT && texture_header_unchanged(g_texture_headers[Sampler], pTexture))
+        Sampler < PORT_GPU_SAMPLER_COUNT && texture_header_unchanged(g_texture_headers[Sampler], pTexture))
         return;
     apply_texture(pd, Sampler, pTexture);
     if (!pTexture)
@@ -4955,13 +4955,13 @@ void WINAPI D3DDevice_GetClipPlane(D3DDevice *pDevice, DWORD Index, float *pPlan
 VOID WINAPI XGRegisterVertexShader(IDirect3DVertexShader9 *pShader, VOID *pPhysicalPart)
 {
     (void)pPhysicalPart;
-    register_tag_object(pShader, PORT_VK_STAGE_VERTEX);
+    register_tag_object(pShader, PORT_GPU_STAGE_VERTEX);
 }
 
 VOID WINAPI XGRegisterPixelShader(IDirect3DPixelShader9 *pShader, VOID *pPhysicalPart)
 {
     (void)pPhysicalPart;
-    register_tag_object(pShader, PORT_VK_STAGE_PIXEL);
+    register_tag_object(pShader, PORT_GPU_STAGE_PIXEL);
 }
 
 // ---- render and sampler states set by name (the inline D3DDevice_SetRenderState with a constant state) ----
@@ -5177,5 +5177,5 @@ void XGOffsetResourceAddress(void *resource, void *address)
     D3DResource *header = (D3DResource *)resource;
     XGOffsetResourceAddress(header, address);
     if (header && address && (header->Common & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_TEXTURE)
-        port_vk_texture_header_changed();
+        port_gpu_texture_header_changed();
 }

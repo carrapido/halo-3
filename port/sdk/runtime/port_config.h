@@ -18,7 +18,7 @@
 //   - otherwise the user's: ~/Library/Application Support/Halo3/halo3.ini, with the data in the same folder.
 // halo3.ini is used (and written with every setting and what it does when it does not exist) by a player's launch:
 // one in a desktop session that leaves the window to the game (HALO3_HEADLESS != 1, HALO3_WINDOW unset,
-// HALO3_VULKAN unset or 1). Such a launch also opens the window and the renderer (HALO3_WINDOW=1, HALO3_VULKAN=1; [display]
+// HALO3_GPU unset or 1). Such a launch also opens the window and the renderer (HALO3_WINDOW=1, HALO3_GPU=1; [display]
 // renderer picks its graphics API), turns System Link on and finds the shader pack (next to the executable, in the
 // game folder or the data folder) by itself. Any other launch (a script or harness that sets HALO3_WINDOW, 0 or 1; no
 // display) reads no halo3.ini and sets nothing unless HALO3_CONFIG names one, so scripted and test runs never depend
@@ -41,7 +41,7 @@ enum port_setting {
     PORT_SETTING_RES_SCALE,     // [display] res_scale      HALO3_RES_SCALE      1 | 2 | 3
     PORT_SETTING_FPS_CAP,       // [display] fps_cap        HALO3_FPS            0 (uncapped) | 30..1000          (live)
     PORT_SETTING_VSYNC,         // [display] vsync          HALO3_VSYNC          auto | 1 | 0                     (live)
-    PORT_SETTING_RENDERER,      // [display] renderer       HALO3_RENDERER       auto | vulkan (| metal on macOS)
+    PORT_SETTING_RENDERER,      // [display] renderer       HALO3_RENDERER       auto | metal
     PORT_SETTING_HD_TEXT,       // [display] hd_text        HALO3_HD_TEXT        0 | 1                            (live)
     PORT_SETTING_DRAW_DISTANCE, // [display] draw_distance  HALO3_DRAW_DISTANCE  1 | 2 | 4                        (live)
     PORT_SETTING_ANISOTROPY,    // [display] anisotropy     HALO3_ANISOTROPY     0 | 4 | 8 | 16                   (live)
@@ -114,7 +114,7 @@ int port_config_restart_pending(int setting);
 int port_config_set(int setting, const char *value);
 // Writes the settings to halo3.ini, keeping the file's comments, other keys and order, and adding what it lacks (a new
 // file has every setting with what it does). Returns 0 (ERROR_SUCCESS), ERROR_NOT_SUPPORTED (50) when no halo3.ini is
-// in use, or the host's Win32 error. Any thread; not under a lock of the caller's that the game's threads wait on (it
+// in use, or the host's error as an XDK ERROR_* code. Any thread; not under a lock of the caller's that the game's threads wait on (it
 // writes and flushes a file).
 unsigned long port_config_save(void);
 

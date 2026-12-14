@@ -491,8 +491,8 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, f
 // preset like any controller.
 //
 // Window entries "<ms>:<what>=<value>" are the game window's own events instead: delivered once each, in order, at the
-// first poll at or after their time, through the same entries the game window's keys and mouse take (window_linux.c,
-// window_windows.c), so headless runs operate the window as a keyboard and mouse would:
+// first poll at or after their time, through the same entries the game window's keys and mouse take (window_macos.mm),
+// so headless runs operate the window as a keyboard and mouse would:
 //   key=<name>[:<ms>]   (the in-game guide, guide_ingame.h) a key pressed, held <ms> (default 100: less than the menus'
 //                       hold delay, so one step) and let go: up, down, left, right, pageup, pagedown, enter, space,
 //                       escape, backspace, tab (RB), shifttab (LB), home (the Guide button), paste (Ctrl+V); an arrow

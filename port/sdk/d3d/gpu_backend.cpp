@@ -19,10 +19,7 @@ struct s_backend_entry {
 };
 
 const s_backend_entry k_backends[] = {
-#if defined(__APPLE__)
     { k_gpu_backend_metal, "metal", "metal3-pipelines.bin", metal_gpu_backend_create },
-#endif
-    { k_gpu_backend_vulkan, "vulkan", "pipeline_cache.bin", vulkan_gpu_backend_create },
 };
 
 const s_backend_entry *backend_entry(uint32_t kind)
@@ -98,20 +95,6 @@ size_t format_decimal(char *out, uint32_t value)
 
 extern "C" {
 
-#ifdef HALO3_64BIT
-uint32_t vulkan_gpu_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                                 s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
-
-uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                              s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height)
-{
-    // Vulkan's compute gather only; other backends (Metal) take the frontend's rectangle copies (0)
-    if (gpu == 0 || gpu->caps.kind != k_gpu_backend_vulkan)
-        return 0;
-    return vulkan_gpu_gather_depth(gpu, source, destination, parameters, offset, width, height);
-}
-#endif
-
 // ---- selection ----
 
 uint32_t gpu_renderer_requested(void)
@@ -119,16 +102,9 @@ uint32_t gpu_renderer_requested(void)
     const char *text = getenv("HALO3_RENDERER");
     if (text == 0 || text[0] == '\0' || equals_ignoring_case(text, "auto"))
         return k_gpu_renderer_auto;
-#ifdef __APPLE__
-    if (equals_ignoring_case(text, "metal")) return k_gpu_renderer_metal;
-#endif
-    if (equals_ignoring_case(text, "vulkan"))
-        return k_gpu_renderer_vulkan;
-#ifdef __APPLE__
-    port_write_error("renderer: HALO3_RENDERER is not auto, metal or vulkan; using auto\n");
-#else
-    port_write_error("renderer: HALO3_RENDERER is not auto or vulkan; using auto\n");
-#endif
+    if (equals_ignoring_case(text, "metal"))
+        return k_gpu_renderer_metal;
+    port_write_error("renderer: HALO3_RENDERER is not auto or metal; using auto\n");
     return k_gpu_renderer_auto;
 }
 
@@ -140,29 +116,16 @@ int gpu_renderer_fallback_allowed(void)
 
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
 {
-#ifdef __APPLE__
-    if (request == k_gpu_renderer_metal || request == k_gpu_renderer_auto) {
-        out_kinds[0] = k_gpu_backend_metal;
-        if (!gpu_renderer_fallback_allowed()) return 1;
-        out_kinds[1] = k_gpu_backend_vulkan;
-        return 2;
-    }
-    if (request == k_gpu_renderer_vulkan) {
-        out_kinds[0] = k_gpu_backend_vulkan;
-        if (!gpu_renderer_fallback_allowed()) return 1;
-        out_kinds[1] = k_gpu_backend_metal;
-        return 2;
-    }
-#endif
+    // Metal is the only backend: auto and metal both ask for it, with nothing to fall back to
     (void)request;
-    out_kinds[0] = k_gpu_backend_vulkan;
+    out_kinds[0] = k_gpu_backend_metal;
     return 1;
 }
 
 const char *gpu_backend_pipeline_cache_file(uint32_t kind)
 {
     const s_backend_entry *entry = backend_entry(kind);
-    return entry != 0 ? entry->pipeline_cache_file : "pipeline_cache.bin";
+    return entry != 0 ? entry->pipeline_cache_file : "metal3-pipelines.bin";
 }
 
 const char *gpu_backend_name(uint32_t kind)

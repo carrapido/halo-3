@@ -96,7 +96,7 @@ MetalPipelineState &pstate(MetalBackend &b)
         s->options = [MTLCompileOptions new];
         s->options.languageVersion = MTLLanguageVersion3_0;
         s->options.preserveInvariance = YES; // [[position, invariant]]
-        s->options.fastMathEnabled = NO;     // IEEE results, as the Vulkan SPIR-V (no fast-math reassociation)
+        s->options.fastMathEnabled = NO;     // IEEE results, as the SPIR-V (no fast-math reassociation)
         s->libraries = [NSMutableArray array];
         s->library_names = [NSMutableArray array];
         bool off = false, on = true;
@@ -833,7 +833,7 @@ void metal_pipeline_dynamic_state(MetalBackend &b, const s_gpu_graphics_state &s
     out.cull = state.cull_mode == k_gpu_cull_front ? MTLCullModeFront
                : state.cull_mode == k_gpu_cull_back ? MTLCullModeBack : MTLCullModeNone;
     // D3D's orientation (gpu_backend.h e_gpu_front_face): Metal's viewport already has D3D's y-down framebuffer and
-    // y-up NDC (Vulkan's negative-height viewport), so the D3D winding holds as it is
+    // y-up NDC, so the D3D winding holds as it is
     out.winding = state.front_face == k_gpu_front_face_counter_clockwise ? MTLWindingCounterClockwise
                                                                          : MTLWindingClockwise;
     out.fill = state.polygon_mode == k_gpu_polygon_line ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;

@@ -13,7 +13,7 @@
 //     buffers->current_frame (the one before is the reference) and makes it current, which is the set the game
 //     shows (bink_try_to_decompress_frame: its next set is current + 1, else 0, as here). The planes are the game's
 //     linear L8 textures (D3DFMT_LIN_L8: Y, Cr, Cb, alpha; rows BufferPitch apart): the CPU writes them, so every
-//     decoded plane is reported to the renderer (port_vk_texels_written), the step the console's GPU did not need;
+//     decoded plane is reported to the renderer (port_gpu_texels_written), the step the console's GPU did not need;
 //   - last_decompressed_frame (the game decodes when frame differs from it), video_on (0: BinkDoFrame skips the
 //     video; the game clears it to pre-roll sound from before a key frame), sound_on, playback_start (the clock:
 //     the game zeroes it after a seek, BinkPause moves it across a pause), paused;
@@ -47,7 +47,7 @@
 #include "bink/radcb.h"
 #include "bink/rad_timer.h"
 #include "bink_codec.h"
-#include "../d3d/vulkan_device.h"
+#include "../d3d/gpu_device.h"
 #include "../audio/port_audio.h"
 
 static_assert(offsetof(s_bink_info, io_callback_control) == offsetof(bink_read_state, io_callback_control));
@@ -434,7 +434,7 @@ void texels_written(const s_bink_frame_buffers *buffers, const bink_video_planes
     const unsigned heights[4] = { buffers->y_height, buffers->chroma_height, buffers->chroma_height, buffers->y_height };
     for (int p = 0; p < 4; p++)
         if (planes->data[p] != 0)
-            port_vk_texels_written(planes->data[p], planes->pitch[p] * heights[p]);
+            port_gpu_texels_written(planes->data[p], planes->pitch[p] * heights[p]);
 }
 
 void decode_video(s_bink *b, unsigned frame)

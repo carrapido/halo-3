@@ -1,11 +1,11 @@
 /*
  * xenos_spirv_abi.h — the binding contract between the AOT Xenos-microcode -> SPIR-V translator
  * (port/tools/xenos_spirv, Odin package `xenos`; shader pack version 3, port/tools/shaderpack --xenos) and
- * port/sdk/d3d/vulkan_device.cpp.
+ * port/sdk/d3d/gpu_device.cpp (run on Metal as MSL that SPIRV-Cross makes from the SPIR-V).
  *
  * Mirrors port/tools/xenos_spirv/abi.odin (XE_ABI_VERSION is its ABI_VERSION; the pack records it). Every translated
  * module (VS, PS, memexport CS, water TES) and the two tessellation helpers use the same universal pipeline layout, so
- * one VkPipelineLayout serves all of them:
+ * one pipeline layout serves all of them:
  *
  *   set 0  per-draw constants, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER(_DYNAMIC), stage flags VS|TES|FS|CS
  *          binding 0  xe_system            (sizeof 288)
@@ -22,8 +22,8 @@
  *          binding 96 + n   2D-array image view (tfetch3D, fetch constant dimension stacked 2D)
  *          binding 128 + 32*v + n  sampler variant v (XE_SAMPLER_*): the fetch constant / D3D sampler state with the
  *                                  instruction filter override; mipLodBias = the fetch constant LOD bias
- *   ABI 5 has no push constants; vertex streams and memexport destinations by VkDeviceAddress
- *   (bufferDeviceAddress, core and mandatory in Vulkan 1.3).
+ *   ABI 5 has no push constants; vertex streams and memexport destinations by device address
+ *   (bufferDeviceAddress; MTLBuffer.gpuAddress on Metal).
  *   ABI 6 replaces float bindings 1 and 2 with immutable arena chunks. Its push constants hold the arena
  *   base address and stage-local chunk, image and sampler table offsets. Set 1 uses five descriptor arrays.
  *
@@ -109,7 +109,7 @@ typedef struct xe_system {
                                      (D3D12: z = byte offset in UAV u{entry}, w unused):
                                      a stream whose base (eA.x low 30 bits) is inside one writes at its offset */
     float point[4];           /* 144 xy: point size min/max (guest pixels), zw: guest pixel -> NDC scale (2 / the guest
-                                     viewport size: the D3D12 point GS; unused by Vulkan) */
+                                     viewport size: a point GS; unused with native point sprites) */
     uint32_t vertex[4];       /* 160 x: vertex index offset (int, added to gl_VertexIndex / gl_PrimitiveID; D3D12 adds it to
                                      SV_VertexID, so it also carries BaseVertexLocation / StartVertexLocation there,
                                      except for tessellated draws: SV_PrimitiveID, the patch offset alone),

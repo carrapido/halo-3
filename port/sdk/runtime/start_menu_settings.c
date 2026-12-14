@@ -459,7 +459,7 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
         } else {
             copy(item->detail, sizeof(item->detail), port_l10n_get(PORT_L10N_UNAVAILABLE));
             item->enabled = 0;
-            copy(item->hint, sizeof(item->hint), port_l10n_get(PORT_L10N_SET_SHADER_PACK_NEED_VULKAN));
+            copy(item->hint, sizeof(item->hint), port_l10n_get(PORT_L10N_SET_SHADER_PACK_UNAVAILABLE));
         }
         return;
     }

@@ -1,10 +1,9 @@
-// port/sdk/runtime (both hosts): pure virtual calls, as the MSVC runtime the game was built against (LIBCMT) handles
+// port/sdk/runtime: pure virtual calls, as the MSVC runtime the game was built against (LIBCMT) handles
 // them. A vtable slot of an abstract method points at _purecall. It calls the handler the game installed with
 // _set_purecall_handler (the shell installs one that halts with a report), then ends the process; a handler that
 // returns does not resume the call.
 //
-// One definition for both hosts: on Windows the game's own _purecall must not be msvcrt.dll's, which ignores the
-// handler set here.
+// The game's own _purecall: the handler set here is the one it calls.
 #include "port_runtime.h"
 
 typedef void (PORT_MS_ABI *port_purecall_handler)(void);

@@ -2,9 +2,9 @@
 #define PORT_D3D_GPU_HOST_H
 
 /*
- * Host threads for the renderer's background work (the pipeline prewarm of vulkan_device.cpp, which every backend's
- * pipeline creation runs on): plain host threads that run only host code (graphics API object creation), outside the
- * game's thread model. port/sdk/runtime/gpu_host_linux.c (pthreads), gpu_host_windows.c (Win32).
+ * Host threads for the renderer's background work (the pipeline prewarm and recording thread of gpu_device.cpp):
+ * plain host threads that run only host code (graphics API object creation), outside the game's thread model.
+ * port/sdk/runtime/gpu_host_macos.c (pthreads).
  */
 
 #ifdef __cplusplus
@@ -27,8 +27,7 @@ void port_gpu_thread_set_low_priority(void);
 /* Logical processors available to the process (at least 1). */
 unsigned int port_gpu_cpu_count(void);
 /* The calling thread's CPU time so far, in milliseconds (HALO3_FRAME_TRACE: the draw thread's CPU time a frame, which
- * other processes on the host do not inflate); negative where the host has no such clock fine enough (Windows:
- * GetThreadTimes counts in scheduler quanta). */
+ * other processes on the host do not inflate); negative where the host has no such clock fine enough. */
 double port_gpu_thread_cpu_ms(void);
 
 #ifdef __cplusplus

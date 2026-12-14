@@ -2,17 +2,14 @@
 // resolved colors are scaled by 2^bias on their way out of EDRAM. Writes a rectangle of the source render target,
 // scaled, into the same rectangle of a scratch image of the same format, from which the resolve copies as usual.
 //
-// Two builds of this file (do not edit the headers by hand):
-//   resolve_scale_spirv.h: the R16G16B16A16_SFLOAT scratch image (the 7e3 / float16 EDRAM targets);
+// Two builds of this file, both in halo3.metallib (port/tools/metal/shaders.py):
+//   h3_resolve_scale: the R16G16B16A16_SFLOAT scratch image (the 7e3 / float16 EDRAM targets);
 //     dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/resolve_scale.hlsl -Fo <out>.spv
-//   resolve_scale_any_spirv.h (-D RESOLVE_SCALE_ANY_FORMAT): a scratch image of any float format (the 16_16 /
+//   h3_resolve_scale_RESOLVE_SCALE_ANY_FORMAT (-D RESOLVE_SCALE_ANY_FORMAT): a scratch image of any float format (the 16_16 /
 //     16_16_16_16 fixed-point EDRAM targets, R32G32[B32A32]_SFLOAT), written without a declared storage format
 //     (shaderStorageImageWriteWithoutFormat, as pwl_convert.hlsl);
 //     dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 -D RESOLVE_SCALE_ANY_FORMAT \
 //         port/sdk/d3d/resolve_scale.hlsl -Fo <out>.spv
-//   od -An -tx4 -v <out>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/resolve_scale.hlsl -Fo <out>.dxil
 
 #include "helper_binding.hlsli"
 

@@ -1,14 +1,13 @@
-// port/sdk/d3d: the PC renderer behind the Xbox D3D device (vulkan_device.h): its Xenos GPU frontend. Host code
-// (halo3_gpu): the D3D device (null_device.cpp, built against the XDK) describes its state in vulkan_device.h's plain
+// port/sdk/d3d: the PC renderer behind the Xbox D3D device (gpu_device.h): its Xenos GPU frontend. Host code
+// (halo3_gpu): the D3D device (null_device.cpp, built against the XDK) describes its state in gpu_device.h's plain
 // structures; this file turns it into GPU work (render targets and EDRAM aliasing, resolves, textures, constants, vertex
-// fetch, memexport, pipelines from the shader pack, presentation) and owns the frontend caches. The GPU seam selects
-// Vulkan or Direct3D 12. Vulkan supplies the native graphics bind and cropped depth resolve paths.
+// fetch, memexport, pipelines from the shader pack, presentation) and owns the frontend caches. The GPU seam
+// (gpu_backend.h) runs it on the native Metal backend (metal_*.mm).
 #include "../runtime/port_cpu.h"
 #include "../include/port_tag_address.h"
-#include "vulkan_device.h"
+#include "gpu_device.h"
 
 #include "gpu_backend.h"
-#include "gpu_fastpath.h"
 #include "gpu_texture_filter.h"
 #include "gpu_crt.h"
 #include "pipeline_cache.h"
@@ -21,10 +20,6 @@
 #include "../runtime/port_config.h"
 #include "../runtime/port_runtime.h"
 #include "../runtime/port_window.h"
-#ifdef __ANDROID__
-#include "../runtime/platform_android.h"
-#include <pthread.h>
-#endif
 #include "../kernel/storage.h"
 #include "../input/port_input.h"
 extern "C" {
@@ -34,7 +29,7 @@ extern "C" {
 // The SDK's performance counter (port/sdk/kernel/time_*.c): frame timing only (HALO3_FRAME_STATS).
 extern "C" int PORT_MS_ABI QueryPerformanceCounter(long long *count);
 extern "C" int PORT_MS_ABI QueryPerformanceFrequency(long long *frequency);
-// The SDK's thread id (port/sdk/kernel/kernel_linux.c; the forwarded Win32 call on Windows).
+// The SDK's thread id (port/sdk/kernel).
 extern "C" uint32_t PORT_MS_ABI GetCurrentThreadId(void);
 extern "C" void PORT_MS_ABI Sleep(uint32_t milliseconds);
 extern "C" PORT_MS_ABI unsigned int port_config_anisotropy(void);
@@ -44,52 +39,51 @@ static_assert(sizeof(void *) != 8 || (sizeof(s_port_d3d_texture_source) == 72 &&
     offsetof(s_port_d3d_texture_source, base) == 0 && offsetof(s_port_d3d_texture_source, mip) == 8 &&
     offsetof(s_port_d3d_texture_source, desc) == 16 && offsetof(s_port_d3d_texture_source, identifier) == 44 &&
     offsetof(s_port_d3d_texture_source, fetch_constant) == 48), "s_port_d3d_texture_source 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_surface) == 40 &&
-    offsetof(s_port_vk_surface, key) == 0 && offsetof(s_port_vk_surface, msaa_samples) == 32), "s_port_vk_surface 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_texture) == 88 &&
-    offsetof(s_port_vk_texture, key) == 0 && offsetof(s_port_vk_texture, generation) == 8 &&
-    offsetof(s_port_vk_texture, source) == 16), "s_port_vk_texture 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || sizeof(s_port_vk_sampler_state) == 52, "s_port_vk_sampler_state size mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_sampler) == 144 &&
-    offsetof(s_port_vk_sampler, texture) == 0 && offsetof(s_port_vk_sampler, state) == 88 &&
-    offsetof(s_port_vk_sampler, bound) == 140), "s_port_vk_sampler 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || sizeof(s_port_vk_render_state) == 148, "s_port_vk_render_state size mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_stream) == 32 &&
-    offsetof(s_port_vk_stream, key) == 0 && offsetof(s_port_vk_stream, data) == 8), "s_port_vk_stream 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_indices) == 32 &&
-    offsetof(s_port_vk_indices, key) == 0 && offsetof(s_port_vk_indices, data) == 8), "s_port_vk_indices 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_draw) == 4776 &&
-    offsetof(s_port_vk_draw, state) == 24 && offsetof(s_port_vk_draw, streams) == 216 &&
-    offsetof(s_port_vk_draw, indices) == 728 && offsetof(s_port_vk_draw, samplers) == 760 &&
-    offsetof(s_port_vk_draw, clip_plane_enable) == 4504 && offsetof(s_port_vk_draw, point_size_max) == 4620 &&
-    offsetof(s_port_vk_draw, samplers_any_gen) == 4748 && offsetof(s_port_vk_draw, vp_gen) == 4752 &&
-    offsetof(s_port_vk_draw, vs_chunk_gen) == 4760 && offsetof(s_port_vk_draw, ps_chunk_gen) == 4768),
-    "s_port_vk_draw 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_geometry) == 56 &&
-    offsetof(s_port_vk_geometry, stream0) == 0 && offsetof(s_port_vk_geometry, indices) == 32 &&
-    offsetof(s_port_vk_geometry, declaration) == 40 && offsetof(s_port_vk_geometry, stream_mask) == 48),
-    "s_port_vk_geometry 64-bit ABI mismatch");
-static_assert(PORT_VK_SAMPLER_COUNT == 26 && PORT_VK_DIRTY_SAMPLER(25) == (1ull << 63),
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_surface) == 40 &&
+    offsetof(s_port_gpu_surface, key) == 0 && offsetof(s_port_gpu_surface, msaa_samples) == 32), "s_port_gpu_surface 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_texture) == 88 &&
+    offsetof(s_port_gpu_texture, key) == 0 && offsetof(s_port_gpu_texture, generation) == 8 &&
+    offsetof(s_port_gpu_texture, source) == 16), "s_port_gpu_texture 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || sizeof(s_port_gpu_sampler_state) == 52, "s_port_gpu_sampler_state size mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_sampler) == 144 &&
+    offsetof(s_port_gpu_sampler, texture) == 0 && offsetof(s_port_gpu_sampler, state) == 88 &&
+    offsetof(s_port_gpu_sampler, bound) == 140), "s_port_gpu_sampler 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || sizeof(s_port_gpu_render_state) == 148, "s_port_gpu_render_state size mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_stream) == 32 &&
+    offsetof(s_port_gpu_stream, key) == 0 && offsetof(s_port_gpu_stream, data) == 8), "s_port_gpu_stream 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_indices) == 32 &&
+    offsetof(s_port_gpu_indices, key) == 0 && offsetof(s_port_gpu_indices, data) == 8), "s_port_gpu_indices 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_draw) == 4776 &&
+    offsetof(s_port_gpu_draw, state) == 24 && offsetof(s_port_gpu_draw, streams) == 216 &&
+    offsetof(s_port_gpu_draw, indices) == 728 && offsetof(s_port_gpu_draw, samplers) == 760 &&
+    offsetof(s_port_gpu_draw, clip_plane_enable) == 4504 && offsetof(s_port_gpu_draw, point_size_max) == 4620 &&
+    offsetof(s_port_gpu_draw, samplers_any_gen) == 4748 && offsetof(s_port_gpu_draw, vp_gen) == 4752 &&
+    offsetof(s_port_gpu_draw, vs_chunk_gen) == 4760 && offsetof(s_port_gpu_draw, ps_chunk_gen) == 4768),
+    "s_port_gpu_draw 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_geometry) == 56 &&
+    offsetof(s_port_gpu_geometry, stream0) == 0 && offsetof(s_port_gpu_geometry, indices) == 32 &&
+    offsetof(s_port_gpu_geometry, declaration) == 40 && offsetof(s_port_gpu_geometry, stream_mask) == 48),
+    "s_port_gpu_geometry 64-bit ABI mismatch");
+static_assert(PORT_GPU_SAMPLER_COUNT == 26 && PORT_GPU_DIRTY_SAMPLER(25) == (1ull << 63),
     "draw dirty mask ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_resource) == 24 &&
-    offsetof(s_port_vk_compute_resource, storage) == 0 && offsetof(s_port_vk_compute_resource, binding) == 8),
-    "s_port_vk_compute_resource 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_constants) == 24 &&
-    offsetof(s_port_vk_compute_constants, data) == 8), "s_port_vk_compute_constants 64-bit ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(s_port_vk_compute_dispatch) == 40 &&
-    offsetof(s_port_vk_compute_dispatch, resources) == 0 && offsetof(s_port_vk_compute_dispatch, constants) == 8 &&
-    offsetof(s_port_vk_compute_dispatch, explicit_index) == 16), "s_port_vk_compute_dispatch 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_resource) == 24 &&
+    offsetof(s_port_gpu_compute_resource, storage) == 0 && offsetof(s_port_gpu_compute_resource, binding) == 8),
+    "s_port_gpu_compute_resource 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_constants) == 24 &&
+    offsetof(s_port_gpu_compute_constants, data) == 8), "s_port_gpu_compute_constants 64-bit ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(s_port_gpu_compute_dispatch) == 40 &&
+    offsetof(s_port_gpu_compute_dispatch, resources) == 0 && offsetof(s_port_gpu_compute_dispatch, constants) == 8 &&
+    offsetof(s_port_gpu_compute_dispatch, explicit_index) == 16), "s_port_gpu_compute_dispatch 64-bit ABI mismatch");
 
-uint32_t g_port_vk_resource_touch_epoch = 1; // atomic: the pager and render thread share it
+uint32_t g_port_gpu_resource_touch_epoch = 1; // atomic: the pager and render thread share it
 
 namespace {
 
-// Vulkan pipeline wrappers read the layout table. Let workers compile in parallel and exclude operations that can
+// Backend pipeline wrappers read the layout table. Let workers compile in parallel and exclude operations that can
 // add a layout (including lazy image passes). Library compilation and optimization use only raw handles.
 s_port_gpu_monitor *g_xe_link_layout_monitor;
 uint32_t g_xe_layout_readers;
 uint32_t g_xe_layout_writers;
-bool g_vk_display_gamma_initialized, g_vk_reinterpret_7e3_initialized;
 
 struct s_xe_layout_lock {
     bool read_only;
@@ -128,18 +122,6 @@ template <typename F, typename... T> auto xe_layout_call(F op, T... args) -> dec
 {
     s_xe_layout_lock lock;
     return op(args...);
-}
-
-// On valid input these Vulkan image passes create their layout once or remember a permanent failure.
-template <typename F, typename... T>
-void xe_layout_call_once(bool &initialized, bool valid, F op, s_gpu_backend *gpu, T... args)
-{
-    if (initialized) {
-        op(gpu, args...);
-        return;
-    }
-    xe_layout_call(op, gpu, args...);
-    initialized = valid && gpu->caps.kind == k_gpu_backend_vulkan;
 }
 
 // ---- small containers ----
@@ -361,13 +343,7 @@ struct s_shader_entry {
     // Cached stage-level descriptor table indices for Performance Shaders (valid within g_source_frame).
     uint64_t stage_float_chunks;
     uint32_t stage_sampler_mask;
-    bool stage_reads_flow, stage_cacheable;
-    uint64_t stage_cache_frame;
-    gpu_bind_group stage_cache_set;
-    uint32_t stage_cache_float_gen, stage_cache_flow_gen, stage_cache_samplers_gen;
-    uint32_t stage_cache_view_epoch, stage_cache_resolve_epoch, stage_cache_touch_epoch, stage_cache_clip;
-    uint32_t stage_slot_gen[PORT_VK_SAMPLER_COUNT];
-    uint32_t stage_cache_indices[k_source_pixel_indices];
+    bool stage_reads_flow;
     uint32_t source_color_outputs; // 0 until reflected, all four slots if reflection is inconclusive
     // the sampler bindings its SPIR-V compares through (SampleCmp: OpImage*Dref*), set << 16 | binding
     // (shader_compare_samplers; compare_scanned 0 until looked at)
@@ -388,8 +364,8 @@ struct s_target_entry {
     const void *key;
     uint32_t width, height, d3d_format, host_format, depth;
     uint32_t host_width, host_height;
-    uint32_t logical_target; // s_port_vk_surface::logical_target
-    int32_t color_exp_bias;  // s_port_vk_surface::color_exp_bias: draws scale their color output by 2^bias
+    uint32_t logical_target; // s_port_gpu_surface::logical_target
+    int32_t color_exp_bias;  // s_port_gpu_surface::color_exp_bias: draws scale their color output by 2^bias
     uint32_t content;        // logical-target contents the image holds (g_logical_serial when drawn)
     // logical-target contents written by a color draw that sampled a depth resolve of this same logical target
     // (restoring a depth buffer by drawing its resolved bits back as color): index + 1 of that texture entry, valid
@@ -402,9 +378,9 @@ struct s_target_entry {
     uint32_t shell_height, strip_height;
     uint32_t back_buffer;
     uint32_t scale;         // host pixels per guest pixel (target_res_scale: 1 for post-process targets)
-    uint32_t msaa;          // s_port_vk_surface::msaa_samples: the image holds one sample per pixel, sample 0 of a
+    uint32_t msaa;          // s_port_gpu_surface::msaa_samples: the image holds one sample per pixel, sample 0 of a
                             // multisampled view over another surface's logical depth target (gather_depth_samples)
-    // Deferred full-target clear recorded when not inside a render pass: folded into VK_ATTACHMENT_LOAD_OP_CLEAR when
+    // Deferred full-target clear recorded when not inside a render pass: folded into the pass's clear load action when
     // ensure_pass() opens for a draw, or flushed if another operation reads this target first.
     uint32_t pending_clear_flags;
     float pending_clear_color[4];
@@ -424,7 +400,7 @@ struct s_texture_entry {
     uint32_t depth_float;         // a depth resolve of a 24_8_FLOAT (D24FS8) surface: 20e4 float, else unorm24
     uint32_t as_array;      // a 3D texture uploaded as a 2D array (texture_view)
     uint32_t raw_gamma;     // uploaded components stay encoded for shader-side fetch conversion
-    // CPU reads of resolved memory (port_vk_texture_lock): once the game has locked it, every resolve into it is also
+    // CPU reads of resolved memory (port_gpu_texture_lock): once the game has locked it, every resolve into it is also
     // copied into `readback`, which the next lock writes into the texture's memory, as the console's resolve writes it
     uint32_t cpu_read;
     s_gpu_buffer *readback;
@@ -461,8 +437,8 @@ struct s_texture_entry {
     // HALO3_TEXTURE_RECHECK: a hash of the source texels at conversion (texture_view compares it on every bind)
     uint64_t source_hash;
     uint32_t source_checked;  // g_presented when it was last compared
-    // Deferred 7e3 resolve (port_vk_resolve -> port_vk_present): when a 7e3 target is resolved directly into a
-    // 2_10_10_10 texture (usually the front buffer), defer gpu_cmd_reinterpret_7e3 so port_vk_present can fuse
+    // Deferred 7e3 resolve (port_gpu_resolve -> port_gpu_present): when a 7e3 target is resolved directly into a
+    // 2_10_10_10 texture (usually the front buffer), defer gpu_cmd_reinterpret_7e3 so port_gpu_present can fuse
     // float_to_7e3 into display_gamma.hlsl. When the owner is later discarded/overwritten, its image can be
     // detached into `pending_7e3_image` (swapping with a spare) so normal frames skip reinterpret_7e3 entirely
     // while map loads or reads that sample this texture still materialize it on demand.
@@ -472,21 +448,12 @@ struct s_texture_entry {
     uint32_t last_used_frame;     // g_presented when this texture was last bound/uploaded
 };
 
-// Immutable converted index ranges share a VkBuffer. A page is append-only
-// until its last mesh releases it, then the ordinary frame fence retires it.
-struct s_index_page {
-    s_gpu_buffer *buffer;
-    uint32_t used, references;
-};
-
 struct s_buffer_entry {
     const void *key;
     uint32_t signature;     // declaration hash ^ stride for vertex data, index size for indices
     const void *data;       // the guest bytes it was converted from (a header the pager placed again moves them)
     uint32_t size;
     uint32_t generation;
-    s_index_page *index_page;
-    uint32_t index_offset;
     uint32_t touch_epoch;   // last epoch at which the index generation was checked
     uint32_t dynamic;       // the data changed after its first upload: copied into the frame ring from then on
     uint32_t last_used_frame; // g_presented when this buffer was last bound/uploaded
@@ -527,7 +494,6 @@ struct s_compute_entry {
 struct s_sampler_entry {
     s_gpu_sampler_desc desc;
     gpu_sampler sampler;
-    s_gpu_fp_bindless_token bindless;
 };
 
 // A retained tail of each frame slot stores small, frequently repeated UP meshes.
@@ -549,14 +515,11 @@ struct s_ring {
 };
 
 constexpr uint32_t k_default_ring_size = 64u << 20;
-constexpr uint32_t k_compact_ring_size = 32u << 20;
 uint32_t g_ring_size = k_default_ring_size;
 uint32_t g_ring_headroom = 16u << 20;
 const uint32_t k_unknown_cbuffer_size = 16384;
 
 s_gpu_backend *g_gpu;
-s_gpu_fastpath *g_vk;
-bool g_xe_abi6;
 s_shader_pack *g_pack;            // the pack used by draws on the recording thread
 s_shader_pack *g_replay_pack;     // immutable owner of the launch cache and its observed keys
 s_shader_pack *g_primary_pack;    // stable for prewarm workers
@@ -565,26 +528,6 @@ bool g_alt_ready;
 unsigned int g_active_pack_slot; // owned by the recording thread
 uint32_t g_pack_serial = 1u;     // monotonic across init, shutdown, and F10 switches
 unsigned int g_menu_pack_toggle;
-static int vk_shader_pack_info(unsigned int *active_slot, int *alt_ready, int *primary_is_performance)
-{
-    if (!port_vulkan_device_active_fast() || !g_vk || !g_primary_pack)
-        return 0;
-    const unsigned int pending = __atomic_load_n(&g_menu_pack_toggle, __ATOMIC_ACQUIRE) ? 1u : 0u;
-    if (active_slot)
-        *active_slot = __atomic_load_n(&g_active_pack_slot, __ATOMIC_ACQUIRE) ^ (g_alt_ready ? pending : 0u);
-    if (alt_ready)
-        *alt_ready = g_alt_ready ? 1 : 0;
-    if (primary_is_performance)
-        *primary_is_performance = shader_pack_is_xenos(g_primary_pack) ? 0 : 1;
-    return 1;
-}
-static int vk_shader_pack_toggle(void)
-{
-    if (!port_vulkan_device_active_fast() || !g_alt_ready)
-        return 0;
-    __atomic_fetch_xor(&g_menu_pack_toggle, 1u, __ATOMIC_ACQ_REL);
-    return 1;
-}
 enum : unsigned int { k_pack_idle, k_pack_request_primary, k_pack_request_alt, k_pack_complete };
 unsigned int g_pack_request;
 unsigned int g_pack_reply_slot;
@@ -592,11 +535,11 @@ unsigned int g_pack_reply_after_frame;
 double g_pack_switch_ms;
 long long g_pack_clock_frequency;
 s_gpu_render_target *g_back_buffer;
-extern "C" int g_port_vulkan_device_started;
-int g_port_vulkan_device_started; // 0: not tried, 1: up, -1: off or failed
-int &g_started = g_port_vulkan_device_started;
+extern "C" int g_port_gpu_device_started;
+int g_port_gpu_device_started; // 0: not tried, 1: up, -1: off or failed
+int &g_started = g_port_gpu_device_started;
 
-s_port_vk_shadows g_shadows;
+s_port_gpu_shadows g_shadows;
 uint32_t g_frame_open;
 uint32_t g_frame_serial;     // frames begun
 uint32_t g_frame_thread;     // GetCurrentThreadId of the thread that began the last frame: the one recording them
@@ -629,14 +572,14 @@ struct s_export_buffer {
     uint32_t guest_size;
     uint32_t stride;        // bytes per PC record (the storage buffer binding's stride)
     uint32_t records;
-    s_port_vk_storage *storage;
+    s_port_gpu_storage *storage;
 };
 t_list<s_export_buffer> g_export_buffers;
 s_map g_export_index;       // key_of(base) -> index
 struct s_export_slot {
     const void *base;
     uint32_t size, xbox_stride;
-    uint32_t texture;       // port_vk_begin_texture_export: the memory is a texture level the CPU reads in host order
+    uint32_t texture;       // port_gpu_begin_texture_export: the memory is a texture level the CPU reads in host order
     uint32_t endian;        // that texture format's GPUENDIAN (s_xe_export::endian)
 };
 // Raw ripple streams and screenshot pixels have the same layout in guest and shader memory.
@@ -648,20 +591,20 @@ s_export_buffer *export_buffer_find(const void *base);
 s_export_buffer *export_buffer_for(const void *base, uint32_t guest_size, uint32_t xbox_stride, uint32_t stride);
 // Geometry can be borrowed from an UP draw or from a packed water draw.
 struct s_draw_geometry {
-    const s_port_vk_draw *packet;
-    const s_port_vk_geometry *override;
+    const s_port_gpu_draw *packet;
+    const s_port_gpu_geometry *override;
     // every stream replaced (a rectangle list expanded on the CPU without a geometry stage: xe_expand_rectangles)
-    const s_port_vk_stream *streams = nullptr;
+    const s_port_gpu_stream *streams = nullptr;
 
-    const s_port_vk_draw *operator->() const { return packet; }
+    const s_port_gpu_draw *operator->() const { return packet; }
     uint32_t stream_mask() const { return override ? override->stream_mask : packet->stream_mask; }
-    const s_port_vk_stream &stream(uint32_t slot) const
+    const s_port_gpu_stream &stream(uint32_t slot) const
     {
         if (streams)
             return streams[slot];
         return override && slot == 0 ? override->stream0 : packet->streams[slot];
     }
-    const s_port_vk_indices &indices() const
+    const s_port_gpu_indices &indices() const
     {
         return override && override->indices ? *override->indices : packet->indices;
     }
@@ -671,9 +614,6 @@ struct s_draw_geometry {
     }
 };
 
-static s_target_entry *bloom_overwrite(s_draw_geometry draw, s_shader_entry *vs, s_shader_entry *ps,
-                                       uint32_t slots);
-
 bool memexport_draw(s_draw_geometry draw, s_shader_entry *vs, uint32_t start, uint32_t count);
 bool water_draw(s_draw_geometry draw, const s_shader_pack_shader_info &vs_info, uint32_t primitive_type,
                 uint32_t start, uint32_t count, uint32_t indexed);
@@ -681,7 +621,7 @@ void water_draw_patches(s_draw_geometry draw, uint32_t first, uint32_t patches, 
                         float minimum, float maximum, bool gpu_tessellation = false);
 const uint32_t k_water_patch_primitive = 0x10000u; // internal draw of packed control points
 const float *water_factors_for(const void *data, uint32_t size);
-s_gpu_buffer *storage_buffer_of(const s_port_vk_storage *storage, uint32_t *out_size);
+s_gpu_buffer *storage_buffer_of(const s_port_gpu_storage *storage, uint32_t *out_size);
 
 // A version 3 pack (translated Xenos microcode) is open: draws, memexport and tessellation take the "shader pack
 // version 3" path below instead of the DX11 shaders'.
@@ -690,46 +630,31 @@ bool xenos_startup();
 void xenos_shutdown();
 void water_caches_shutdown();
 // pipeline libraries and their prewarm (shader pack version 3)
-void prewarm_start(const char *launcher_pack = nullptr, uint32_t launcher_begin = 0, uint32_t launcher_end = ~0u);
+void prewarm_start();
 void prewarm_stop();
 void prewarm_frame();
-static uint32_t g_vram_pressure_pct;
-static uint32_t g_vram_pressure_frame;
 
 void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames, uint32_t scan_budget, uint32_t evict_cap);
 static void release_cached_buffer(s_buffer_entry &entry, bool shutdown = false);
 void xe_prewarm_shader(uint32_t xenos);
-void performance_prewarm_shader(s_shader_pack *pack, uint32_t shader, uint32_t stage);
-bool performance_library_handles(s_shader_pack *pack, uint32_t vs, uint32_t ps,
-                                 const s_gpu_graphics_state &state, gpu_pipeline_handle handles[2]);
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
                 uint32_t indexed, s_shader_entry *vs_entry);
 void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, int base_patch, uint32_t start_index,
                             uint32_t index_count, uint32_t mode, float minimum_level, float maximum_level);
 int xenos_export_read(const void *base, uint32_t record, uint32_t count, void *out, uint32_t *out_stride);
 void xe_exports_forget(const void *base, uint32_t size);
-bool xe_exported_texture_view(const s_port_vk_texture *texture, uint32_t image_dim, gpu_view *out,
+bool xe_exported_texture_view(const s_port_gpu_texture *texture, uint32_t image_dim, gpu_view *out,
                               s_gpu_image **out_image);
 void xe_export_lock(const s_port_d3d_texture_source &source, uint32_t level, uint32_t layer);
 bool xe_buffer_lock(const void *base, uint32_t size, bool read_only);
 void xe_sync_exports_for_pack_switch();
 void finish_frame();
-bool xe_v6_allocate_arenas(s_gpu_fastpath *vk);
-void xe_flush_compute_batch();
-#ifdef HALO3_64BIT
-s_gpu_buffer *g_xe_readback;
-uint32_t g_xe_readback_capacity;
-void xe_readback_prefetch(const void *ended = nullptr);
-void xe_readback_prefetch_failed();
-void xe_readback_slot_reused(uint32_t slot);
-void xe_readback_shutdown();
-#endif
 uint32_t g_xe_texture_exports; // exports a texture's BeginExport made (0: texture binds skip the export lookup)
 uint32_t g_xe_tex_export_serial = 1; // changes when a texture export (e.texture != 0) changes state/contents
 void xe_apply_placements();
 
-// port_vk_memory_placed runs on the thread that fixes up the game's resources (the main thread),
-// port_vk_memory_streamed on the resource pager's, the draws on the render thread: the ranges wait here, under a spin
+// port_gpu_memory_placed runs on the thread that fixes up the game's resources (the main thread),
+// port_gpu_memory_streamed on the resource pager's, the draws on the render thread: the ranges wait here, under a spin
 // lock, until the render thread applies them (xe_apply_placements) before its next use of the exports.
 struct s_placed_range {
     const void *base;
@@ -763,7 +688,6 @@ uint32_t g_window_width, g_window_height;
 // apply live (Start Menu > Settings), so a present remakes the swapchain once they ask for the other present mode
 uint32_t g_swapchain_fifo;
 unsigned long g_swapchain_revision;
-unsigned long g_swapchain_window_revision;
 // HALO3_RES_SCALE: the internal resolution scale N (1..3). Every EDRAM surface (render targets, depth buffers, the back
 // buffer) and every resolved texture is N x N host pixels per guest pixel, as Xenia's draw_resolution_scale scales its
 // EDRAM and resolve targets. Guest coordinates (viewport, scissor, clear and resolve rectangles) are scaled on the way
@@ -812,7 +736,7 @@ void trace_target(char *text, size_t size, const char *label, const s_target_ent
         snprintf(text + n, size - n, " %s %p:%ux%u/f%x/%s/t%x/b%d", label, t->key, t->width, t->height, t->d3d_format,
                  gpu_format_name(t->host_format),
                  t->logical_target, t->color_exp_bias);
-    if (t != 0 && t->msaa != 0) { // a multisampled view: /m1 two samples, /m2 four (s_port_vk_surface::msaa_samples)
+    if (t != 0 && t->msaa != 0) { // a multisampled view: /m1 two samples, /m2 four (s_port_gpu_surface::msaa_samples)
         const size_t m = strlen(text);
         snprintf(text + m, size - m, "/m%u", t->msaa);
     }
@@ -999,8 +923,8 @@ struct s_record_client {
     s_record_client() : admitted(!(__atomic_fetch_add(&g_record_clients, 1u, __ATOMIC_ACQ_REL) & k_record_closing)) {}
     ~s_record_client() { __atomic_fetch_sub(&g_record_clients, 1u, __ATOMIC_RELEASE); }
 };
-s_port_vk_shadows g_live_shadows;
-const s_port_vk_draw *g_record_source; // producer's delta baseline
+s_port_gpu_shadows g_live_shadows;
+const s_port_gpu_draw *g_record_source; // producer's delta baseline
 
 bool record_remote()
 {
@@ -1173,7 +1097,7 @@ struct s_record_tex_slot_range {
     uint8_t large;      // 0 = small (256 KiB), 1 = large (2 MiB)
     bool overflow;
 };
-s_record_tex_slot_range g_record_tex_slot[PORT_VK_SAMPLER_COUNT][2];
+s_record_tex_slot_range g_record_tex_slot[PORT_GPU_SAMPLER_COUNT][2];
 uint32_t g_record_bound_textures;
 uint16_t g_record_tex_small_list[256];
 uint16_t g_record_tex_large_list[256];
@@ -1554,7 +1478,7 @@ struct s_record_changes {
 };
 // Isolate the decoded packet's hot generation counters from the producer's baseline.
 struct alignas(64) {
-    s_port_vk_draw draw;
+    s_port_gpu_draw draw;
     alignas(64) s_record_bank banks[2];
     // Contiguous XDK Flow layout, with 16 zero registers for legacy full 5-bit pixel loop indices.
     uint32_t flow[8 + 32 + 16];
@@ -1568,7 +1492,7 @@ struct alignas(64) s_record_seen {
     const uint32_t *chunk_source[2];
     const float *float_source[2];
     float clip_planes[6][4];
-    s_port_vk_stream streams[PORT_VK_MAX_STREAMS];
+    s_port_gpu_stream streams[PORT_GPU_MAX_STREAMS];
     uint32_t mapped_streams, bools[2][4], ints[2][16];
 };
 s_record_seen g_record_seen;
@@ -1588,21 +1512,21 @@ struct s_record_delta {
     uint32_t slice_mask;
     uint8_t float_sources, chunk_sources, flow_sources, changed_flow, uniform_stamps;
     bool flow, reseed, clip_planes;
-    const s_port_vk_geometry *geometry;
+    const s_port_gpu_geometry *geometry;
     struct s_slice { const uint8_t *bytes; uint32_t first, size; } *slices;
 };
 
-constexpr unsigned k_index_slice = PORT_VK_MAX_STREAMS;
+constexpr unsigned k_index_slice = PORT_GPU_MAX_STREAMS;
 thread_local const s_record_delta *g_record_packet; // valid only while executing this draw
 
-const s_record_changes *record_changes_for(const s_port_vk_draw *draw)
+const s_record_changes *record_changes_for(const s_port_gpu_draw *draw)
 {
     return draw == &g_decoded.draw && g_record_packet ? &g_record_packet->changes : nullptr;
 }
 
 // CPU reads use the packet copy. Export lookups and stream cache identities keep
 // using the guest address, even when a pending export first becomes live on this draw.
-const uint8_t *vertex_bytes(const s_port_vk_stream &stream, unsigned slot, size_t offset)
+const uint8_t *vertex_bytes(const s_port_gpu_stream &stream, unsigned slot, size_t offset)
 {
     if (g_record_packet && (g_record_packet->slice_mask & (1u << slot)) && &stream == &g_decoded.draw.streams[slot]) {
         const auto &slice = g_record_packet->slices[slot];
@@ -1610,7 +1534,7 @@ const uint8_t *vertex_bytes(const s_port_vk_stream &stream, unsigned slot, size_
     }
     return (const uint8_t *)stream.data + offset;
 }
-const uint8_t *index_bytes(const s_port_vk_indices &indices, size_t offset)
+const uint8_t *index_bytes(const s_port_gpu_indices &indices, size_t offset)
 {
     if (g_record_packet && (g_record_packet->slice_mask & (1u << k_index_slice)) && &indices == &g_decoded.draw.indices) {
         const auto &slice = g_record_packet->slices[k_index_slice];
@@ -1852,8 +1776,8 @@ bool record_held(const void *base)
     return held;
 }
 
-s_record_range g_record_textures[PORT_VK_SAMPLER_COUNT][2];
-s_xenos_texture_desc g_record_texture_desc[PORT_VK_SAMPLER_COUNT];
+s_record_range g_record_textures[PORT_GPU_SAMPLER_COUNT][2];
+s_xenos_texture_desc g_record_texture_desc[PORT_GPU_SAMPLER_COUNT];
 // g_record_bound_textures defined above record_index_tex_reads.
 
 void record_wait_borrowers()
@@ -2028,42 +1952,42 @@ void record_draw_fields(IO &io, Draw &d, const s_record_delta &delta)
     const uint64_t bits = delta.dirty;
     io.bytes(&d.state_gen, 5 * sizeof(uint32_t));
     io.bytes(&d.samplers_any_gen, 2 * sizeof(uint32_t));
-    if (!(bits & ~(PORT_VK_DIRTY_VS_CONST | PORT_VK_DIRTY_PS_CONST | PORT_VK_DIRTY_RT | PORT_VK_DIRTY_VDECL)))
+    if (!(bits & ~(PORT_GPU_DIRTY_VS_CONST | PORT_GPU_DIRTY_PS_CONST | PORT_GPU_DIRTY_RT | PORT_GPU_DIRTY_VDECL)))
         return;
     auto &rs = d.state;
-    if (bits & PORT_VK_DIRTY_VS) io.bytes(&d.vertex_shader, sizeof(d.vertex_shader));
-    if (bits & PORT_VK_DIRTY_PS) io.bytes(&d.pixel_shader, sizeof(d.pixel_shader));
-    if (bits & PORT_VK_DIRTY_BLEND) {
+    if (bits & PORT_GPU_DIRTY_VS) io.bytes(&d.vertex_shader, sizeof(d.vertex_shader));
+    if (bits & PORT_GPU_DIRTY_PS) io.bytes(&d.pixel_shader, sizeof(d.pixel_shader));
+    if (bits & PORT_GPU_DIRTY_BLEND) {
         io.bytes(rs.blend_control, sizeof(rs.blend_control));
         io.bytes(rs.color_write_enable, sizeof(rs.color_write_enable));
         io.bytes(&rs.blend_factor, sizeof(rs.blend_factor));
     }
-    if (bits & PORT_VK_DIRTY_DS) {
+    if (bits & PORT_GPU_DIRTY_DS) {
         io.bytes(&rs.z_enable, 3 * sizeof(uint32_t));
-        io.bytes(&rs.stencil_enable, offsetof(s_port_vk_render_state, depth_bias) -
-                                     offsetof(s_port_vk_render_state, stencil_enable));
+        io.bytes(&rs.stencil_enable, offsetof(s_port_gpu_render_state, depth_bias) -
+                                     offsetof(s_port_gpu_render_state, stencil_enable));
     }
-    if (bits & PORT_VK_DIRTY_RAST) {
+    if (bits & PORT_GPU_DIRTY_RAST) {
         io.bytes(&rs.cull_mode, 2 * sizeof(uint32_t));
-        io.bytes(&rs.depth_bias, offsetof(s_port_vk_render_state, blend_factor) -
-                                 offsetof(s_port_vk_render_state, depth_bias));
+        io.bytes(&rs.depth_bias, offsetof(s_port_gpu_render_state, blend_factor) -
+                                 offsetof(s_port_gpu_render_state, depth_bias));
         io.bytes(&d.clip_plane_enable, sizeof(d.clip_plane_enable));
         if (delta.clip_planes)
             io.bytes(d.clip_planes, sizeof(d.clip_planes));
         io.bytes(&d.point_size_min, 2 * sizeof(float));
     }
-    if (bits & PORT_VK_DIRTY_VP) {
+    if (bits & PORT_GPU_DIRTY_VP) {
         io.bytes(d.viewport, sizeof(d.viewport) + sizeof(d.scissor));
         io.bytes(&rs.scissor_test_enable, sizeof(rs.scissor_test_enable));
         io.bytes(d.fragment_offset, sizeof(d.fragment_offset) + sizeof(d.pixel_center_offset));
     }
-    if (bits & PORT_VK_DIRTY_STREAMS) {
+    if (bits & PORT_GPU_DIRTY_STREAMS) {
         io.bytes(&d.stream_mask, sizeof(d.stream_mask));
         for (uint32_t m = delta.streams; m; m &= m - 1)
-            io.bytes(&d.streams[__builtin_ctz(m)], sizeof(s_port_vk_stream));
+            io.bytes(&d.streams[__builtin_ctz(m)], sizeof(s_port_gpu_stream));
     }
-    if (bits & PORT_VK_DIRTY_IB) io.bytes(&d.indices, sizeof(d.indices));
-    constexpr uint32_t slots = (1u << PORT_VK_SAMPLER_COUNT) - 1;
+    if (bits & PORT_GPU_DIRTY_IB) io.bytes(&d.indices, sizeof(d.indices));
+    constexpr uint32_t slots = (1u << PORT_GPU_SAMPLER_COUNT) - 1;
     const uint32_t textures = (bits >> 12) & slots, samplers = bits >> 38;
     for (uint32_t m = textures | samplers; m; m &= m - 1) {
         const unsigned slot = __builtin_ctz(m);
@@ -2104,13 +2028,13 @@ void record_chunk_runs(IO &io, uint64_t mask, Stamps *stamps, Floats *floats, ui
     }
 }
 
-void execute_record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw_args &a,
-                         const s_port_vk_geometry *geometry)
+void execute_record_draw(const s_port_gpu_draw *draw, uint64_t dirty, const s_record_draw_args &a,
+                         const s_port_gpu_geometry *geometry)
 {
     if (a.tessellated)
-        port_vk_draw_tessellated(draw, dirty, a.primitive, a.base, a.start, a.count, a.tess_mode, a.minimum, a.maximum);
+        port_gpu_draw_tessellated(draw, dirty, a.primitive, a.base, a.start, a.count, a.tess_mode, a.minimum, a.maximum);
     else
-        port_vk_draw(draw, dirty, a.primitive, a.start, a.count, a.base, a.indexed, geometry);
+        port_gpu_draw(draw, dirty, a.primitive, a.start, a.count, a.base, a.indexed, geometry);
 }
 
 void apply_record_delta(const s_record_delta &delta)
@@ -2118,7 +2042,7 @@ void apply_record_delta(const s_record_delta &delta)
     auto &draw = g_decoded.draw;
     s_delta_reader in = { (const uint8_t *)(&delta + 1) };
     if (delta.reseed) xe_invalidate_draw_caches();
-    if (delta.dirty & PORT_VK_DIRTY_VDECL) in.bytes(&draw.declaration, sizeof(draw.declaration));
+    if (delta.dirty & PORT_GPU_DIRTY_VDECL) in.bytes(&draw.declaration, sizeof(draw.declaration));
     record_draw_fields(in, draw, delta);
     if (!(delta.changes.chunks[0] | delta.changes.chunks[1]) && !delta.flow)
         return;
@@ -2148,8 +2072,8 @@ void apply_record_delta(const s_record_delta &delta)
 
 // Exceptionally large UPs and calls from outside the current HAL owner borrow the
 // live state only while the caller waits. The next delta starts a new baseline.
-void record_borrow_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw_args &args,
-                        const s_port_vk_geometry *geometry)
+void record_borrow_draw(const s_port_gpu_draw *draw, uint64_t dirty, const s_record_draw_args &args,
+                        const s_port_gpu_geometry *geometry)
 {
     s_record_client client;
     if (!client.admitted) return;
@@ -2166,8 +2090,8 @@ void record_borrow_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_reco
         record_notify();
 }
 
-void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw_args &args,
-                 const s_port_vk_geometry *geometry)
+void record_draw(const s_port_gpu_draw *draw, uint64_t dirty, const s_record_draw_args &args,
+                 const s_port_gpu_geometry *geometry)
 {
     if (!record_owner()) {
         record_borrow_draw(draw, dirty, args, geometry);
@@ -2185,12 +2109,12 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
     const bool seed = reset || dirty == UINT64_MAX;
     g_record_seen.revision = revision;
     if (seed) dirty = UINT64_MAX;
-    const void *decl = (dirty & PORT_VK_DIRTY_VDECL) ? record_declaration(draw->declaration) : nullptr;
+    const void *decl = (dirty & PORT_GPU_DIRTY_VDECL) ? record_declaration(draw->declaration) : nullptr;
     const void *override_decl = geometry ? record_declaration(geometry->declaration) : nullptr;
     auto &seen = g_record_seen;
     uint32_t changed_streams = 0;
-    if ((dirty & PORT_VK_DIRTY_STREAMS) && (seed || !draw->stream_gen || seen.stream_gen != draw->stream_gen)) {
-        const uint32_t check_mask = seed ? ((1u << PORT_VK_MAX_STREAMS) - 1u)
+    if ((dirty & PORT_GPU_DIRTY_STREAMS) && (seed || !draw->stream_gen || seen.stream_gen != draw->stream_gen)) {
+        const uint32_t check_mask = seed ? ((1u << PORT_GPU_MAX_STREAMS) - 1u)
                                          : (draw->stream_mask | seen.stream_mask | (geometry ? geometry->stream_mask : 0u));
         if (seed) seen.mapped_streams = 0;
         for (uint32_t m = check_mask; m; m &= m - 1u) {
@@ -2261,9 +2185,9 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
         }
         if (mapped_ib) payload += slices[k_index_slice].size;
     }
-    if (dirty & PORT_VK_DIRTY_TEXTURES) {
+    if (dirty & PORT_GPU_DIRTY_TEXTURES) {
         bool tex_ranges_changed = false;
-        for (uint32_t m = (dirty & PORT_VK_DIRTY_TEXTURES) >> 12; m; m &= m - 1) {
+        for (uint32_t m = (dirty & PORT_GPU_DIRTY_TEXTURES) >> 12; m; m &= m - 1) {
             const unsigned i = __builtin_ctz(m);
             const uint32_t bit = 1u << i;
             if (draw->samplers[i].bound) {
@@ -2296,15 +2220,15 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
         }
         if (tex_ranges_changed) g_record.texture_reads = nullptr;
     }
-    constexpr size_t fixed = sizeof(s_record_delta) + sizeof(s_port_vk_draw) + 2 * sizeof(s_record_bank) +
-        sizeof(g_decoded.flow) + sizeof(s_port_vk_geometry) + sizeof(s_port_vk_indices) +
+    constexpr size_t fixed = sizeof(s_record_delta) + sizeof(s_port_gpu_draw) + 2 * sizeof(s_record_bank) +
+        sizeof(g_decoded.flow) + sizeof(s_port_gpu_geometry) + sizeof(s_port_gpu_indices) +
         (k_index_slice + 1) * sizeof(s_record_delta::s_slice) +
-        (PORT_VK_MAX_STREAMS + 1 + 2 * PORT_VK_SAMPLER_COUNT) * sizeof(s_record_range) + 96;
+        (PORT_GPU_MAX_STREAMS + 1 + 2 * PORT_GPU_SAMPLER_COUNT) * sizeof(s_record_range) + 96;
     // If the owned geometry alone fits, keep the delta and pin an oversize mapped source.
     const bool borrow = payload > k_record_slab_size - fixed;
     if (borrow) payload = uint64_t(vmax) + imax;
     uint8_t *storage = payload <= k_record_slab_size - fixed ? record_reserve(fixed + size_t(payload)) : nullptr;
-    if (!storage || ((dirty & PORT_VK_DIRTY_VDECL) && draw->declaration && !decl) ||
+    if (!storage || ((dirty & PORT_GPU_DIRTY_VDECL) && draw->declaration && !decl) ||
         (geometry && geometry->declaration && !override_decl)) {
         g_record_source = nullptr;
         record_borrow_draw(draw, dirty, args, geometry);
@@ -2316,7 +2240,7 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
     delta->dirty = dirty;
     delta->reseed = reset;
     g_record_source = draw;
-    if ((dirty & PORT_VK_DIRTY_RAST) && (seed || memcmp(seen.clip_planes, draw->clip_planes, sizeof(seen.clip_planes)))) {
+    if ((dirty & PORT_GPU_DIRTY_RAST) && (seed || memcmp(seen.clip_planes, draw->clip_planes, sizeof(seen.clip_planes)))) {
         memcpy(seen.clip_planes, draw->clip_planes, sizeof(seen.clip_planes));
         delta->clip_planes = true;
     }
@@ -2329,16 +2253,16 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
     changes.sampler_gen = seen.sampler_gen;
     changes.stream_gen = seen.published_stream_gen;
     changes.flow_gen = seen.flow_gen;
-    changes.sampler_slots = ((dirty & PORT_VK_DIRTY_TEXTURES) >> 12) | (dirty >> 38);
+    changes.sampler_slots = ((dirty & PORT_GPU_DIRTY_TEXTURES) >> 12) | (dirty >> 38);
     changes.stream_slots = changed_streams;
-    if (dirty & PORT_VK_DIRTY_STREAMS) {
+    if (dirty & PORT_GPU_DIRTY_STREAMS) {
         changes.stream_slots |= seen.stream_mask ^ draw->stream_mask;
         seen.stream_mask = draw->stream_mask;
     }
     seen.sampler_gen = draw->samplers_any_gen;
     seen.published_stream_gen = draw->stream_gen;
     s_delta_writer out = { (uint8_t *)(delta + 1) };
-    if (dirty & PORT_VK_DIRTY_VDECL) out.bytes(&decl, sizeof(decl));
+    if (dirty & PORT_GPU_DIRTY_VDECL) out.bytes(&decl, sizeof(decl));
     record_draw_fields(out, *draw, *delta);
     delta->flow = seed || !draw->bool_loop_gen || seen.flow_gen != draw->bool_loop_gen;
     seen.flow_gen = draw->bool_loop_gen;
@@ -2390,12 +2314,12 @@ void record_draw(const s_port_vk_draw *draw, uint64_t dirty, const s_record_draw
         seen.flow_sources = delta->flow_sources;
     }
     if (geometry) {
-        auto *geo = (s_port_vk_geometry *)(((uintptr_t)out.p + 15) & ~uintptr_t(15));
+        auto *geo = (s_port_gpu_geometry *)(((uintptr_t)out.p + 15) & ~uintptr_t(15));
         *geo = *geometry;
         geo->declaration = override_decl;
         out.p = (uint8_t *)(geo + 1);
         if (geometry->indices) {
-            auto *indices = (s_port_vk_indices *)out.p;
+            auto *indices = (s_port_gpu_indices *)out.p;
             *indices = *geometry->indices;
             geo->indices = indices;
             out.p = (uint8_t *)(indices + 1);
@@ -2510,7 +2434,7 @@ int record_poll_query(const void *key, uint32_t *samples)
             ready = 1;
         } else if (record_owner() && record_tail() == record_head() && !g_record.first && !g_record.servicing_request) {
             g_record_reading = true;
-            ready = port_vk_query_result(key, &q->samples);
+            ready = port_gpu_query_result(key, &q->samples);
             g_record_reading = false;
             q->ready = ready != 0;
         } else if (q->poll.done) {
@@ -2518,7 +2442,7 @@ int record_poll_query(const void *key, uint32_t *samples)
             q->poll = {{[](const void *data) {
                 auto &q = *(s_record_query *)data;
                 uint32_t count = 0;
-                const bool ready = port_vk_query_result(q.key, &count) != 0;
+                const bool ready = port_gpu_query_result(q.key, &count) != 0;
                 port_gpu_monitor_lock(g_record.monitor);
                 if (q.generation == q.polling_generation) {
                     q.samples = count;
@@ -2539,7 +2463,7 @@ void record_reset_tex_tracking()
     g_record_bound_textures = 0;
     memset(g_record_textures, 0, sizeof(g_record_textures));
     memset(g_record_texture_desc, 0, sizeof(g_record_texture_desc));
-    for (uint32_t s = 0; s < PORT_VK_SAMPLER_COUNT; ++s)
+    for (uint32_t s = 0; s < PORT_GPU_SAMPLER_COUNT; ++s)
         for (uint32_t k = 0; k < 2; ++k)
             g_record_tex_slot[s][k] = {0, 0, 0, false};
     g_record_tex_small_n = 0;
@@ -2554,8 +2478,9 @@ void record_start()
     g_record_last_decl_canon = nullptr;
     g_record_last_decl_bytes = 0;
     record_reset_tex_tracking();
-    const char *setting = getenv("HALO3_VK_THREAD");
-    if (!g_vk || (setting && strcmp(setting, "0") == 0)) return;
+    // The recording thread is opt-in (HALO3_GPU_THREAD=1): Metal records on the game's render thread by default.
+    const char *setting = getenv("HALO3_GPU_THREAD");
+    if (!setting || strcmp(setting, "1") != 0) return;
     g_record.monitor = port_gpu_monitor_create();
     g_record.slabs[0] = (uint8_t *)malloc(k_record_slab_size);
     g_record.slabs[1] = (uint8_t *)malloc(k_record_slab_size);
@@ -2571,7 +2496,7 @@ void record_start()
     g_record_invalidations = 0;
     g_record_targets_incomplete = false;
     g_record_missed_issue = false;
-    const char *trace = getenv("HALO3_VK_THREAD_TRACE");
+    const char *trace = getenv("HALO3_GPU_THREAD_TRACE");
     g_record.trace = trace && strcmp(trace, "0") != 0;
     if (g_record.trace) {
         long long frequency = 0;
@@ -2588,7 +2513,7 @@ void record_start()
         g_record.slabs[0] = nullptr;
         g_record.slabs[1] = nullptr;
         g_record.slab = nullptr;
-        port_write_error("Vulkan recording worker unavailable, using synchronous recording\n");
+        port_write_error("GPU recording worker unavailable, using synchronous recording\n");
         return;
     }
     __atomic_fetch_and(&g_record_clients, ~k_record_closing, __ATOMIC_RELEASE);
@@ -2758,7 +2683,7 @@ void frame_stats_present_begin(long long now)
     s.last_present = now;
     if (s.count < g_frame_stats_window)
         return;
-    // sorted copy for the percentiles (insertion sort: one window every N frames; no C library qsort on Windows)
+    // sorted copy for the percentiles (insertion sort: one window every N frames; no C library qsort)
     float *sorted = s.intervals;
     double total = 0.0;
     for (uint32_t i = 0; i < s.count; i++) {
@@ -2809,7 +2734,7 @@ void frame_stats_present_begin(long long now)
 }
 
 // The display: the console's display controller scans the front buffer out through its gamma LUT
-// (port_vk_set_display_gamma). Each presented frame goes through that LUT into a display image of the source's
+// (port_gpu_set_display_gamma). Each presented frame goes through that LUT into a display image of the source's
 // size (R8G8B8A8_UNORM, storage), which the window and the frame dumps show as they are.
 struct s_display_target {
     s_gpu_render_target *target;
@@ -2822,7 +2747,6 @@ struct s_scratch_image {
     uint32_t width, height, format;
 };
 s_scratch_image g_resolve_scratch[8];
-s_scratch_image g_aa_scratch, g_aa_edges, g_aa_weights;
 uint32_t g_display_gamma[4u * 257u]; // GPU_DISPLAY_GAMMA_RAMP_SIZE: header (.x the mode), table[256]
 
 // caches
@@ -2843,7 +2767,7 @@ void release_pending_7e3_image(s_texture_entry *entry);
 bool detach_pending_7e3_from_owner(s_target_entry *owner);
 void materialize_pending_7e3(s_texture_entry *entry);
 void materialize_pending_7e3_for_owner(const s_target_entry *owner);
-// D3DQUERYTYPE_OCCLUSION queries (port_vk_query_*): the backend occlusion records each Issue(BEGIN) .. Issue(END) made;
+// D3DQUERYTYPE_OCCLUSION queries (port_gpu_query_*): the backend occlusion records each Issue(BEGIN) .. Issue(END) made;
 // a tiled query has one per tile, and GetData sums them (CreateQueryTiled).
 struct s_query_entry {
     const void *key;
@@ -2867,9 +2791,9 @@ t_list<s_sampler_entry> g_samplers;
 s_map g_sampler_index; // sampler_desc_hash -> g_samplers index (the last sampler made with that hash)
 // sampler_for's answer for recent states (it is asked for every texture fetch of every draw, mostly the same few states):
 // entry by a hash of the state, valid while its sampler is not null (cleared when the samplers are destroyed)
-const uint32_t k_sampler_state_words = sizeof(s_port_vk_sampler_state) / 4u;
+const uint32_t k_sampler_state_words = sizeof(s_port_gpu_sampler_state) / 4u;
 struct s_sampler_memo {
-    uint32_t state[k_sampler_state_words]; // the s_port_vk_sampler_state's words
+    uint32_t state[k_sampler_state_words]; // the s_port_gpu_sampler_state's words
     uint32_t compare;
     gpu_sampler sampler;
     uint32_t entry_index; // index + 1, stable across g_samplers growth
@@ -2914,9 +2838,9 @@ struct s_resolve_filter {
     }
 };
 s_resolve_filter g_resolved_headers, g_resolved_bases;
-// Texture memory the CPU wrote through a lock (port_vk_texture_written): its texels are in host order
+// Texture memory the CPU wrote through a lock (port_gpu_texture_written): its texels are in host order
 s_map g_host_order_memory;  // texture base or mip address -> 1
-// Both are records about memory, which the game's resource pager rewrites on its own thread (port_vk_memory_streamed)
+// Both are records about memory, which the game's resource pager rewrites on its own thread (port_gpu_memory_streamed)
 // while the render thread converts and binds textures: every mutation holds this spin lock and bumps g_memory_records_seq
 // odd/even so the record worker can probe g_resolved_memory lock-free via seqlock.
 int g_memory_records_lock;
@@ -2943,7 +2867,7 @@ struct s_memory_records_lock {
 // Logical render targets: logical_target ID -> index + 1 of the target last drawn into it (logical_written), and serial
 s_map g_logical_owner;
 uint32_t g_logical_serial;
-// Logical-target clears (port_vk_clear_logical_targets) not yet applied to every surface sharing that logical target
+// Logical-target clears (port_gpu_clear_logical_targets) not yet applied to every surface sharing that logical target
 struct s_logical_clear {
     uint32_t logical_target; // s_target_entry::logical_target (0: free)
     uint32_t serial;         // g_logical_serial when it was issued
@@ -3009,13 +2933,10 @@ void end_pass()
 }
 
 bool begin_pass(s_gpu_image *const *colors, uint32_t count, const s_target_entry *depth_target,
-                const s_gpu_clear *clear, const s_gpu_fp_color_load *load = nullptr)
+                const s_gpu_clear *clear)
 {
-    xe_flush_compute_batch();
     s_gpu_image *depth = depth_target != 0 ? depth_target->image : 0;
-    if (load) gpu_fp_begin_color_load(g_vk, *load);
     gpu_cmd_begin_rendering(g_gpu, colors, count, depth, clear);
-    if (load) gpu_fp_finish_color_load(g_vk, *load);
     pass_format_changed();
     clear_pass_attachments();
     if (!gpu_rendering(g_gpu, 0, 0))
@@ -3033,15 +2954,13 @@ bool begin_pass(s_gpu_image *const *colors, uint32_t count, const s_target_entry
 
 void resource_touch_changed()
 {
-    if (__atomic_add_fetch(&g_port_vk_resource_touch_epoch, 1u, __ATOMIC_ACQ_REL) == 0)
-        __atomic_add_fetch(&g_port_vk_resource_touch_epoch, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_add_fetch(&g_port_gpu_resource_touch_epoch, 1u, __ATOMIC_ACQ_REL) == 0)
+        __atomic_add_fetch(&g_port_gpu_resource_touch_epoch, 1u, __ATOMIC_ACQ_REL);
 }
 struct s_viewport_scissor_cache {
     uint32_t frame;
     uint32_t vp_gen;
     uint32_t pass_epoch;
-    const void *command_buffer;
-    uint32_t rendering_epoch;
 };
 s_viewport_scissor_cache g_vp_cache;
 
@@ -3056,9 +2975,9 @@ gpu_sampler g_lut_sampler;
 
 // ---- logging ----
 
-// The name the renderer's log lines start with: the backend's (caps.name: "vulkan", "metal"; the Vulkan lines read as
-// they did before the backend seam), before one is up the one being started.
-const char *g_log_name = "vulkan";
+// The name the renderer's log lines start with: the backend's (caps.name: "metal"), before one is up the one being
+// started.
+const char *g_log_name = "metal";
 
 // "<name>: " then the text (no newline added).
 void log_text(const char *text)
@@ -3137,9 +3056,6 @@ bool begin_frame()
     const long long begun = g_frame_trace.on ? frame_stats_now() : 0;
     if (gpu_frame_begin(g_gpu) != k_gpu_ok)
         return false;
-#ifdef HALO3_64BIT
-    xe_readback_slot_reused(gpu_frame_index(g_gpu));
-#endif
     if (begun != 0) {
         g_frame_trace.frame_begun = begun;
         g_frame_trace.begin_ms = frame_stats_ms(begun, frame_stats_now());
@@ -3235,13 +3151,7 @@ inline void copy_upload_bytes(uint8_t *dst, const uint8_t *src, uint32_t bytes)
 // occlusion query is open (its count must come from one frame).
 gpu_result submit_frame(uint32_t wait)
 {
-    xe_flush_compute_batch();
-    const gpu_result result = gpu_frame_end(g_gpu, wait);
-#ifdef HALO3_64BIT
-    if (result != k_gpu_ok)
-        xe_readback_prefetch_failed();
-#endif
-    return result;
+    return gpu_frame_end(g_gpu, wait);
 }
 
 void ring_ensure_headroom()
@@ -3286,21 +3196,6 @@ void return_color_snapshot(s_texture_entry *texture)
     }
 }
 
-// The ordinary Vulkan copy leaves its destination shader-readable. Do the same for a
-// handoff, and for a sampled snapshot after a transfer has used it as a copy source.
-void color_snapshot_sampleable(s_gpu_image *image)
-{
-    gpu_fp_color_snapshot_sampleable(g_vk, image);
-}
-
-// The conversion passes leave attachment-capable storage images in GENERAL.
-void finish_resolve_conversion(s_gpu_image *image)
-{
-    if (g_vk && g_frame_open && gpu_fp_image_layout_is_general(image) &&
-        !gpu_rendering(g_gpu, 0, 0))
-        color_snapshot_sampleable(image);
-}
-
 // A partial write or load needs the original pixels in the RT's private backing.
 void restore_color_snapshot(s_target_entry *target)
 {
@@ -3309,7 +3204,6 @@ void restore_color_snapshot(s_target_entry *target)
     s_gpu_image *snapshot = g_textures.items[target->snapshot_texture - 1u].image;
     gpu_cmd_copy_image(g_gpu, snapshot, 0, 0, target->host_width, target->host_height,
                        target->image, 0, 0, 0, 0, target->host_width, target->host_height);
-    color_snapshot_sampleable(snapshot);
     clear_pass_attachments();
     unlink_color_snapshot(target);
 }
@@ -3433,7 +3327,7 @@ bool texture_camera_target(uint32_t logical_target)
 // fixed 20x20 world-unit window) rely on implicit mip selection over the 9-level tex_ripple_pattern in ripple_apply_ps
 // and a guest-texel (1/800) finite difference in ripple_slope_ps; scaling them to 800*N shifts mip selection by
 // log2(N) sharper levels and amplifies finite-difference slopes ~3x-4x into noisy, clipped spikes at 4K.
-uint32_t target_res_scale(const s_port_vk_surface *surface)
+uint32_t target_res_scale(const s_port_gpu_surface *surface)
 {
     if (texture_camera_target(surface->logical_target)) {
         // Keep the scripted camera size, texture fetch constants and VPOS in guest pixels. Only the
@@ -3480,7 +3374,7 @@ s_target_entry *push_target()
     return entry;
 }
 
-s_target_entry *target_for(const s_port_vk_surface *surface)
+s_target_entry *target_for(const s_port_gpu_surface *surface)
 {
     if (surface == 0 || surface->key == 0)
         return 0;
@@ -3572,19 +3466,7 @@ s_target_entry *target_for(const s_port_vk_surface *surface)
     }
     entry->host_width = desc.width;
     entry->host_height = desc.height;
-    // The float bloom targets and their single-level resolve textures can exchange
-    // backings if both support storage. Keep the original RT allocation as fallback.
-    const uint32_t rt_usage = desc.usage;
-    if (g_vk && !surface->depth && !surface->msaa_samples &&
-        (texel_layout(surface->d3d_format) == k_xenos_format_16_16_16_16_float ||
-         texel_layout(surface->d3d_format) == k_xenos_format_2_10_10_10_float) &&
-        gpu_format_storage(g_gpu, host_format))
-        desc.usage |= k_gpu_image_storage;
     entry->image = gpu_image_create(g_gpu, &desc);
-    if (!entry->image && desc.usage != rt_usage) {
-        desc.usage = rt_usage;
-        entry->image = gpu_image_create(g_gpu, &desc);
-    }
     if (entry->image == 0)
         report(key_of(surface->key) ^ 0x5254u, "render target image creation failed");
     return entry;
@@ -3673,18 +3555,6 @@ bool gather_depth_samples(s_target_entry *owner, s_target_entry *entry)
         h++;
     if (w == 0 || h == 0)
         return false;
-#ifdef HALO3_64BIT
-    if (owner->depth && owner->host_format == k_gpu_format_d32_sfloat_s8_uint) {
-        uint32_t offset = 0;
-        const uint32_t parameters[4] = { w * n, h * n, n, rows_too ? 1u : 0u };
-        void *data = ring_alloc(sizeof(parameters), g_uniform_alignment, &offset);
-        if (data != 0) {
-            memcpy(data, parameters, sizeof(parameters));
-            if (xe_layout_call(gpu_cmd_gather_depth, g_gpu, owner->image, entry->image, ring_buffer(), offset, w * n, h * n))
-                return true;
-        }
-    }
-#endif
     const uint32_t span = rows_too ? depth_sample0(h - 1u) + 1u : h; // the surface's rows the view's rows come from
     if (rows_too) {
         s_gpu_image_desc have = {};
@@ -3748,56 +3618,6 @@ bool gather_depth_samples(s_target_entry *owner, s_target_entry *entry)
     }
     return true;
 }
-
-#ifdef HALO3_64BIT
-struct s_cropped_depth_parameters {
-    uint32_t width, height, source_x, source_y, gather_rows;
-};
-
-bool dispatch_cropped_depth(s_target_entry *owner, s_gpu_image *destination,
-                            const s_cropped_depth_parameters &params, uint32_t dest_x, uint32_t dest_y)
-{
-    if (g_vk == 0)
-        return false;
-    if (!gpu_fp_cropped_depth_pipeline_ready()) {
-        s_xe_layout_lock lock;
-        if (!gpu_fp_cropped_depth_create_pipeline(g_vk))
-            return false;
-    }
-    uint32_t offset;
-    void *uniform = ring_alloc(sizeof(params), g_uniform_alignment, &offset);
-    if (!uniform)
-        return false;
-    memcpy(uniform, &params, sizeof(params));
-    end_pass();
-    return gpu_fp_cropped_depth_dispatch(g_vk, owner->image, destination, ring_buffer(), offset, sizeof(params),
-                                         params.width, params.height, dest_x, dest_y);
-}
-
-bool resolve_cropped_depth(s_target_entry *source, s_gpu_image *destination, const int rect[4], uint32_t dest_x,
-                           uint32_t dest_y, uint32_t w, uint32_t h)
-{
-    if (g_gpu->caps.kind != k_gpu_backend_vulkan || source->msaa != 2u ||
-        source->host_format != k_gpu_format_d32_sfloat_s8_uint || source->pending_clear_flags != 0 ||
-        source->image == destination || rect[0] < 0 || rect[1] < 0 ||
-        (uint64_t)(uint32_t)rect[0] + w != (uint32_t)rect[2] ||
-        (uint64_t)(uint32_t)rect[1] + h != (uint32_t)rect[3])
-        return false;
-    s_target_entry *owner = logical_active_owner(source);
-    if (owner == 0 || owner->image == destination || owner->pending_clear_flags != 0 ||
-        !owner->depth || owner->msaa > 1u || owner->host_format != source->host_format ||
-        (owner->scale != 0 ? owner->scale : g_res_scale) != 1u ||
-        depth_sample0((uint32_t)rect[2] - 1u) >= owner->width ||
-        (owner->msaa == 0 ? depth_sample0((uint32_t)rect[3] - 1u) : (uint32_t)rect[3] - 1u) >= owner->height)
-        return false;
-    for (const s_logical_clear &pending : g_logical_clears)
-        if (pending.logical_target == source->logical_target && pending.depth && pending.serial > source->content)
-            return false;
-    const s_cropped_depth_parameters params = { w, h, (uint32_t)rect[0], (uint32_t)rect[1], owner->msaa == 0 };
-    // The original view still needs a full gather if it is later used as an attachment.
-    return dispatch_cropped_depth(owner, destination, params, dest_x, dest_y);
-}
-#endif
 
 // These passes end immediately after a clear. The other aspect can stay in
 // memory, including stencil that a later EDRAM resolve will copy.
@@ -3904,9 +3724,7 @@ void materialize_pending_7e3(s_texture_entry *entry)
         s_gpu_image *src = entry->pending_7e3_image;
         entry->pending_7e3_image = 0;
         if (entry->image != 0) {
-            xe_layout_call_once(g_vk_reinterpret_7e3_initialized, g_frame_open != 0,
-                                gpu_cmd_reinterpret_7e3, g_gpu, src, entry->image);
-            finish_resolve_conversion(entry->image);
+            xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, src, entry->image);
             if (!gpu_rendering(g_gpu, 0, 0))
                 clear_pass_attachments();
         }
@@ -3931,9 +3749,7 @@ void materialize_pending_7e3(s_texture_entry *entry)
     s_target_entry *owner = &g_targets.items[owner_idx - 1u];
     if (owner->image == 0 || owner->content != content)
         return;
-    xe_layout_call_once(g_vk_reinterpret_7e3_initialized, g_frame_open != 0,
-                        gpu_cmd_reinterpret_7e3, g_gpu, target_read_image(owner), entry->image);
-    finish_resolve_conversion(entry->image);
+    xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, target_read_image(owner), entry->image);
     if (!gpu_rendering(g_gpu, 0, 0))
         clear_pass_attachments();
 }
@@ -4035,22 +3851,7 @@ void logical_sync_owner(s_target_entry *entry)
             unlink_color_snapshot(entry);
         else
             restore_color_snapshot(entry);
-        xe_layout_call_once(g_vk_reinterpret_7e3_initialized, g_frame_open != 0, gpu_cmd_reinterpret_7e3, g_gpu,
-                            from, entry->image);
-    } else if (texel_layout(owner->d3d_format) == k_xenos_format_2_10_10_10 &&
-               texel_layout(entry->d3d_format) == k_xenos_format_2_10_10_10_float &&
-               owner->host_format == k_gpu_format_a2b10g10r10_unorm &&
-               entry->host_format == k_gpu_format_r16g16b16a16_sfloat && g_vk != 0) {
-        // Reverse 7e3 view transition (Halo 3's Cortana/Gravemind screen effect draws chud_cortana_composite to
-        // surface 67 (2_10_10_10) on logical target 1 and then switches back to surface 1 (2_10_10_10_FLOAT)):
-        // decode the 10-bit 7e3 codewords stored as unorm back into float16.
-        if (owner->host_width == entry->host_width && owner->host_height == entry->host_height)
-            unlink_color_snapshot(entry);
-        else
-            restore_color_snapshot(entry);
-        if (!xe_layout_call(gpu_fp_decode_7e3, g_vk, from, entry->image))
-            report(owner->host_format * 0x10001u ^ entry->host_format ^ 0x37653364u,
-                   "a reverse 7e3 target view (2_10_10_10 -> 2_10_10_10_FLOAT) could not be decoded (not carried)");
+        xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, from, entry->image);
     } else if (!owner->depth && !entry->depth && texel_layout(owner->d3d_format) == k_xenos_format_8_8_8_8 &&
                texel_layout(entry->d3d_format) == k_xenos_format_8_8_8_8 &&
                format_is_gamma(owner->d3d_format) != format_is_gamma(entry->d3d_format)) {
@@ -4072,7 +3873,6 @@ void logical_sync_owner(s_target_entry *entry)
                "a logical target view between depth formats or texels of other sizes (not carried)");
     }
     if (!gpu_rendering(g_gpu, 0, 0)) {
-        if (owner->snapshot_texture) color_snapshot_sampleable(from);
         clear_pass_attachments();
     }
 }
@@ -4148,7 +3948,7 @@ bool logical_needs_sync(const s_target_entry *entry)
 }
 
 // If `entry` would need logical_sync_owner via gpu_cmd_reinterpret_7e3 from `owner->image` (and has no pending
-// logical_apply_clear), returns `owner`; else NULL. Used by port_vk_resolve to reinterpret directly into the resolve
+// logical_apply_clear), returns `owner`; else NULL. Used by port_gpu_resolve to reinterpret directly into the resolve
 // texture without an intermediate copy through `entry->image`.
 s_target_entry *logical_7e3_owner(s_target_entry *entry)
 {
@@ -4172,7 +3972,7 @@ s_target_entry *logical_7e3_owner(s_target_entry *entry)
 }
 
 // If `entry` would need logical_sync_owner via gpu_cmd_convert_pwl from `owner->image` (and has no pending
-// logical_apply_clear), returns `owner` and writes `*out_encode`; else NULL. Used by port_vk_resolve to convert
+// logical_apply_clear), returns `owner` and writes `*out_encode`; else NULL. Used by port_gpu_resolve to convert
 // directly into the resolve texture without an intermediate copy through `entry->image`.
 s_target_entry *logical_pwl_owner(s_target_entry *entry, uint32_t *out_encode)
 {
@@ -4197,7 +3997,7 @@ s_target_entry *logical_pwl_owner(s_target_entry *entry, uint32_t *out_encode)
 }
 
 // Whether a draw reads or writes the depth surface (depth test, or the stencil test, which writes it too).
-bool touches_depth(const s_port_vk_render_state &rs)
+bool touches_depth(const s_port_gpu_render_state &rs)
 {
     return rs.z_enable != 0 || rs.stencil_enable != 0;
 }
@@ -4231,7 +4031,7 @@ bool same_logical_target(const s_target_entry *a, const s_target_entry *b)
 
 // The color slots a draw writes (bit i: render target i): the outputs its pixel shader exports (`outputs`, bit i: oCi)
 // whose target has a component write enabled (D3DRS_COLORWRITEENABLEi).
-uint32_t written_color_slots(const s_port_vk_render_state &rs, uint32_t outputs)
+uint32_t written_color_slots(const s_port_gpu_render_state &rs, uint32_t outputs)
 {
     uint32_t written = 0;
     for (uint32_t i = 0; i < 4; i++)
@@ -4286,79 +4086,12 @@ uint32_t attached_color_slots(uint32_t written)
 
 bool resolve_dumping();
 
-// A private color backing can be initialized directly in the consuming pass.
-// The immutable source stays sampleable. Other attachments, including depth,
-// keep their own load operations. A small render area cannot initialize the
-// entire backing and falls through to the ordinary transfer or compute path.
-static bool prepare_color_load(s_target_entry *const *targets, s_gpu_image *const *colors, uint32_t count,
-                               s_target_entry *depth, const s_target_entry *overwrite, s_gpu_fp_color_load *load)
-{
-    if (!g_vk || !g_pack || g_active_query || g_export.base ||
-        g_present_resolve >= 0 || resolve_dumping())
-        return false;
-    for (uint32_t i = 0; i < count && i < 2; ++i) {
-        auto *t = targets[i];
-        if (!t || t == overwrite || !has_logical_target(t) || t->pending_clear_flags ||
-            (depth && same_logical_target(t, depth)))
-            continue;
-        s_target_entry *owner = logical_active_owner(t);
-        auto mode = k_gpu_color_load_copy;
-        s_gpu_image *source = nullptr;
-        if (owner) {
-            if (owner->pending_clear_flags || owner->depth || owner->width != t->width || owner->height != t->height ||
-                owner->host_width != t->host_width || owner->host_height != t->host_height || owner->msaa != t->msaa)
-                continue;
-            if (owner->host_format != t->host_format) {
-                uint32_t encode = 0;
-                if (logical_pwl_owner(t, &encode) != owner) continue;
-                mode = encode ? k_gpu_color_load_pwl_encode : k_gpu_color_load_pwl_decode;
-            } else if (!owner->back_buffer && !t->back_buffer && !owner->shell_image && !t->shell_image &&
-                       !owner->snapshot_texture && owner->image != t->image) {
-                s_gpu_image_desc owner_desc = {}, t_desc = {};
-                gpu_image_get_desc(g_gpu, owner->image, &owner_desc);
-                gpu_image_get_desc(g_gpu, t->image, &t_desc);
-                if (memcmp(&owner_desc, &t_desc, sizeof(owner_desc)) == 0)
-                    continue; // logical_sync_owner swaps the backing images with zero GPU work
-            }
-            source = target_read_image(owner);
-        } else if (t->snapshot_texture) {
-            source = target_read_image(t);
-        } else {
-            continue;
-        }
-        bool has_clear = false;
-        for (const auto &clear : g_logical_clears)
-            if (!clear.depth && clear.logical_target == t->logical_target && clear.serial > t->content)
-                has_clear = true;
-        if (!has_clear && xe_layout_call(gpu_fp_prepare_color_load, g_vk, colors, count, depth ? depth->image : nullptr,
-                                         i, source, mode, load))
-            return true;
-    }
-    return false;
-}
-
 // Makes the bound targets of `slots` (attached_color_slots) the current rendering (begun anew only when they changed);
 // `touches`: whether what is about to be drawn or cleared touches depth or stencil (pass_depth).
 // When `out_slots != 0`, unwritten color slots that would require a logical_sync are dropped before opening a new pass
 // so no wasted convert_pwl/reinterpret_7e3 runs and the untouched target is not falsely marked as logical target owner.
-bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t *out_slots = 0,
-                 s_target_entry *overwrite = nullptr)
+bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t *out_slots = 0)
 {
-    // Fast path (~98% of draws): active Vulkan render pass already has the exact bound attachments.
-    if (__builtin_expect(g_vk != nullptr && gpu_fp_is_rendering(g_vk) && touches, 1)) {
-        const s_gpu_image *d_img = g_bound_depth ? g_bound_depth->image : nullptr;
-        const s_gpu_image *c0 = (slots & 1u) && g_bound_color[0] ? g_bound_color[0]->image : nullptr;
-        const s_gpu_image *c1 = (slots & 2u) && g_bound_color[1] ? g_bound_color[1]->image : nullptr;
-        const s_gpu_image *c2 = (slots & 4u) && g_bound_color[2] ? g_bound_color[2]->image : nullptr;
-        const s_gpu_image *c3 = (slots & 8u) && g_bound_color[3] ? g_bound_color[3]->image : nullptr;
-        if (__builtin_expect(g_pass_depth == d_img && g_pass_color[0] == c0 && g_pass_color[1] == c1 &&
-                             g_pass_color[2] == c2 && g_pass_color[3] == c3 &&
-                             (d_img != nullptr || c0 != nullptr || c1 != nullptr || c2 != nullptr || c3 != nullptr), 1)) {
-            if (out_slots != 0)
-                *out_slots = slots;
-            return true;
-        }
-    }
     s_gpu_image *colors[4];
     s_target_entry *targets[4];
     uint32_t count = 0;
@@ -4385,7 +4118,7 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
         if (colors_same && g_pass_depth == depth)
             return true;
         // A draw that does not touch depth/stencil can keep the currently bound depth attachment as long as its
-        // dimensions cover every bound color target, avoiding a needless vkCmdEndRendering -> vkCmdBeginRendering split.
+        // dimensions cover every bound color target, avoiding a needless end / begin rendering split.
         if (!touches && colors_same && g_pass_depth != 0 && count != 0 &&
             (g_xenos || (depth != 0 && g_pass_depth_format == depth_target->host_format))) {
             bool fits = true;
@@ -4437,14 +4170,10 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
             }
         }
     }
-    s_gpu_fp_color_load load = {};
-    const bool have_load = out_slots && prepare_color_load(targets, colors, count, depth_target, overwrite, &load);
-    const s_target_entry *load_target = have_load ? targets[load.slot] : nullptr;
     // the targets take up what their logical target holds, then own it
     for (uint32_t i = 0; i < 4; i++) {
-        if (targets[i] != overwrite || !detach_pending_7e3_from_owner(targets[i]))
-            materialize_pending_7e3_for_owner(targets[i]);
-        if (targets[i] != load_target) logical_sync(targets[i]);
+        materialize_pending_7e3_for_owner(targets[i]);
+        logical_sync(targets[i]);
     }
     materialize_pending_7e3_for_owner(depth_target);
     logical_sync(depth_target);
@@ -4455,7 +4184,7 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
     uint32_t discard_snapshots = 0;
     for (uint32_t i = 0; i < count; ++i) {
         auto *t = targets[i];
-        if (!t || t == overwrite || t == load_target || !t->snapshot_texture) continue;
+        if (!t || !t->snapshot_texture) continue;
         bool full_clear = (t->pending_clear_flags & k_gpu_clear_color) &&
             (!depth_target || (depth_target->host_width >= t->host_width && depth_target->host_height >= t->host_height));
         for (uint32_t j = 0; full_clear && j < count; ++j)
@@ -4465,10 +4194,6 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
         else restore_color_snapshot(t);
     }
     s_gpu_clear pass_clear = {};
-    if (overwrite) {
-        pass_clear.flags = k_gpu_discard_color;
-        pass_clear.color_mask = 1;
-    }
     bool have_pass_color = false;
     uint32_t extra_clear_mask = 0;
     float extra_clear_colors[4][4];
@@ -4499,9 +4224,8 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
         }
         depth_target->pending_clear_flags &= ~(k_gpu_clear_depth | k_gpu_clear_stencil);
     }
-    if (!begin_pass(colors, count, depth_target, pass_clear.flags ? &pass_clear : nullptr, have_load ? &load : nullptr))
+    if (!begin_pass(colors, count, depth_target, pass_clear.flags ? &pass_clear : nullptr))
         return false;
-    if (have_load) unlink_color_snapshot(targets[load.slot]);
     if (extra_clear_mask != 0) {
         for (uint32_t i = 0; i < count; i++) {
             if ((extra_clear_mask & (1u << i)) == 0)
@@ -4516,7 +4240,7 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
     bool aliases_depth = false;
     for (uint32_t i = 0; i < 4; i++) {
         if (discard_snapshots & (1u << i)) unlink_color_snapshot(targets[i]);
-        if (targets[i] != overwrite) logical_written(targets[i]);
+        logical_written(targets[i]);
         if (!aliases_depth && has_logical_target(targets[i]) && !targets[i]->depth) {
             if (g_depth_resolve_targets_overflow) {
                 aliases_depth = true;
@@ -4547,7 +4271,7 @@ uint32_t touch_generation(const void *key)
     return g;
 }
 
-// The texture converter's output formats (port/data/texture_convert.h e_pc_texture_format, numbered as Vulkan's formats)
+// The texture converter's output formats (port/data/texture_convert.h e_pc_texture_format)
 // as the backends' (e_gpu_format); undefined for any other.
 uint32_t gpu_format_of_pc(uint32_t pc_format)
 {
@@ -4696,7 +4420,7 @@ struct s_slot_resolved {
     uint32_t width, height, d3d_format;
     uint32_t texture; // g_textures index + 1, 0: no resolve
 };
-s_slot_resolved g_slot_resolved[PORT_VK_SAMPLER_COUNT];
+s_slot_resolved g_slot_resolved[PORT_GPU_SAMPLER_COUNT];
 
 void resolve_state_changed()
 {
@@ -4704,9 +4428,9 @@ void resolve_state_changed()
         __atomic_add_fetch(&g_resolve_epoch, 1u, __ATOMIC_ACQ_REL); // 0 means never looked up
 }
 
-s_texture_entry *slot_resolved(const s_port_vk_draw *draw, uint32_t slot)
+s_texture_entry *slot_resolved(const s_port_gpu_draw *draw, uint32_t slot)
 {
-    const s_port_vk_texture &texture = draw->samplers[slot].texture;
+    const s_port_gpu_texture &texture = draw->samplers[slot].texture;
     s_slot_resolved &kept = g_slot_resolved[slot];
     const uint32_t epoch = __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE); // before the lookup it validates
     if (kept.epoch != epoch || kept.key != texture.key || kept.base != texture.source.base ||
@@ -4949,7 +4673,7 @@ gpu_view packed_depth_view(s_texture_entry *resolved, uint32_t fetch_format, boo
 }
 
 // FNV-1a over a texture's source texels (HALO3_TEXTURE_RECHECK)
-uint64_t texture_source_hash(const s_port_vk_texture *texture)
+uint64_t texture_source_hash(const s_port_gpu_texture *texture)
 {
     uint32_t base_extent = 0, mip_extent = 0;
     if (!xenos_texture_get_source_extent(&texture->source.desc, &base_extent, &mip_extent))
@@ -4990,7 +4714,7 @@ void texture_scratch_release(void *pixels, uint32_t size)
 }
 
 // `resolved`: resolved_entry of the texture (slot_resolved for a draw's sampler).
-gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_dim, s_texture_entry *resolved,
+gpu_view texture_view_resolved(const s_port_gpu_texture *texture, uint32_t image_dim, s_texture_entry *resolved,
                                bool *out_skip_gamma = 0, bool *cacheable = 0, s_gpu_image **out_image = 0,
                                bool source_fetch = false, uint32_t *out_entry_index = 0)
 {
@@ -5015,11 +4739,6 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
             case k_shader_pack_image_2d:
                 if (idesc.view_type == k_gpu_view_2d) {
                     result = sampled ? gpu_image_sampled_view(g_gpu, img) : gpu_image_view(g_gpu, img);
-                } else if (g_vk && !g_xenos &&
-                           (idesc.view_type == k_gpu_view_cube || idesc.view_type == k_gpu_view_2d_array)) {
-                    // A source-pack Texture2D can receive a cube or array header left in the guest slot.
-                    // Its unlayered coordinates address the first face/layer.
-                    result = gpu_fp_first_layer_view(g_vk, img);
                 }
                 break;
             case k_shader_pack_image_2d_array:
@@ -5130,7 +4849,7 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
         report(key_of(texture->key) ^ 0x6e6f6261u, "a texture without data is bound (dummy texture used)");
         return GPU_NULL_HANDLE;
     }
-    // texels the CPU wrote (port_vk_texture_written) are in host order: no GPUENDIAN swap to undo
+    // texels the CPU wrote (port_gpu_texture_written) are in host order: no GPUENDIAN swap to undo
     s_xenos_texture_desc convert_desc = desc;
     uint32_t host_order = 0;
     const void *first_texels = texture->source.base != 0 ? texture->source.base : texture->source.mip;
@@ -5223,7 +4942,7 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
     return view_of(entry->image);
 }
 
-gpu_view texture_view(const s_port_vk_texture *texture, uint32_t image_dim)
+gpu_view texture_view(const s_port_gpu_texture *texture, uint32_t image_dim)
 {
     return texture_view_resolved(texture, image_dim, resolved_entry(texture->key, texture->source));
 }
@@ -5231,12 +4950,12 @@ gpu_view texture_view(const s_port_vk_texture *texture, uint32_t image_dim)
 // The sampler state of a bound fetch, with the most detailed level it may use: D3DSAMP_MAXMIPLEVEL, the header's
 // MinMipLevel (fetch constant dword 4 bits 2-5) and level 1 for a texture without base data, whose image starts at
 // level 1 (texture_view); Xenia's GetSubresourcesFromFetchConstant clamps the same way.
-s_port_vk_sampler_state sampler_state_of(const s_port_vk_sampler &slot)
+s_port_gpu_sampler_state sampler_state_of(const s_port_gpu_sampler &slot)
 {
-    s_port_vk_sampler_state state = slot.state;
+    s_port_gpu_sampler_state state = slot.state;
     if (!slot.bound)
         return state;
-    const s_port_vk_texture &texture = slot.texture;
+    const s_port_gpu_texture &texture = slot.texture;
     uint32_t minimum = (texture.source.fetch_constant[4] >> 2) & 0xfu;
     if (texture.source.base == 0 && texture.source.mip != 0)
         minimum = minimum > 1u ? minimum : 1u;
@@ -5259,21 +4978,21 @@ uint32_t sampler_desc_hash(const s_gpu_sampler_desc &desc)
     return hash != 0 ? hash : 1u;
 }
 
-gpu_sampler sampler_of_desc(const s_port_vk_sampler_state &state, bool compare, uint32_t *entry_index);
+gpu_sampler sampler_of_desc(const s_port_gpu_sampler_state &state, bool compare, uint32_t *entry_index);
 
 // `compare`: a sampler the shader depth-compares through (shader_compares_through): compareEnable with LESS_OR_EQUAL,
 // the Xbox's own test (shadow_generate.fx's 2007 PCF: step(reference, stored depth), lit where reference <= depth;
 // D3D11 SampleCmp and the host APIs compare reference OP texel alike).
-gpu_sampler sampler_for(const s_port_vk_sampler_state &state, bool compare = false, uint32_t *entry_index = 0)
+gpu_sampler sampler_for(const s_port_gpu_sampler_state &state, bool compare = false, uint32_t *entry_index = 0)
 {
-    static_assert(sizeof(s_port_vk_sampler_state) % 4u == 0, "whole words");
+    static_assert(sizeof(s_port_gpu_sampler_state) % 4u == 0, "whole words");
     // the words weighted by distinct odd constants (independent multiplies), mixed once: an entry's index only (the
     // words are compared)
     static const uint32_t k_weights[k_sampler_state_words] = { 0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du, 0x27d4eb2fu,
                                                                0x165667b1u, 0xd3a2646du, 0xfd7046c5u, 0xb55a4f09u,
                                                                0x7feb352du, 0x846ca68bu, 0x2545f491u, 0x68e31da5u,
                                                                0x1b873593u };
-    static_assert(sizeof(k_weights) == sizeof(s_port_vk_sampler_state), "a weight a word");
+    static_assert(sizeof(k_weights) == sizeof(s_port_gpu_sampler_state), "a weight a word");
     uint32_t words[k_sampler_state_words];
     memcpy(words, &state, sizeof(words));
     const uint32_t flag = compare ? 1u : 0u;
@@ -5303,7 +5022,7 @@ gpu_sampler sampler_for(const s_port_vk_sampler_state &state, bool compare = fal
 }
 
 // sampler_for without its memo: the device sampler for the state (made once per description).
-gpu_sampler sampler_of_desc(const s_port_vk_sampler_state &state, bool compare, uint32_t *entry_index)
+gpu_sampler sampler_of_desc(const s_port_gpu_sampler_state &state, bool compare, uint32_t *entry_index)
 {
     *entry_index = 0;
     s_gpu_sampler_desc desc = {};
@@ -5434,12 +5153,12 @@ bool color_grading_binding(const s_shader_pack_binding &binding)
 
 // A pixel draw sampling a depth resolve while a color target sharing that depth logical target is bound writes
 // the depth bits back to that target: the depth surface takes them up when it is next used (logical_sync).
-void note_depth_restore(const s_port_vk_draw *draw)
+void note_depth_restore(const s_port_gpu_draw *draw)
 {
     if (!g_pass_color_aliases_depth)
         return;
-    for (uint32_t s = 0; s < PORT_VK_VERTEX_SAMPLER_BASE; s++) {
-        const s_port_vk_sampler &slot = draw->samplers[s];
+    for (uint32_t s = 0; s < PORT_GPU_VERTEX_SAMPLER_BASE; s++) {
+        const s_port_gpu_sampler &slot = draw->samplers[s];
         if (!slot.bound || slot.texture.key == 0)
             continue;
         // resolved_entry (memoized): the key's own entry when it is a resolve with an image, else an alias; none
@@ -5663,7 +5382,7 @@ void scan_pc_members(s_shader_entry *entry)
 
 // Whether a vertex shader's SPIR-V reads SV_InstanceID (OpDecorate (71) <id> BuiltIn (11) InstanceIndex (43)): the DX11
 // GPU-effect render shaders (beam.fx, light_volume.fx, particle_render.hlsl) split the Xbox vertex index into
-// (SV_InstanceID, SV_VertexID) and are drawn instanced (port_vk_draw).
+// (SV_InstanceID, SV_VertexID) and are drawn instanced (port_gpu_draw).
 bool shader_reads_instance(s_shader_entry *entry)
 {
     if (entry->reads_instance == 0) {
@@ -5687,7 +5406,7 @@ bool shader_reads_instance(s_shader_entry *entry)
 
 // Whether a shader compares depth through the sampler at (set, binding): MCC's DX11 shadow lookups (shadow_generate.fx
 // sample_PCF_hardware, texture.fx texCmp2D_offset: SamplerComparisonState + SampleCmp) become OpImage*Dref* on an
-// OpSampledImage of that sampler. Vulkan leaves a depth-compare sample through a sampler made without compareEnable
+// OpSampledImage of that sampler. A depth-compare sample through a sampler made without a compare function is
 // undefined, so such a binding gets a comparison sampler (sampler_for). The SPIR-V is walked once a shader: OpDecorate
 // DescriptorSet / Binding of the variables, OpLoad of a variable, OpSampledImage (image, sampler), then the Dref
 // instructions' sampled image back to the variable.
@@ -5760,14 +5479,14 @@ void write_pc_member(const s_shader_entry *entry, uint32_t k, uint32_t binding, 
 
 // Guest diameter limits are applied before upscaling. A single-pixel rasterizer
 // needs a guest diameter that becomes exactly one host pixel in either pack.
-void point_size_limits(const s_port_vk_draw *draw, float scale, float *limits)
+void point_size_limits(const s_port_gpu_draw *draw, float scale, float *limits)
 {
     limits[0] = g_gpu->caps.unit_point_size_only ? 1.0f / scale : draw->point_size_min;
     limits[1] = g_gpu->caps.unit_point_size_only ? 1.0f / scale : draw->point_size_max;
 }
 
 // Fills the PC-only members of one cbuffer of a draw's shader (after its gathers).
-void write_pc_members(s_shader_entry *entry, uint32_t binding, const s_port_vk_draw *draw, void *data, uint32_t size)
+void write_pc_members(s_shader_entry *entry, uint32_t binding, const s_port_gpu_draw *draw, void *data, uint32_t size)
 {
     scan_pc_members(entry);
     if (!(entry->pc_binding_mask & (1u << (binding & 31u))))
@@ -5873,7 +5592,7 @@ uint32_t stream_layout_hash(const s_xenos_vertex_declaration *declaration, uint3
 }
 
 // A stream's vertices as the pipeline reads them: converted in place, or (PRT ambient) one vertex per packed value.
-void convert_vertices(const s_xenos_vertex_declaration *declaration, uint32_t s, const s_port_vk_stream &stream,
+void convert_vertices(const s_xenos_vertex_declaration *declaration, uint32_t s, const s_port_gpu_stream &stream,
                       bool packed_prt, const uint8_t *source, void *dst, uint32_t vertices)
 {
     if (packed_prt)
@@ -5889,7 +5608,7 @@ struct s_vertex_range {
     bool known;
     bool whole;           // the draw may read any vertex (instance-rate streams, decorators): convert the stream whole
     uint32_t first, end;
-    const s_port_vk_indices *indices; // indexed: the index data, and the draw's [index_first, + index_count)
+    const s_port_gpu_indices *indices; // indexed: the index data, and the draw's [index_first, + index_count)
     uint32_t index_first, index_count;
     int base_vertex;
 };
@@ -5954,7 +5673,7 @@ template <bool k_swap> void index_bounds32(const uint8_t *__restrict src, uint32
 }
 
 // Index i of [src, ...) as a 32-bit index (a 16-bit restart index becomes the 32-bit one).
-uint32_t read_index(const s_port_vk_indices &indices, const uint8_t *src, uint32_t i)
+uint32_t read_index(const s_port_gpu_indices &indices, const uint8_t *src, uint32_t i)
 {
     if (indices.index_size == 2) {
         uint16_t h;
@@ -5972,7 +5691,7 @@ void vertex_range_resolve(s_vertex_range *range)
     if (range->known || range->whole)
         return;
     range->known = true;
-    const s_port_vk_indices &indices = *range->indices;
+    const s_port_gpu_indices &indices = *range->indices;
     const uint8_t *src = index_bytes(indices, (size_t)range->index_first * indices.index_size);
     uint32_t low = 0xffffffffu, high = 0;
     if (indices.index_size == 2) {
@@ -6000,7 +5719,7 @@ void vertex_range_resolve(s_vertex_range *range)
 
 // A stream's copy for this draw only, in the frame ring: the vertices the draw reads (or the stream from the vertex
 // at its offset to its end when that is not known), bound so the draw's own vertex numbers address them.
-bool upload_vertices_to_ring(const s_port_vk_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
+bool upload_vertices_to_ring(const s_port_gpu_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
                              bool packed_prt, uint32_t vertices, s_vertex_range *range, s_data_binding *out)
 {
     const uint8_t *source = vertex_bytes(stream, s, stream.offset);
@@ -6036,9 +5755,9 @@ struct s_vertex_cache_entry {
 };
 constexpr uint32_t k_vertex_cache_size = 1024;
 static s_vertex_cache_entry g_vertex_cache[k_vertex_cache_size];
-static s_vertex_cache_entry g_last_stream_cache[PORT_VK_MAX_STREAMS];
+static s_vertex_cache_entry g_last_stream_cache[PORT_GPU_MAX_STREAMS];
 
-bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
+bool upload_vertices(const s_port_gpu_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
                      s_vertex_range *range, s_data_binding *out, uint32_t known_touch_epoch = 0)
 {
     if (stream.data == 0 || stream.stride == 0 || stream.size <= stream.offset)
@@ -6048,8 +5767,8 @@ bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declar
     const uint32_t cur_frame = (uint32_t)g_source_frame;
     if (stream.key != 0) {
         if (!touch_epoch)
-            touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
-        if (s < PORT_VK_MAX_STREAMS) {
+            touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        if (s < PORT_GPU_MAX_STREAMS) {
             auto &ls = g_last_stream_cache[s];
             if (__builtin_expect(ls.entry_index != 0 &&
                                  ls.key == stream.key && ls.data == stream.data && ls.offset == stream.offset &&
@@ -6087,7 +5806,7 @@ bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declar
             vc->big_endian == (uint8_t)stream.big_endian && vc->declaration == declaration && vc->stream_idx == (uint8_t)s) {
             if (__builtin_expect(vc->valid_frame == cur_frame && vc->valid_touch_epoch == touch_epoch &&
                                  vc->buffer != nullptr, 1)) {
-                if (s < PORT_VK_MAX_STREAMS) g_last_stream_cache[s] = *vc;
+                if (s < PORT_GPU_MAX_STREAMS) g_last_stream_cache[s] = *vc;
                 out->buffer = vc->buffer;
                 out->offset = 0;
                 return true;
@@ -6102,7 +5821,7 @@ bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declar
                     vc->buffer = fast->buffer;
                     vc->valid_frame = cur_frame;
                     vc->valid_touch_epoch = touch_epoch;
-                    if (s < PORT_VK_MAX_STREAMS) g_last_stream_cache[s] = *vc;
+                    if (s < PORT_GPU_MAX_STREAMS) g_last_stream_cache[s] = *vc;
                     out->buffer = fast->buffer;
                     out->offset = 0;
                     return true;
@@ -6134,7 +5853,7 @@ bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declar
         *vc = {stream.key, stream.data, declaration, entry->buffer, stream.offset, stream.size, stream.stride,
                (uint32_t)(entry - g_buffers.items) + 1u, cur_frame, touch_epoch,
                (uint8_t)stream.big_endian, (uint8_t)s};
-        if (s < PORT_VK_MAX_STREAMS) g_last_stream_cache[s] = *vc;
+        if (s < PORT_GPU_MAX_STREAMS) g_last_stream_cache[s] = *vc;
         out->buffer = entry->buffer;
         out->offset = 0;
         return true;
@@ -6187,7 +5906,7 @@ bool upload_vertices(const s_port_vk_stream &stream, const s_xenos_vertex_declar
 
 // Converts indices [first, first + count) to 32-bit (cache-file data swapped; a 16-bit 0xffff, the restart index,
 // becomes 0xffffffff), expanding quads to two triangles each when `quads`. Returns the indices written.
-uint32_t convert_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t count, bool quads, uint32_t *dst)
+uint32_t convert_indices(const s_port_gpu_indices &indices, uint32_t first, uint32_t count, bool quads, uint32_t *dst)
 {
     const uint8_t *src = index_bytes(indices, (size_t)first * indices.index_size);
     if (!quads) {
@@ -6222,46 +5941,14 @@ uint32_t convert_indices(const s_port_vk_indices &indices, uint32_t first, uint3
 // vertex buffers), and the draw binds it at the first index's offset; user-pointer indices, a quad list that does not
 // start on a quad, and a buffer rewritten after its first use (from then on: dynamic) are copied into the frame ring
 // for this draw only.
-constexpr uint32_t k_index_page_bytes = 1u << 20;
-static s_index_page *g_index_page;
-
-static uint32_t *reserve_static_indices(s_buffer_entry *entry, uint32_t size)
-{
-    if (!g_vk || size > k_index_page_bytes / 2u)
-        return nullptr;
-    if (!g_index_page || size > k_index_page_bytes - g_index_page->used) {
-        auto *page = (s_index_page *)calloc(1, sizeof(s_index_page));
-        if (!page)
-            return nullptr;
-        page->buffer = gpu_buffer_create(g_gpu, k_index_page_bytes, k_gpu_buffer_index, k_gpu_memory_upload);
-        if (!page->buffer) {
-            free(page);
-            return nullptr;
-        }
-        g_index_page = page;
-    }
-    entry->buffer = g_index_page->buffer;
-    entry->index_page = g_index_page;
-    entry->index_offset = g_index_page->used;
-    ++g_index_page->references;
-    g_index_page->used += size;
-    return (uint32_t *)((uint8_t *)gpu_buffer_mapped(g_gpu, entry->buffer) + entry->index_offset);
-}
-
 static void release_cached_buffer(s_buffer_entry &entry, bool shutdown)
 {
-    auto *page = entry.index_page;
-    if (entry.buffer && (!page || --page->references == 0)) {
+    if (entry.buffer) {
         if (shutdown)
             gpu_buffer_destroy(g_gpu, entry.buffer);
         else
             gpu_buffer_retire(g_gpu, entry.buffer);
-        if (page == g_index_page)
-            g_index_page = nullptr;
-        free(page);
     }
-    entry.index_page = nullptr;
-    entry.index_offset = 0;
     entry.buffer = nullptr;
 }
 
@@ -6269,7 +5956,7 @@ constexpr uint32_t k_index_cache_size = 1024;
 uint32_t g_index_cache[k_index_cache_size]; // indices into g_buffers, plus one
 uint32_t g_last_index_entry;
 
-bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t count, bool quads, s_data_binding *out,
+bool upload_indices(const s_port_gpu_indices &indices, uint32_t first, uint32_t count, bool quads, s_data_binding *out,
                     uint32_t *out_count, uint32_t known_touch_epoch = 0)
 {
     if (indices.data == 0 || (indices.index_size != 2 && indices.index_size != 4))
@@ -6283,7 +5970,7 @@ bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t c
     if (indices.key != 0 && (!quads || (first & 3u) == 0)) {
         const uint32_t signature = indices.index_size | (indices.big_endian ? 0x100u : 0u) | (quads ? 0x200u : 0u);
         const uint32_t touch_epoch = known_touch_epoch ? known_touch_epoch
-                                                       : __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+                                                       : __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         if (g_last_index_entry && g_last_index_entry <= g_buffers.count) {
             s_buffer_entry *last = &g_buffers.items[g_last_index_entry - 1u];
             if (__builtin_expect(last->key == indices.key && last->signature == signature &&
@@ -6293,7 +5980,7 @@ bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t c
                 if (last->touch_epoch != touch_epoch) last->touch_epoch = touch_epoch;
                 if (last->last_used_frame != g_presented) last->last_used_frame = g_presented;
                 out->buffer = last->buffer;
-                out->offset = last->index_offset + (quads ? first / 4u * 6u : first) * 4u;
+                out->offset = (quads ? first / 4u * 6u : first) * 4u;
                 *out_count = out_count_value;
                 return true;
             }
@@ -6316,7 +6003,7 @@ bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t c
             if (entry->last_used_frame != g_presented) entry->last_used_frame = g_presented;
             g_last_index_entry = (uint32_t)(entry - g_buffers.items) + 1u;
             out->buffer = entry->buffer;
-            out->offset = entry->index_offset + (quads ? first / 4u * 6u : first) * 4u;
+            out->offset = (quads ? first / 4u * 6u : first) * 4u;
             *out_count = out_count_value;
             return true;
         }
@@ -6347,21 +6034,16 @@ bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t c
             if (converted_count > UINT32_MAX / sizeof(uint32_t))
                 return false;
             const uint32_t bytes = converted_count * sizeof(uint32_t);
-            uint32_t *converted = reserve_static_indices(entry, bytes);
-            if (!converted)
-                converted = (uint32_t *)malloc(bytes);
+            uint32_t *converted = (uint32_t *)malloc(bytes);
             if (!converted)
                 return false;
             convert_indices(indices, 0, quads ? total / 4u * 4u : total, quads, converted);
-            bool ok = true;
-            if (!entry->index_page) {
-                entry->buffer = gpu_buffer_create(g_gpu, (uint32_t)bytes, k_gpu_buffer_index, k_gpu_memory_gpu);
-                ok = entry->buffer && gpu_buffer_upload(g_gpu, entry->buffer, 0, converted, (uint32_t)bytes) == k_gpu_ok;
-                free(converted);
-            }
+            entry->buffer = gpu_buffer_create(g_gpu, (uint32_t)bytes, k_gpu_buffer_index, k_gpu_memory_gpu);
+            const bool ok = entry->buffer && gpu_buffer_upload(g_gpu, entry->buffer, 0, converted, (uint32_t)bytes) == k_gpu_ok;
+            free(converted);
             if (ok) {
                 out->buffer = entry->buffer;
-                out->offset = entry->index_offset + (quads ? first / 4u * 6u : first) * 4u;
+                out->offset = (quads ? first / 4u * 6u : first) * 4u;
                 *out_count = out_count_value;
                 return true;
             }
@@ -6378,12 +6060,12 @@ bool upload_indices(const s_port_vk_indices &indices, uint32_t first, uint32_t c
     return true;
 }
 
-// A triangle fan as the list of its triangles, for a backend that draws no fans (caps.triangle_fans = 0: Direct3D 12):
-// triangle i of a fan is (i + 1, i + 2, 0), the order Vulkan draws a fan's triangles in (the provoking vertex first, the
+// A triangle fan as the list of its triangles, for a backend that draws no fans (caps.triangle_fans = 0: Metal):
+// triangle i of a fan is (i + 1, i + 2, 0), the order a native fan's triangles are drawn in (the provoking vertex first, the
 // winding kept), and with `restart` a restart index (0xffffffff once converted) ends a fan, the next index beginning
 // another. Indexed: the draw's indices [first, first + count) converted to 32 bits (convert_indices); else the vertices
 // first .. first + count - 1. Written into the frame ring; false when the fan has no triangle to draw.
-bool fan_indices(const s_port_vk_indices &indices, bool indexed, uint32_t first, uint32_t count, bool restart,
+bool fan_indices(const s_port_gpu_indices &indices, bool indexed, uint32_t first, uint32_t count, bool restart,
                  s_data_binding *out, uint32_t *out_count)
 {
     if (count < 3u)
@@ -6439,20 +6121,13 @@ void draw_indexed_from(const s_data_binding &binding, uint32_t index_count, int3
     const bool direct_offset = bind_at_offset || (binding.offset & 3u) != 0;
     const uint32_t offset = direct_offset ? binding.offset : 0u;
     const uint32_t first = direct_offset ? 0u : binding.offset / 4u;
-    if (g_vk) {
-        gpu_fp_draw_indexed_u32(g_vk, binding.buffer, offset, index_count, instance_count, first, vertex_offset, first_instance);
-    } else {
-        gpu_cmd_bind_index_buffer(g_gpu, binding.buffer, offset, k_gpu_index_uint32);
-        gpu_cmd_draw_indexed(g_gpu, index_count, instance_count, first, vertex_offset, first_instance);
-    }
+    gpu_cmd_bind_index_buffer(g_gpu, binding.buffer, offset, k_gpu_index_uint32);
+    gpu_cmd_draw_indexed(g_gpu, index_count, instance_count, first, vertex_offset, first_instance);
 }
 
 inline void record_draw(uint32_t count, uint32_t instances, uint32_t start, uint32_t first_instance)
 {
-    if (g_vk)
-        gpu_fp_draw(g_vk, count, instances, start, first_instance);
-    else
-        gpu_cmd_draw(g_gpu, count, instances, start, first_instance);
+    gpu_cmd_draw(g_gpu, count, instances, start, first_instance);
 }
 
 // ---- pipeline state ----
@@ -6497,8 +6172,8 @@ float float_bits(uint32_t bits)
     return f;
 }
 
-// The depth/stencil and rasterization fields Vulkan pipeline libraries take dynamically.
-void build_raster_depth_state(const s_port_vk_render_state &rs, uint32_t scale, s_gpu_graphics_state &state)
+// The depth/stencil and rasterization fields a linked pipeline takes dynamically.
+void build_raster_depth_state(const s_port_gpu_render_state &rs, uint32_t scale, s_gpu_graphics_state &state)
 {
     state.cull_mode = rs.cull_mode == 2 ? k_gpu_cull_front : rs.cull_mode == 6 ? k_gpu_cull_back : k_gpu_cull_none;
     state.front_face = k_gpu_front_face_clockwise;
@@ -6528,7 +6203,7 @@ void build_raster_depth_state(const s_port_vk_render_state &rs, uint32_t scale, 
     }
 }
 
-void build_blend_state(const s_port_vk_render_state &rs, uint32_t slots, s_gpu_graphics_state &state)
+void build_blend_state(const s_port_gpu_render_state &rs, uint32_t slots, s_gpu_graphics_state &state)
 {
     uint32_t count = 0;
     bool reads_blend_factor = false;
@@ -6576,7 +6251,7 @@ void build_blend_state(const s_port_vk_render_state &rs, uint32_t slots, s_gpu_g
 }
 
 // `slots`: the color slots the draw's rendering attaches (attached_color_slots, as given to ensure_pass).
-void build_state(const s_port_vk_render_state &rs, uint32_t topology, bool restart, uint32_t slots,
+void build_state(const s_port_gpu_render_state &rs, uint32_t topology, bool restart, uint32_t slots,
                  s_gpu_graphics_state *state)
 {
     // ensure_pass may retain the previous depth attachment across a draw with depth and stencil disabled.
@@ -6601,7 +6276,7 @@ void build_state(const s_port_vk_render_state &rs, uint32_t topology, bool resta
 }
 
 // Canonicalize Performance pack shader indices by SPIR-V module + exact binding/input signature so retail
-// template permutations sharing identical SPIR-V and layout share one Vulkan pipeline and one GPL library.
+// template permutations sharing identical SPIR-V and layout share one pipeline.
 struct s_canonical_source_pack {
     s_shader_pack *pack;
     uint32_t shader_count;
@@ -6694,66 +6369,18 @@ uint32_t canonical_source_shader(s_shader_pack *pack, uint32_t shader)
     return shader < slot->shader_count ? slot->canon[shader] : shader;
 }
 
-// Strip specialization fields and unwritten attachment blend state that this fragment shader never consumes.
-void normalize_source_state(s_shader_pack *pack, uint32_t ps, s_gpu_graphics_state *state)
-{
-    for (uint32_t i = state->color_attachment_count; i < GPU_MAX_COLOR_ATTACHMENTS; ++i) {
-        state->color_formats[i] = k_gpu_format_undefined;
-        state->color_exp_bias[i] = 0;
-        state->blend[i] = {};
-    }
-    if (ps == SHADER_PACK_NOT_FOUND) {
-        memset(state->color_exp_bias, 0, sizeof(state->color_exp_bias));
-        state->fragcoord_offset[0] = 0;
-        state->fragcoord_offset[1] = 0;
-        memset(state->blend, 0, sizeof(state->blend));
-        return;
-    }
-    if (!g_vk || !pack)
-        return;
-    uint8_t specs = 0;
-    uint32_t outputs = 0;
-    if (!gpu_fp_pack_fragment_info(g_vk, pack, ps, &specs, &outputs))
-        return;
-    for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; ++i) {
-        if ((specs & (1u << i)) == 0)
-            state->color_exp_bias[i] = 0;
-        if (outputs != 0 && (outputs & (1u << i)) == 0)
-            state->blend[i] = {};
-    }
-    uint32_t offset_mask = (specs & k_gpu_fp_spec_fragcoord_x) ? 0xffffu : 0u;
-    if (specs & k_gpu_fp_spec_alpha_enable)
-        offset_mask |= 0x80u << 16;
-    if (specs & k_gpu_fp_spec_alpha_control)
-        offset_mask |= 0xff07u << 16;
-    state->fragcoord_offset[0] = (int32_t)(uint32_t(state->fragcoord_offset[0]) & offset_mask);
-    if (!(specs & k_gpu_fp_spec_fragcoord_y))
-        state->fragcoord_offset[1] = 0;
-}
-
 uint32_t xe_hash_words(const void *data, size_t size, uint32_t seed = 2166136261u);
 
 s_gpu_pipeline *pipeline_for(uint32_t vs, uint32_t ps, const s_xenos_vertex_declaration *declaration,
                              uint32_t declaration_hash, const s_gpu_graphics_state &state, bool reflected = false)
 {
-    if (g_vk && g_pack) {
-        if (state.topology != k_gpu_topology_patch_list)
-            vs = canonical_source_shader(g_pack, vs);
-        if (ps != SHADER_PACK_NOT_FOUND)
-            ps = canonical_source_shader(g_pack, ps);
-    }
     s_pipeline_key key;
     memset(&key, 0, sizeof(key));
     key.vertex_shader = vs;
     key.pixel_shader = ps;
     key.declaration_hash = declaration_hash;
     key.reflected = reflected;
-    if (g_vk) {
-        gpu_graphics_state_static_key(g_gpu, &state, &key.state);
-        normalize_source_state(g_pack, ps, &key.state);
-    } else {
-        key.state = state;
-    }
+    key.state = state;
     uint32_t hash = xe_hash_words(&key, sizeof(key));
     if (hash == 0)
         hash = 1;
@@ -6766,8 +6393,6 @@ s_gpu_pipeline *pipeline_for(uint32_t vs, uint32_t ps, const s_xenos_vertex_decl
         }
     }
     s_gpu_pipeline *pipeline = reflected ? nullptr : source_pipeline(vs, ps, declaration, &key.state);
-    if (!pipeline && g_vk)
-        pipeline = xe_layout_call(gpu_pack_graphics_pipeline, g_gpu, g_pack, vs, ps, declaration, &state);
     s_pipeline_entry *entry = g_pipelines.push();
     if (entry != 0) {
         entry->key = key;
@@ -6783,10 +6408,10 @@ s_gpu_pipeline *pipeline_for(uint32_t vs, uint32_t ps, const s_xenos_vertex_decl
 
 // ---- descriptor sets ----
 
-const s_port_vk_sampler *sampler_slot(const s_port_vk_draw *draw, uint32_t stage, uint32_t xbox_sampler)
+const s_port_gpu_sampler *sampler_slot(const s_port_gpu_draw *draw, uint32_t stage, uint32_t xbox_sampler)
 {
-    const uint32_t slot = stage == PORT_VK_STAGE_VERTEX ? PORT_VK_VERTEX_SAMPLER_BASE + xbox_sampler : xbox_sampler;
-    return slot < PORT_VK_SAMPLER_COUNT ? &draw->samplers[slot] : 0;
+    const uint32_t slot = stage == PORT_GPU_STAGE_VERTEX ? PORT_GPU_VERTEX_SAMPLER_BASE + xbox_sampler : xbox_sampler;
+    return slot < PORT_GPU_SAMPLER_COUNT ? &draw->samplers[slot] : 0;
 }
 
 // Pack gather tables are immutable. Collapse adjacent float register copies
@@ -7001,9 +6626,6 @@ static bool upload_source_uniform(uint32_t name_hash, const void *data, uint32_t
 
 static uint64_t g_identity_fetch_scale_frame = 0;
 static uint32_t g_identity_fetch_scale_offset = 0;
-static uint64_t g_identity_fetch_scale_table_frame[2] = {};
-static gpu_bind_group g_identity_fetch_scale_table_set[2] = {};
-static uint32_t g_identity_fetch_scale_table_index[2] = {};
 static bool identity_fetch_scale_offset(uint32_t *offset)
 {
     if (g_identity_fetch_scale_frame == g_source_frame) {
@@ -7023,73 +6645,21 @@ static bool identity_fetch_scale_offset(uint32_t *offset)
     return true;
 }
 
-struct s_source_tex_slot_cache {
-    uint32_t view_epoch, touch_epoch, sampler_gen, generation;
-    uint32_t export_serial, entry_index;
-    const void *key, *base, *mip;
-    s_texture_entry *resolved_ptr, *textures_base;
-    uint32_t resolve_epoch, resolve_serial, res_scale;
-    s_xenos_texture_desc desc;
-    uint32_t image_dim;
-    uint32_t fetch[6];
-    gpu_view view;
-    float scale[4];
-    bool want_linear, has_custom_scale;
-    uint64_t table_frame[2];
-    gpu_bind_group table_set[2];
-    uint32_t table_view_epoch[2], table_index[2];
-    gpu_view table_view[2];
-};
-static s_source_tex_slot_cache g_source_tex_cache[PORT_VK_SAMPLER_COUNT];
-
-constexpr uint32_t k_source_tex_key_cache_size = 256;
-struct s_source_tex_key_cache {
-    // Hot cache line (64 bytes): checked first on key lookup
-    const void *key, *base, *mip;
-    gpu_view view;
-    uint32_t view_epoch, touch_epoch, generation, image_dim;
-    uint32_t export_serial, entry_index;
-    bool want_linear, has_custom_scale;
-    // Warm metadata + per-stage table indices
-    s_xenos_texture_desc desc;
-    uint32_t fetch[6];
-    float scale[4];
-    uint64_t table_frame[2];
-    gpu_bind_group table_set[2];
-    uint32_t table_view_epoch[2], table_index[2];
-    gpu_view table_view[2];
-};
-static s_source_tex_key_cache g_source_tex_key_cache[k_source_tex_key_cache_size];
-
 struct s_source_samp_slot_cache {
     uint32_t valid, sampler_gen;
     bool compare, plan_linear;
-    s_port_vk_sampler_state state;
+    s_port_gpu_sampler_state state;
     gpu_sampler sampler;
-    uint64_t table_frame[2];
-    gpu_bind_group table_set[2];
-    uint32_t table_view_epoch[2], table_index[2];
-    gpu_sampler table_sampler[2];
 };
-static s_source_samp_slot_cache g_source_samp_cache[PORT_VK_SAMPLER_COUNT];
+static s_source_samp_slot_cache g_source_samp_cache[PORT_GPU_SAMPLER_COUNT];
 
-struct s_source_draw_cache {
-    uint32_t pack_serial;
-    uint64_t fmt_sig, state_frame;
-    uint32_t bias_sig, stencil_format;
-    uint32_t vs_index, ps_index, decl_hash, topology, slots, state_gen, scale, fc0, fc1;
-    uint32_t fill_mode, blend_factor;
-    uint32_t blend_control[4], color_write_enable[4];
-    uint32_t cull_mode, z_enable, z_write_enable, z_func, depth_bias, slope_scale_depth_bias, stencil_enable;
-    uint32_t used_streams, stage_mask;
-    bool restart, is_dynamic;
-    s_gpu_pipeline *pipeline;
-    s_gpu_fp_dynamic_state dynamic;
+// One resource of a source-pack bind group.
+struct s_source_descriptor {
+    uint64_t handle;
+    uint32_t binding, element, type, offset, range;
 };
-static s_source_draw_cache g_src_draw_cache[256][2];
-static uint8_t g_src_draw_lru[256];
 
-static void write_source_descriptor(gpu_bind_group set, const s_gpu_fp_descriptor &d)
+static void write_source_descriptor(gpu_bind_group set, const s_source_descriptor &d)
 {
     if (d.type == k_gpu_binding_sampler)
         gpu_bind_write_sampler(g_gpu, set, d.binding, d.element, (gpu_sampler)d.handle);
@@ -7100,73 +6670,26 @@ static void write_source_descriptor(gpu_bind_group set, const s_gpu_fp_descripto
                               d.offset, d.range);
 }
 
-struct s_source_set {
-    uint64_t frame;
-    gpu_bind_layout layout;
-    gpu_bind_group set;
-    uint32_t count, view_epoch;
-    s_gpu_fp_descriptor descriptors[k_gpu_fp_descriptor_batch];
-};
-static s_source_set g_source_sets[512];
-
-// Only publish a set after all resources have been resolved. Larger layouts still
-// stream their writes into a private set. No set already recorded is ever updated.
+// A stage's bind group, allocated from the frame's pool on its first resource. No set already recorded is updated.
 struct s_source_set_writer {
     gpu_bind_layout layout;
     gpu_bind_group set;
-    uint32_t count;
-    s_gpu_fp_descriptor descriptors[k_gpu_fp_descriptor_batch];
 
-    bool allocate()
+    bool add(const s_source_descriptor &descriptor)
     {
-        set = gpu_bind_group_allocate(g_gpu, layout, k_gpu_bind_frame);
-        if (!set)
-            return false;
-        if (count)
-            gpu_fp_write_descriptors(g_vk, set, descriptors, count);
-        return true;
-    }
-
-    bool add(s_gpu_fp_descriptor descriptor)
-    {
-        if (!set && (count == k_gpu_fp_descriptor_batch || !g_vk || descriptor.type == k_gpu_binding_storage_buffer)) {
-            if (!allocate())
+        if (!set) {
+            set = gpu_bind_group_allocate(g_gpu, layout, k_gpu_bind_frame);
+            if (!set)
                 return false;
         }
-        if (set)
-            write_source_descriptor(set, descriptor);
-        else
-            descriptors[count++] = descriptor;
+        write_source_descriptor(set, descriptor);
         return true;
     }
 
     gpu_bind_group finish()
     {
-        if (set)
-            return set;
-        if (!g_vk)
-            return allocate() ? set : GPU_NULL_HANDLE;
-        uint32_t hash = mix64((uint64_t)layout);
-        for (uint32_t i = 0; i < count; ++i)
-            hash = hash * 31u + mix64(descriptors[i].handle) + descriptors[i].offset;
-        auto &cached = g_source_sets[hash % 512u];
-        const uint32_t epoch = gpu_fp_view_epoch(g_vk);
-        if (cached.frame == g_source_frame && cached.view_epoch == epoch && cached.layout == layout &&
-            cached.count == count) {
-            uint32_t i = 0;
-            while (i < count && cached.descriptors[i] == descriptors[i])
-                ++i;
-            if (i == count)
-                return cached.set;
-        }
-        if (!allocate())
-            return GPU_NULL_HANDLE;
-        cached.frame = g_source_frame;
-        cached.view_epoch = epoch;
-        cached.layout = layout;
-        cached.set = set;
-        cached.count = count;
-        memcpy(cached.descriptors, descriptors, count * sizeof(*descriptors));
+        if (!set)
+            set = gpu_bind_group_allocate(g_gpu, layout, k_gpu_bind_frame);
         return set;
     }
 };
@@ -7319,17 +6842,17 @@ bool prepare_source_bindings(s_shader_entry *shader)
                 if (binding.descriptor_type == k_shader_pack_descriptor_sampler) samp_mask |= bbit;
                 else tex_mask |= bbit;
             }
-            p.sampler_slot = PORT_VK_SAMPLER_COUNT;
+            p.sampler_slot = PORT_GPU_SAMPLER_COUNT;
             for (uint32_t m = 0; m < micro.sampler_count; ++m) {
                 if (micro.samplers[m].binding_index == b) {
                     p.sampler_slot = micro.samplers[m].sampler;
                     break;
                 }
             }
-            const uint32_t slot_idx = shader->stage == PORT_VK_STAGE_VERTEX
-                ? PORT_VK_VERTEX_SAMPLER_BASE + p.sampler_slot : p.sampler_slot;
+            const uint32_t slot_idx = shader->stage == PORT_GPU_STAGE_VERTEX
+                ? PORT_GPU_VERTEX_SAMPLER_BASE + p.sampler_slot : p.sampler_slot;
             p.slot_idx = (uint8_t)(slot_idx < 255u ? slot_idx : 255u);
-            if (slot_idx < PORT_VK_SAMPLER_COUNT)
+            if (slot_idx < PORT_GPU_SAMPLER_COUNT)
                 stage_sampler_mask |= 1u << slot_idx;
             p.neutral_lut = color_grading_binding(binding);
             if (binding.descriptor_type == k_shader_pack_descriptor_sampler) {
@@ -7351,8 +6874,6 @@ bool prepare_source_bindings(s_shader_entry *shader)
     shader->stage_float_chunks = stage_float_chunks;
     shader->stage_sampler_mask = stage_sampler_mask;
     shader->stage_reads_flow = stage_reads_flow;
-    shader->stage_cacheable = !has_storage && !has_array && shader->pc_dynamic_mask == 0 &&
-                              info.binding_count <= k_source_pixel_indices;
     shader->bindings = plan;
     shader->bindings_prepared = true;
     return true;
@@ -7362,109 +6883,27 @@ bool prepare_source_bindings(s_shader_entry *shader)
 bool particle_model_vertices(s_draw_geometry draw, uint32_t *offset, uint32_t *size);
 
 bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint32_t stage,
-                     s_shader_entry *shader, gpu_bind_group *out_set, uint32_t *indices, uint32_t *used,
-                     uint32_t known_stage_mask = UINT32_MAX, gpu_bind_group known_cur_set = GPU_NULL_HANDLE,
-                     uint32_t known_view_epoch = 0u, uint32_t known_touch_epoch = 0u, uint32_t known_resolve_epoch = 0u)
+                     s_shader_entry *shader, gpu_bind_group *out_set)
 {
     *out_set = GPU_NULL_HANDLE;
     if (!prepare_source_bindings(shader))
         return false;
-    const uint32_t binding_count = shader->binding_count;
-    if (binding_count == 0)
+    if (shader->binding_count == 0)
         return true;
-    gpu_bind_layout layout = GPU_NULL_HANDLE;
-    bool indexed;
-    gpu_bind_group cur_set;
-    uint32_t view_epoch;
-    if (known_stage_mask != UINT32_MAX && g_vk) {
-        if ((known_stage_mask & (1u << stage)) == 0)
-            return true;
-        indexed = (known_stage_mask & (4u << stage)) != 0;
-        if (!indexed)
-            layout = gpu_pipeline_bind_layout(g_gpu, pipeline, stage);
-        cur_set = indexed ? known_cur_set : GPU_NULL_HANDLE;
-        view_epoch = known_view_epoch;
-    } else {
-        layout = gpu_pipeline_bind_layout(g_gpu, pipeline, stage);
-        if (layout == GPU_NULL_HANDLE)
-            return true;
-        indexed = g_vk && gpu_fp_source_indexed_layout(g_vk, layout, stage);
-        cur_set = indexed ? gpu_fp_source_table_current(g_vk, stage) : GPU_NULL_HANDLE;
-        view_epoch = g_vk ? gpu_fp_view_epoch(g_vk) : 0u;
-    }
-    const uint32_t touch_epoch = known_touch_epoch ? known_touch_epoch
-                                                   : __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
-    const uint32_t resolve_epoch = known_resolve_epoch ? known_resolve_epoch
-                                                       : __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE);
-    bool called_texture_view = false;
-    const uint32_t stage_float_gen = stage ? draw->ps_float_gen : draw->vs_float_gen;
-    const uint32_t stage_flow_gen = draw->bool_loop_gen;
-    if (indexed && shader->stage_cacheable && draw.packet == &g_decoded.draw && !tracing() &&
-        shader->stage_cache_frame == g_source_frame &&
-        shader->stage_cache_set != GPU_NULL_HANDLE &&
-        shader->stage_cache_set == cur_set &&
-        shader->stage_cache_view_epoch == view_epoch &&
-        shader->stage_cache_resolve_epoch == resolve_epoch &&
-        (shader->stage_sampler_mask == 0 || shader->stage_cache_touch_epoch == touch_epoch) &&
-        (shader->pc_clip_mask == 0 || (draw->clip_plane_enable == 0 && shader->stage_cache_clip == 0)) &&
-        (!shader->stage_reads_flow || (stage_flow_gen != 0 && shader->stage_cache_flow_gen == stage_flow_gen))) {
-        bool samplers_ok = true;
-        if (shader->stage_sampler_mask != 0 &&
-            (draw->samplers_any_gen == 0 || shader->stage_cache_samplers_gen != draw->samplers_any_gen)) {
-            for (uint32_t m = shader->stage_sampler_mask; m; m &= m - 1u) {
-                const uint32_t s = __builtin_ctz(m);
-                const uint32_t g = draw->sampler_gen[s];
-                if (g == 0 || shader->stage_slot_gen[s] != g) {
-                    samplers_ok = false;
-                    break;
-                }
-            }
-        }
-        if (samplers_ok) {
-            uint64_t dirty = shader->stage_float_chunks;
-            if (dirty && stage_float_gen == 0) {
-                dirty = 1;
-            } else if (!dirty || stage_float_gen == shader->stage_cache_float_gen) {
-                dirty = 0;
-            } else {
-                const uint32_t *chunks = stage ? draw->ps_chunk_gen : draw->vs_chunk_gen;
-                dirty = any_chunk_newer(chunks, dirty, shader->stage_cache_float_gen) ? 1u : 0u;
-            }
-            if (!dirty) {
-                shader->stage_cache_float_gen = stage_float_gen;
-                shader->stage_cache_samplers_gen = draw->samplers_any_gen;
-                memcpy(indices, shader->stage_cache_indices, binding_count * sizeof(uint32_t));
-                *out_set = cur_set;
-                *used = binding_count;
-                return true;
-            }
-        }
-    }
-    uint64_t dirty_mask = 0, fresh_ubo_mask = 0, cache_ubo_mask = 0, cache_tex_mask = 0, cache_samp_mask = 0;
-    uint16_t cache_tex_key_slot[k_source_pixel_indices];
-    uint64_t cache_tex_key_mask = 0;
-    bool cache_identity_fetch = false;
-    [[clang::uninitialized]] s_source_set_writer writer;
-    writer.layout = layout;
-    writer.set = GPU_NULL_HANDLE;
-    writer.count = 0;
+    const gpu_bind_layout layout = gpu_pipeline_bind_layout(g_gpu, pipeline, stage);
+    if (layout == GPU_NULL_HANDLE)
+        return true;
+    s_source_set_writer writer = { layout, GPU_NULL_HANDLE };
 
     const uint32_t fetch_binding = shader->pc_binding[k_pc_member_fetch_scale];
     [[clang::uninitialized]] float fetch_scale[32][4];
     const uint32_t fetch_index = shader->fetch_scale_idx;
     const bool needs_fetch_scale = fetch_index != 0xffu;
     bool custom_fetch_scale = false;
-    const bool can_version_draw = (draw.packet == &g_decoded.draw && g_vk && !tracing());
-    auto add = [&](uint32_t index, const s_gpu_fp_descriptor &resource) __attribute__((always_inline)) {
-        if (!indexed) return writer.add(resource);
-        writer.descriptors[index] = resource;
-        dirty_mask |= (UINT64_C(1) << index);
-        return true;
-    };
     if (shader->ubo_mask) {
-        const float *floats = stage == PORT_VK_STAGE_VERTEX ? g_shadows.vertex_float : g_shadows.pixel_float;
-        const uint32_t *bools = stage == PORT_VK_STAGE_VERTEX ? g_shadows.vertex_bool : g_shadows.pixel_bool;
-        const uint32_t *ints = stage == PORT_VK_STAGE_VERTEX ? g_shadows.vertex_int : g_shadows.pixel_int;
+        const float *floats = stage == PORT_GPU_STAGE_VERTEX ? g_shadows.vertex_float : g_shadows.pixel_float;
+        const uint32_t *bools = stage == PORT_GPU_STAGE_VERTEX ? g_shadows.vertex_bool : g_shadows.pixel_bool;
+        const uint32_t *ints = stage == PORT_GPU_STAGE_VERTEX ? g_shadows.vertex_int : g_shadows.pixel_int;
         static const float k_zero_floats[1024] = {};
         static const uint32_t k_zero_dwords[32] = {};
         if (floats == 0)
@@ -7473,110 +6912,35 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
             bools = k_zero_dwords;
         if (ints == 0)
             ints = k_zero_dwords;
-        [[clang::uninitialized]] alignas(16) uint8_t uniform[k_cached_uniform_bytes];
-        const uint32_t *const stage_chunks = stage ? draw->ps_chunk_gen : draw->vs_chunk_gen;
-        const uint32_t clip_enable = draw->clip_plane_enable;
-        const uint32_t cur_frame = (uint32_t)g_source_frame;
         const uintptr_t ring_buf_h = (uintptr_t)ring_buffer();
         for (uint64_t m = shader->ubo_mask; m; m &= m - 1u) {
             const uint32_t b = (uint32_t)__builtin_ctzll(m);
             auto &plan = shader->bindings[b];
             const uint32_t bind_slot = plan.bind_slot;
-            const uint32_t name_hash = plan.name_hash;
             const uint32_t size = plan.size;
-            const uint8_t pc_flags = plan.pc_flags;
             uint32_t offset;
-            const bool cacheable = g_vk && size <= sizeof(uniform);
-            // The packet decoder reseeds the upload epoch when a bank changes identity or wraps.
-            // Frame-constant PC members stay valid within g_source_frame; clip-plane bindings stay
-            // versioned while clip_plane_enable == 0.
-            const bool pc_dynamic = (pc_flags & 2u) != 0 || ((pc_flags & 4u) != 0 && clip_enable != 0);
-            const bool versioned = can_version_draw &&
-                !pc_dynamic && (!plan.float_chunks || stage_float_gen) && (!plan.reads_flow || stage_flow_gen);
-            if (versioned && plan.upload_frame == cur_frame && plan.clip_nonzero == 0 &&
-                (!plan.reads_flow || plan.flow_gen == stage_flow_gen)) {
-                const bool is_dirty = plan.float_chunks && stage_float_gen != plan.float_gen &&
-                    any_chunk_newer(stage_chunks, plan.float_chunks, plan.float_gen);
-                if (!is_dirty) {
-                    plan.float_gen = stage_float_gen;
-                    if (indexed && plan.table_frame == cur_frame && plan.table_set == cur_set &&
-                        plan.table_offset == plan.upload_offset) {
-                        indices[b] = plan.table_index;
-                        continue;
-                    }
-                    if (!add(b, {ring_buf_h, bind_slot, 0, k_gpu_binding_uniform_buffer,
-                                 plan.upload_offset, size})) return false;
-                    if (indexed) cache_ubo_mask |= (UINT64_C(1) << b);
-                    continue;
-                }
-            }
-            bool ubo_fresh = !cacheable;
-            const uint32_t u_slot = plan.uniform_slot;
-            if (cacheable && plan.direct_ring_ok && __builtin_expect(!tracing(), 1)) {
-                auto &uc = g_source_uniform_meta[u_slot];
-                if (uc.frame == g_source_frame && uc.name_hash == name_hash &&
-                    uc.miss_streak >= 3u && (uc.miss_streak & 63u) != 0u) {
-                    void *mapped = ring_alloc(size, g_uniform_alignment, &offset);
-                    if (!mapped)
-                        return false;
-                    uint8_t *dst_base = static_cast<uint8_t *>(mapped);
-                    const uint8_t *src_base = reinterpret_cast<const uint8_t *>(floats);
-                    for (uint32_t r = 0; r < plan.main_run_count; ++r) {
-                        const auto &run = plan.gather_runs->main_runs[r];
-                        copy_upload_bytes(dst_base + run.dst, src_base + run.first, run.count);
-                    }
-                    for (uint32_t r = 0; r < plan.micro_run_count; ++r) {
-                        const auto &run = plan.gather_runs->micro_runs[r];
-                        copy_upload_bytes(dst_base + run.dst, src_base + run.first, run.count);
-                    }
-                    ++uc.miss_streak;
-                    ubo_fresh = true;
-                    goto ubo_uploaded;
-                }
-            }
-            {
-                void *data = cacheable ? uniform : ring_alloc(size, g_uniform_alignment, &offset);
-                if (data == 0)
-                    return false;
-                if (!plan.full_coverage)
-                    memset(data, 0, size);
-                apply_binding_gathers(plan, shader->micro_gathers, shader->micro_gather_count, data, floats, bools, ints);
-                if (pc_flags & 1u)
-                    write_pc_members(shader, bind_slot, draw.packet, data, size);
-                if (__builtin_expect(tracing() && stage != PORT_VK_STAGE_VERTEX &&
-                                     plan.binding.role == k_shader_pack_role_material_parameters, 0)) {
-                    char t[2000];
-                    int len = snprintf(t, sizeof(t), "trace   mp");
-                    s_shader_pack_parameter parameter;
-                    for (uint32_t q = 0; shader_pack_get_parameter(g_pack, shader->shader_index, q, &parameter) && len < 1900; q++) {
-                        const float *v = (const float *)((const uint8_t *)data + parameter.offset);
-                        len += snprintf(t + len, sizeof(t) - (size_t)len, " %s=%g,%g,%g,%g", parameter.name, v[0], v[1], v[2], v[3]);
-                    }
-                    snprintf(t + len, sizeof(t) - (size_t)len, "\n");
-                    port_write_error(t);
-                }
-                if (cacheable && !upload_source_uniform(name_hash, data, size, &offset, &ubo_fresh, u_slot))
-                    return false;
-            }
-        ubo_uploaded:
-            if (versioned) {
-                plan.upload_frame = cur_frame;
-                plan.upload_offset = offset;
-                plan.float_gen = stage_float_gen;
-                if (plan.reads_flow) plan.flow_gen = stage_flow_gen;
-                plan.clip_nonzero = clip_enable != 0 ? 1u : 0u;
-                if (indexed && !ubo_fresh && plan.table_frame == cur_frame && plan.table_set == cur_set &&
-                    plan.table_offset == offset) {
-                    indices[b] = plan.table_index;
-                    continue;
-                }
-            }
-            if (!add(b, {ring_buf_h, bind_slot, 0, k_gpu_binding_uniform_buffer, offset, size}))
+            void *data = ring_alloc(size, g_uniform_alignment, &offset);
+            if (data == 0)
                 return false;
-            if (indexed) {
-                if (ubo_fresh) fresh_ubo_mask |= (UINT64_C(1) << b);
-                if (versioned) cache_ubo_mask |= (UINT64_C(1) << b);
+            if (!plan.full_coverage)
+                memset(data, 0, size);
+            apply_binding_gathers(plan, shader->micro_gathers, shader->micro_gather_count, data, floats, bools, ints);
+            if (plan.pc_flags & 1u)
+                write_pc_members(shader, bind_slot, draw.packet, data, size);
+            if (__builtin_expect(tracing() && stage != PORT_GPU_STAGE_VERTEX &&
+                                 plan.binding.role == k_shader_pack_role_material_parameters, 0)) {
+                char t[2000];
+                int len = snprintf(t, sizeof(t), "trace   mp");
+                s_shader_pack_parameter parameter;
+                for (uint32_t q = 0; shader_pack_get_parameter(g_pack, shader->shader_index, q, &parameter) && len < 1900; q++) {
+                    const float *v = (const float *)((const uint8_t *)data + parameter.offset);
+                    len += snprintf(t + len, sizeof(t) - (size_t)len, " %s=%g,%g,%g,%g", parameter.name, v[0], v[1], v[2], v[3]);
+                }
+                snprintf(t + len, sizeof(t) - (size_t)len, "\n");
+                port_write_error(t);
             }
+            if (!writer.add({ring_buf_h, bind_slot, 0, k_gpu_binding_uniform_buffer, offset, size}))
+                return false;
         }
     }
     if (shader->samp_mask) {
@@ -7585,20 +6949,9 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
             const auto &plan = shader->bindings[b];
             const uint32_t count = plan.bind_count;
             const uint32_t slot_idx = plan.slot_idx;
-            const auto *slot = slot_idx < PORT_VK_SAMPLER_COUNT ? &draw->samplers[slot_idx] : 0;
+            const auto *slot = slot_idx < PORT_GPU_SAMPLER_COUNT ? &draw->samplers[slot_idx] : 0;
             const bool neutral_lut = plan.neutral_lut && (slot == 0 || !slot->bound) &&
                                      g_identity_lut != 0 && g_lut_sampler != GPU_NULL_HANDLE;
-            if (__builtin_expect(indexed && count == 1u && !neutral_lut && slot != 0, 1)) {
-                auto &sc = g_source_samp_cache[slot_idx];
-                const uint32_t sgen = draw->sampler_gen[slot_idx];
-                if (__builtin_expect(sc.valid && sc.compare == plan.compare && sc.plan_linear == plan.linear &&
-                                     sgen != 0 && sc.sampler_gen == sgen &&
-                                     sc.table_frame[stage] == g_source_frame && sc.table_set[stage] == cur_set &&
-                                     sc.table_view_epoch[stage] == view_epoch && sc.table_sampler[stage] == sc.sampler, 1)) {
-                    indices[b] = sc.table_index[stage];
-                    continue;
-                }
-            }
             const uint32_t bind_slot = plan.bind_slot;
             for (uint32_t element = 0; element < count; element++) {
                 const bool compare = plan.compare;
@@ -7612,7 +6965,7 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
                         sgen != 0 && sc.sampler_gen == sgen) {
                         sampler = sc.sampler;
                     } else {
-                        s_port_vk_sampler_state effective = sampler_state_of(*slot);
+                        s_port_gpu_sampler_state effective = sampler_state_of(*slot);
                         if (plan.linear)
                             effective.mag_filter = effective.min_filter = 1;
                         if (sc.valid && sc.compare == compare &&
@@ -7630,36 +6983,20 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
                             sc.sampler = sampler;
                         }
                     }
-                    if (indexed && count == 1 && sc.table_frame[stage] == g_source_frame &&
-                        sc.table_set[stage] == cur_set && sc.table_view_epoch[stage] == view_epoch &&
-                        sc.table_sampler[stage] == sampler) {
-                        indices[b] = sc.table_index[stage];
-                        continue;
-                    }
                 } else if (compare) {
-                    s_port_vk_sampler_state compare_default = {};
+                    s_port_gpu_sampler_state compare_default = {};
                     compare_default.mag_filter = compare_default.min_filter = 1;
                     compare_default.address_u = compare_default.address_v = compare_default.address_w = 2;
                     sampler = sampler_for(compare_default, true);
                 } else {
                     sampler = g_default_sampler;
                 }
-                if (!add(b, {(uint64_t)sampler, bind_slot, element, k_gpu_binding_sampler, 0, 0}))
+                if (!writer.add({(uint64_t)sampler, bind_slot, element, k_gpu_binding_sampler, 0, 0}))
                     return false;
-                if (indexed && !neutral_lut && slot != 0 && count == 1)
-                    cache_samp_mask |= (UINT64_C(1) << b);
             }
         }
     }
     if (shader->tex_mask) {
-        const uint32_t res_scale = bound_res_scale();
-        auto fetch_equal = [](const uint32_t a[6], const uint32_t b[6]) __attribute__((always_inline)) -> bool {
-            uint64_t a0, a1, a2, b0, b1, b2;
-            memcpy(&a0, a + 0, 8); memcpy(&b0, b + 0, 8);
-            memcpy(&a1, a + 2, 8); memcpy(&b1, b + 2, 8);
-            memcpy(&a2, a + 4, 8); memcpy(&b2, b + 4, 8);
-            return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
-        };
         for (uint64_t m = shader->tex_mask; m; m &= m - 1u) {
             const uint32_t b = (uint32_t)__builtin_ctzll(m);
             const auto &plan = shader->bindings[b];
@@ -7667,229 +7004,49 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
             const uint32_t count = plan.bind_count;
             const uint32_t image_dim = plan.image_dim;
             const uint32_t slot_idx = plan.slot_idx;
-            const auto *slot = slot_idx < PORT_VK_SAMPLER_COUNT ? &draw->samplers[slot_idx] : 0;
+            const auto *slot = slot_idx < PORT_GPU_SAMPLER_COUNT ? &draw->samplers[slot_idx] : 0;
             // MCC's colour grading LUTs, never bound by the game: the identity, read linearly and clamped
             const bool neutral_lut = plan.neutral_lut && (slot == 0 || !slot->bound) &&
                                      g_identity_lut != 0 && g_lut_sampler != GPU_NULL_HANDLE;
             for (uint32_t element = 0; element < count; element++) {
-                {
-                    gpu_view view = GPU_NULL_HANDLE;
-                    bool tex_slot_cached = false;
-                    uint32_t tk_slot = k_source_tex_key_cache_size;
-                    if (slot != 0 && slot->bound) {
-                        const bool want_fetch = fetch_binding != ~0u && bind_slot >= 100u && bind_slot < 132u;
-                        const auto &texture = slot->texture;
-                        auto &tc = g_source_tex_cache[slot_idx];
-                        const uint32_t sgen = draw->sampler_gen[slot_idx];
-                        const bool fast_gen_hit = g_vk && tc.view != GPU_NULL_HANDLE &&
-                            sgen != 0 && tc.sampler_gen == sgen &&
-                            tc.view_epoch == view_epoch && tc.resolve_epoch == resolve_epoch &&
-                            tc.export_serial == g_xe_tex_export_serial &&
-                            tc.image_dim == image_dim && tc.want_linear == want_fetch &&
-                            (tc.resolved_ptr == nullptr
-                                ? (tc.touch_epoch == touch_epoch ||
-                                   (texture.key && tc.key == texture.key && tc.generation == touch_generation(texture.key)))
-                                : (tc.textures_base == g_textures.items &&
-                                   tc.resolve_serial == tc.resolved_ptr->resolve_serial && tc.res_scale == res_scale &&
-                                   tc.resolved_ptr->pending_7e3_owner == 0 && tc.resolved_ptr->pending_7e3_image == 0));
-                        s_texture_entry *resolved = fast_gen_hit ? tc.resolved_ptr : slot_resolved(draw.packet, slot_idx);
-                        const bool resolved_ok = fast_gen_hit || (resolved == nullptr
-                            ? (tc.resolved_ptr == nullptr &&
-                               (tc.touch_epoch == touch_epoch ||
-                                (texture.key && tc.key == texture.key && tc.generation == touch_generation(texture.key))))
-                            : (tc.resolved_ptr == resolved && tc.resolve_epoch == resolve_epoch &&
-                               tc.resolve_serial == resolved->resolve_serial && tc.res_scale == res_scale &&
-                               resolved->pending_7e3_owner == 0 && resolved->pending_7e3_image == 0));
-                        if (fast_gen_hit || (g_vk && tc.view != GPU_NULL_HANDLE &&
-                            tc.view_epoch == view_epoch && tc.export_serial == g_xe_tex_export_serial && resolved_ok &&
-                            tc.key == texture.key && tc.base == texture.source.base && tc.mip == texture.source.mip &&
-                            tc.image_dim == image_dim && tc.want_linear == want_fetch &&
-                            texture_desc_equal(tc.desc, texture.source.desc) &&
-                            fetch_equal(tc.fetch, texture.source.fetch_constant))) {
-                            if (resolved) {
-                                resolved->last_used_frame = g_presented;
-                            } else {
-                                tc.touch_epoch = touch_epoch;
-                                tc.resolve_epoch = resolve_epoch;
-                                if (tc.entry_index != 0 && tc.entry_index <= g_textures.count)
-                                    g_textures.items[tc.entry_index - 1u].last_used_frame = g_presented;
+                gpu_view view = GPU_NULL_HANDLE;
+                if (slot != 0 && slot->bound) {
+                    const bool want_fetch = fetch_binding != ~0u && bind_slot >= 100u && bind_slot < 132u;
+                    const auto &texture = slot->texture;
+                    bool linear = false;
+                    view = texture_view_resolved(&texture, image_dim, slot_resolved(draw.packet, slot_idx),
+                                                 want_fetch ? &linear : 0, 0, 0, want_fetch);
+                    if (want_fetch) {
+                        uint32_t derived[4];
+                        xe_fetch_derive(texture.source.fetch_constant, derived);
+                        float scale;
+                        memcpy(&scale, &derived[1], sizeof(scale));
+                        const uint32_t neg_mask = !linear ? (derived[0] & 0xfu) : 0u;
+                        if (scale != 1.0f || neg_mask != 0u) {
+                            if (!custom_fetch_scale) {
+                                for (auto &row : fetch_scale)
+                                    for (float &ch : row)
+                                        ch = 1.0f;
+                                custom_fetch_scale = true;
                             }
-                            if (!fast_gen_hit) tc.sampler_gen = sgen;
-                            view = tc.view;
-                            tex_slot_cached = true;
-                            if (want_fetch && tc.has_custom_scale) {
-                                if (!custom_fetch_scale) {
-                                    for (auto &row : fetch_scale)
-                                        for (float &ch : row)
-                                            ch = 1.0f;
-                                    custom_fetch_scale = true;
-                                }
-                                memcpy(fetch_scale[bind_slot - 100u], tc.scale, sizeof(tc.scale));
-                            }
-                        } else {
-                            // Check 256-entry key-indexed cache for non-resolved textures before calling texture_view_resolved.
-                            bool key_hit = false;
-                            if (!resolved && g_vk && texture.key) {
-                                tk_slot = (uint32_t)(mix64(key_of(texture.key) ^ (uint64_t(image_dim) << 1) ^ uint64_t(want_fetch))) &
-                                          (k_source_tex_key_cache_size - 1u);
-                                auto &tk = g_source_tex_key_cache[tk_slot];
-                                if (tk.key == texture.key && tk.view != GPU_NULL_HANDLE && tk.view_epoch == view_epoch &&
-                                    tk.export_serial == g_xe_tex_export_serial &&
-                                    tk.base == texture.source.base && tk.mip == texture.source.mip &&
-                                    tk.image_dim == image_dim && tk.want_linear == want_fetch &&
-                                    texture_desc_equal(tk.desc, texture.source.desc) &&
-                                    fetch_equal(tk.fetch, texture.source.fetch_constant) &&
-                                    (tk.touch_epoch == touch_epoch || tk.generation == touch_generation(texture.key))) {
-                                    tk.touch_epoch = touch_epoch;
-                                    if (tk.entry_index != 0 && tk.entry_index <= g_textures.count)
-                                        g_textures.items[tk.entry_index - 1u].last_used_frame = g_presented;
-                                    view = tk.view;
-                                    key_hit = true;
-                                    if (want_fetch && tk.has_custom_scale) {
-                                        if (!custom_fetch_scale) {
-                                            for (auto &row : fetch_scale)
-                                                for (float &ch : row)
-                                                    ch = 1.0f;
-                                            custom_fetch_scale = true;
-                                        }
-                                        memcpy(fetch_scale[bind_slot - 100u], tk.scale, sizeof(tk.scale));
-                                    }
-                                    tc.view_epoch = view_epoch;
-                                    tc.touch_epoch = touch_epoch;
-                                    tc.sampler_gen = sgen;
-                                    tc.generation = tk.generation;
-                                    tc.export_serial = tk.export_serial;
-                                    tc.entry_index = tk.entry_index;
-                                    tc.key = tk.key;
-                                    tc.base = tk.base;
-                                    tc.mip = tk.mip;
-                                    tc.resolved_ptr = nullptr;
-                                    tc.textures_base = nullptr;
-                                    tc.resolve_epoch = resolve_epoch;
-                                    tc.desc = tk.desc;
-                                    tc.image_dim = tk.image_dim;
-                                    tc.want_linear = tk.want_linear;
-                                    memcpy(tc.fetch, tk.fetch, sizeof(tc.fetch));
-                                    tc.view = view;
-                                    memcpy(tc.scale, tk.scale, sizeof(tc.scale));
-                                    tc.has_custom_scale = tk.has_custom_scale;
-                                    if (tk.table_frame[stage] == g_source_frame && tk.table_set[stage] == cur_set &&
-                                        tk.table_view_epoch[stage] == view_epoch && tk.table_view[stage] == view) {
-                                        tc.table_frame[stage] = tk.table_frame[stage];
-                                        tc.table_set[stage] = tk.table_set[stage];
-                                        tc.table_view_epoch[stage] = tk.table_view_epoch[stage];
-                                        tc.table_view[stage] = view;
-                                        tc.table_index[stage] = tk.table_index[stage];
-                                    }
-                                    tex_slot_cached = true;
-                                }
-                            }
-                            if (!key_hit) {
-                                bool linear = false;
-                                bool view_cacheable = true;
-                                uint32_t tex_entry_idx = 0;
-                                called_texture_view = true;
-                                view = texture_view_resolved(&texture, image_dim, resolved,
-                                                             want_fetch ? &linear : 0, &view_cacheable, 0, want_fetch,
-                                                             &tex_entry_idx);
-                                bool row_custom = false;
-                                float row_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                                if (want_fetch) {
-                                    uint32_t derived[4];
-                                    xe_fetch_derive(texture.source.fetch_constant, derived);
-                                    float scale;
-                                    memcpy(&scale, &derived[1], sizeof(scale));
-                                    const uint32_t neg_mask = !linear ? (derived[0] & 0xfu) : 0u;
-                                    if (scale != 1.0f || neg_mask != 0u) {
-                                        row_custom = true;
-                                        for (uint32_t c = 0; c < 4; c++)
-                                            row_scale[c] = (neg_mask & (1u << c)) ? -scale : scale;
-                                        if (!custom_fetch_scale) {
-                                            for (auto &row : fetch_scale)
-                                                for (float &ch : row)
-                                                    ch = 1.0f;
-                                            custom_fetch_scale = true;
-                                        }
-                                        memcpy(fetch_scale[bind_slot - 100u], row_scale, sizeof(row_scale));
-                                    }
-                                }
-                                const bool can_cache_resolved = view_cacheable && (resolved == nullptr ||
-                                    (resolved->pending_7e3_owner == 0 && resolved->pending_7e3_image == 0));
-                                if (g_vk && view != GPU_NULL_HANDLE && can_cache_resolved) {
-                                    const uint32_t tgen = (!resolved && texture.key) ? touch_generation(texture.key) : 0u;
-                                    tc.view_epoch = view_epoch;
-                                    tc.touch_epoch = touch_epoch;
-                                    tc.sampler_gen = sgen;
-                                    tc.generation = tgen;
-                                    tc.export_serial = g_xe_tex_export_serial;
-                                    tc.entry_index = tex_entry_idx;
-                                    tc.key = texture.key;
-                                    tc.base = texture.source.base;
-                                    tc.mip = texture.source.mip;
-                                    tc.resolved_ptr = resolved;
-                                    tc.textures_base = resolved ? g_textures.items : nullptr;
-                                    tc.resolve_epoch = resolve_epoch;
-                                    tc.resolve_serial = resolved ? resolved->resolve_serial : 0u;
-                                    tc.res_scale = res_scale;
-                                    tc.desc = texture.source.desc;
-                                    tc.image_dim = image_dim;
-                                    tc.want_linear = want_fetch;
-                                    memcpy(tc.fetch, texture.source.fetch_constant, sizeof(tc.fetch));
-                                    tc.view = view;
-                                    memcpy(tc.scale, row_scale, sizeof(row_scale));
-                                    tc.has_custom_scale = row_custom;
-                                    tex_slot_cached = true;
-                                    if (!resolved && tk_slot < k_source_tex_key_cache_size) {
-                                        auto &tk = g_source_tex_key_cache[tk_slot];
-                                        tk.view_epoch = view_epoch;
-                                        tk.touch_epoch = touch_epoch;
-                                        tk.generation = tgen;
-                                        tk.export_serial = g_xe_tex_export_serial;
-                                        tk.entry_index = tex_entry_idx;
-                                        tk.key = texture.key;
-                                        tk.base = texture.source.base;
-                                        tk.mip = texture.source.mip;
-                                        tk.desc = texture.source.desc;
-                                        tk.image_dim = image_dim;
-                                        tk.want_linear = want_fetch;
-                                        memcpy(tk.fetch, texture.source.fetch_constant, sizeof(tk.fetch));
-                                        tk.view = view;
-                                        memcpy(tk.scale, row_scale, sizeof(row_scale));
-                                        tk.has_custom_scale = row_custom;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (__builtin_expect(tracing() && stage != PORT_VK_STAGE_VERTEX, 0)) {
-                        char text[200];
-                        snprintf(text, sizeof(text), "trace   bind %s <- s%d dim %u\n",
-                                 plan.binding.name ? plan.binding.name : "?",
-                                 slot != 0 ? (int)(slot - draw->samplers) : -1, image_dim);
-                        port_write_error(text);
-                    }
-                    if (view == GPU_NULL_HANDLE && neutral_lut)
-                        view = gpu_image_view(g_gpu, g_identity_lut);
-                    if (view == GPU_NULL_HANDLE)
-                        view = dummy_view_for(plan.binding);
-                    if (indexed && tex_slot_cached && count == 1) {
-                        auto &tc = g_source_tex_cache[slot_idx];
-                        if (tc.table_frame[stage] == g_source_frame && tc.table_set[stage] == cur_set &&
-                            tc.table_view_epoch[stage] == view_epoch && tc.table_view[stage] == view) {
-                            indices[b] = tc.table_index[stage];
-                            continue;
-                        }
-                    }
-                    if (!add(b, {(uint64_t)view, bind_slot, element, k_gpu_binding_sampled_image, 0, 0}))
-                        return false;
-                    if (indexed && tex_slot_cached && count == 1) {
-                        cache_tex_mask |= (UINT64_C(1) << b);
-                        if (tk_slot < k_source_tex_key_cache_size && b < k_source_pixel_indices) {
-                            cache_tex_key_mask |= (UINT64_C(1) << b);
-                            cache_tex_key_slot[b] = (uint16_t)tk_slot;
+                            for (uint32_t c = 0; c < 4; c++)
+                                fetch_scale[bind_slot - 100u][c] = (neg_mask & (1u << c)) ? -scale : scale;
                         }
                     }
                 }
+                if (__builtin_expect(tracing() && stage != PORT_GPU_STAGE_VERTEX, 0)) {
+                    char text[200];
+                    snprintf(text, sizeof(text), "trace   bind %s <- s%d dim %u\n",
+                             plan.binding.name ? plan.binding.name : "?",
+                             slot != 0 ? (int)(slot - draw->samplers) : -1, image_dim);
+                    port_write_error(text);
+                }
+                if (view == GPU_NULL_HANDLE && neutral_lut)
+                    view = gpu_image_view(g_gpu, g_identity_lut);
+                if (view == GPU_NULL_HANDLE)
+                    view = dummy_view_for(plan.binding);
+                if (!writer.add({(uint64_t)view, bind_slot, element, k_gpu_binding_sampled_image, 0, 0}))
+                    return false;
             }
         }
     }
@@ -7902,18 +7059,18 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
                        binding.name);
                 return false;
             }
-            if (stage == PORT_VK_STAGE_PIXEL && binding.binding == 300u && g_export.texture) {
+            if (stage == PORT_GPU_STAGE_PIXEL && binding.binding == 300u && g_export.texture) {
                 s_gpu_buffer *target = raw_export_target();
                 if (!target) return false;
-                if (!add(b, {(uintptr_t)target, binding.binding, 0, k_gpu_binding_storage_buffer, 0, g_export.size}))
+                if (!writer.add({(uintptr_t)target, binding.binding, 0, k_gpu_binding_storage_buffer, 0, g_export.size}))
                     return false;
                 continue;
             }
-            if (binding.binding == 117u && stage == PORT_VK_STAGE_VERTEX) {
+            if (binding.binding == 117u && stage == PORT_GPU_STAGE_VERTEX) {
                 uint32_t offset, bytes;
                 if (!particle_model_vertices(draw, &offset, &bytes))
                     return false;
-                if (!add(b, {(uintptr_t)ring_buffer(), binding.binding, 0, k_gpu_binding_storage_buffer, offset, bytes}))
+                if (!writer.add({(uintptr_t)ring_buffer(), binding.binding, 0, k_gpu_binding_storage_buffer, offset, bytes}))
                     return false;
                 continue;
             }
@@ -7925,13 +7082,13 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
             uint32_t storage_size = 0;
             s_gpu_buffer *buffer = 0;
             if (shader->vertex_type == k_shader_pack_vertex_ripple && binding.stride == 128u) {
-                for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS && buffer == 0; s++)
+                for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS && buffer == 0; s++)
                     if ((draw.stream_mask() & (1u << s)) != 0 && draw.stream(s).data != 0 &&
                         draw.stream(s).stride == binding.stride)
                         buffer = raw_export_source(draw.stream(s).data, &storage_size, true);
             } else {
                 const s_export_buffer *source = 0;
-                for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS && source == 0; s++)
+                for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS && source == 0; s++)
                     if ((draw.stream_mask() & (1u << s)) != 0 && draw.stream(s).data != 0) {
                         const s_export_buffer *candidate = export_buffer_find(draw.stream(s).data);
                         if (candidate != 0 && (binding.stride == 0 || candidate->stride == binding.stride))
@@ -7944,98 +7101,20 @@ bool write_stage_set(s_draw_geometry draw, const s_gpu_pipeline *pipeline, uint3
                        binding.name);
                 return false;
             }
-            if (!add(b, {(uintptr_t)buffer, binding.binding, 0, k_gpu_binding_storage_buffer, 0, storage_size}))
+            if (!writer.add({(uintptr_t)buffer, binding.binding, 0, k_gpu_binding_storage_buffer, 0, storage_size}))
                 return false;
         }
     }
     if (needs_fetch_scale) {
-        if (!custom_fetch_scale && indexed &&
-            g_identity_fetch_scale_table_frame[stage] == g_source_frame &&
-            g_identity_fetch_scale_table_set[stage] == cur_set) {
-            indices[fetch_index] = g_identity_fetch_scale_table_index[stage];
-        } else {
-            uint32_t offset;
-            bool fetch_fresh = false;
-            const bool uploaded = custom_fetch_scale
-                ? upload_source_uniform(fetch_binding, fetch_scale, sizeof(fetch_scale), &offset, &fetch_fresh)
-                : identity_fetch_scale_offset(&offset);
-            if (!uploaded ||
-                !add(fetch_index, {(uintptr_t)ring_buffer(), fetch_binding, 0, k_gpu_binding_uniform_buffer, offset, sizeof(fetch_scale)}))
-                return false;
-            if (indexed) {
-                if (fetch_fresh) fresh_ubo_mask |= (UINT64_C(1) << fetch_index);
-                if (!custom_fetch_scale) cache_identity_fetch = true;
-            }
-        }
+        uint32_t offset;
+        const bool uploaded = custom_fetch_scale
+            ? upload_source_uniform(fetch_binding, fetch_scale, sizeof(fetch_scale), &offset)
+            : identity_fetch_scale_offset(&offset);
+        if (!uploaded ||
+            !writer.add({(uintptr_t)ring_buffer(), fetch_binding, 0, k_gpu_binding_uniform_buffer, offset, sizeof(fetch_scale)}))
+            return false;
     }
-    if (indexed) {
-        *out_set = dirty_mask ? gpu_fp_source_table_masked(g_vk, stage, writer.descriptors, dirty_mask, fresh_ubo_mask, indices) : cur_set;
-        *used = binding_count;
-        const uint32_t final_view_epoch = called_texture_view ? gpu_fp_view_epoch(g_vk) : view_epoch;
-        if (*out_set != GPU_NULL_HANDLE) {
-            for (uint64_t m = cache_ubo_mask; m; m &= m - 1u) {
-                const uint32_t b = (uint32_t)__builtin_ctzll(m);
-                auto &plan = shader->bindings[b];
-                plan.table_frame = (uint32_t)g_source_frame;
-                plan.table_set = *out_set;
-                plan.table_offset = plan.upload_offset;
-                plan.table_index = indices[b];
-            }
-            for (uint64_t m = cache_samp_mask; m; m &= m - 1u) {
-                const uint32_t b = (uint32_t)__builtin_ctzll(m);
-                auto &sc = g_source_samp_cache[shader->bindings[b].slot_idx];
-                sc.table_frame[stage] = g_source_frame;
-                sc.table_set[stage] = *out_set;
-                sc.table_view_epoch[stage] = final_view_epoch;
-                sc.table_sampler[stage] = (gpu_sampler)writer.descriptors[b].handle;
-                sc.table_index[stage] = indices[b];
-            }
-            for (uint64_t m = cache_tex_mask; m; m &= m - 1u) {
-                const uint32_t b = (uint32_t)__builtin_ctzll(m);
-                auto &tc = g_source_tex_cache[shader->bindings[b].slot_idx];
-                tc.table_frame[stage] = g_source_frame;
-                tc.table_set[stage] = *out_set;
-                tc.table_view_epoch[stage] = final_view_epoch;
-                tc.table_view[stage] = (gpu_view)writer.descriptors[b].handle;
-                tc.table_index[stage] = indices[b];
-            }
-            for (uint64_t m = cache_tex_key_mask; m; m &= m - 1u) {
-                const uint32_t b = (uint32_t)__builtin_ctzll(m);
-                auto &tk = g_source_tex_key_cache[cache_tex_key_slot[b]];
-                tk.table_frame[stage] = g_source_frame;
-                tk.table_set[stage] = *out_set;
-                tk.table_view_epoch[stage] = final_view_epoch;
-                tk.table_view[stage] = (gpu_view)writer.descriptors[b].handle;
-                tk.table_index[stage] = indices[b];
-            }
-            if (cache_identity_fetch) {
-                g_identity_fetch_scale_table_frame[stage] = g_source_frame;
-                g_identity_fetch_scale_table_set[stage] = *out_set;
-                g_identity_fetch_scale_table_index[stage] = indices[fetch_index];
-            }
-        }
-        if (*out_set != GPU_NULL_HANDLE && shader->stage_cacheable && draw.packet == &g_decoded.draw && !tracing() &&
-            (shader->pc_clip_mask == 0 || draw->clip_plane_enable == 0) &&
-            (!shader->stage_float_chunks || stage_float_gen != 0) &&
-            (!shader->stage_reads_flow || stage_flow_gen != 0)) {
-            shader->stage_cache_frame = g_source_frame;
-            shader->stage_cache_set = *out_set;
-            shader->stage_cache_float_gen = stage_float_gen;
-            shader->stage_cache_flow_gen = stage_flow_gen;
-            shader->stage_cache_samplers_gen = draw->samplers_any_gen;
-            shader->stage_cache_view_epoch = final_view_epoch;
-            shader->stage_cache_resolve_epoch = called_texture_view ? __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE) : resolve_epoch;
-            shader->stage_cache_touch_epoch = touch_epoch;
-            shader->stage_cache_clip = draw->clip_plane_enable;
-            for (uint32_t m = shader->stage_sampler_mask; m; m &= m - 1u) {
-                const uint32_t s = __builtin_ctz(m);
-                shader->stage_slot_gen[s] = draw->sampler_gen[s];
-            }
-            memcpy(shader->stage_cache_indices, indices, binding_count * sizeof(uint32_t));
-        }
-    } else {
-        *out_set = writer.finish();
-    }
+    *out_set = writer.finish();
     return *out_set != GPU_NULL_HANDLE;
 }
 
@@ -8414,79 +7493,14 @@ uint32_t swapchain_fifo()
     return vsync >= 0 ? (uint32_t)vsync : configured_frame_rate() == 30u ? 1u : 0u;
 }
 
-void desired_swapchain_extent(uint32_t *out_w, uint32_t *out_h, unsigned long *out_window_revision)
+// The CAMetalLayer scales the drawable to the window: the swapchain keeps the render size.
+void desired_swapchain_extent(uint32_t *out_w, uint32_t *out_h)
 {
     const uint32_t scale = __atomic_load_n(&g_res_scale, __ATOMIC_RELAXED);
-    const uint32_t rw = !g_window_explicit_res && g_back_buffer_width != 0u ? g_back_buffer_width * scale : g_window_width;
-    const uint32_t rh = !g_window_explicit_res && g_back_buffer_height != 0u ? g_back_buffer_height * scale : g_window_height;
-    unsigned int win_w = 0, win_h = 0;
-    unsigned long win_rev = 0;
-    port_window_extent(&win_w, &win_h, &win_rev);
-    if (out_window_revision != 0)
-        *out_window_revision = win_rev;
-    if (port_window_system() == PORT_WINDOW_SYSTEM_ANDROID && win_w != 0 && win_h != 0) {
-        *out_w = win_w;
-        *out_h = win_h;
-        return;
-    }
-    if (port_window_system() != PORT_WINDOW_SYSTEM_WAYLAND) {
-        *out_w = rw;
-        *out_h = rh;
-        return;
-    }
-    if (win_w == 0u || win_h == 0u) {
-        win_w = rw != 0u ? rw : 1152u;
-        win_h = rh != 0u ? rh : 640u;
-    }
-    if (!port_window_has_viewporter()) {
-        *out_w = win_w;
-        *out_h = win_h;
-        return;
-    }
-    const uint32_t src_w = rw != 0u ? rw : win_w;
-    const uint32_t src_h = rh != 0u ? rh : win_h;
-    const bool native_9_5 = (uint64_t)src_w * 5u == (uint64_t)src_h * 9u;
-    const uint32_t disp_w = src_w;
-    const uint32_t disp_h = native_9_5 ? (uint32_t)(((uint64_t)src_w * 9u + 8u) / 16u) : src_h;
-    // With wp_viewporter scaling to (win_w, win_h), match (win_w : win_h) unless 9:5 feeds a 16:9 or 1:1 window.
-    if (native_9_5 && (((uint64_t)win_w * 9u == (uint64_t)win_h * 16u) || (win_w == src_w && win_h == src_h))) {
-        *out_w = src_w;
-        *out_h = src_h;
-        return;
-    }
-    uint32_t sw, sh;
-    if ((uint64_t)win_w * disp_h >= (uint64_t)win_h * disp_w) {
-        sh = disp_h != 0u ? disp_h : 1u;
-        sw = (uint32_t)(((uint64_t)sh * win_w + win_h / 2u) / win_h);
-    } else {
-        sw = disp_w != 0u ? disp_w : 1u;
-        sh = (uint32_t)(((uint64_t)sw * win_h + win_w / 2u) / win_w);
-    }
-    uint32_t max_dim = disp_w > disp_h ? disp_w : disp_h;
-    if (win_w > max_dim) max_dim = win_w;
-    if (win_h > max_dim) max_dim = win_h;
-    if (4096u > max_dim) max_dim = 4096u;
-    if (sw > max_dim && sw >= sh) {
-        sh = (uint32_t)(((uint64_t)max_dim * win_h + win_w / 2u) / win_w);
-        sw = max_dim;
-    } else if (sh > max_dim) {
-        sw = (uint32_t)(((uint64_t)max_dim * win_w + win_h / 2u) / win_h);
-        sh = max_dim;
-    }
-    *out_w = sw != 0u ? sw : 1u;
-    *out_h = sh != 0u ? sh : 1u;
+    *out_w = !g_window_explicit_res && g_back_buffer_width != 0u ? g_back_buffer_width * scale : g_window_width;
+    *out_h = !g_window_explicit_res && g_back_buffer_height != 0u ? g_back_buffer_height * scale : g_window_height;
 }
 
-#ifdef __ANDROID__
-bool g_android_surface;
-
-void release_android_surface()
-{
-    gpu_surface_destroy(g_gpu); // waits for submitted work and destroys the swapchain first
-    g_android_surface = false;
-    port_android_surface_released();
-}
-#endif
 
 void create_swapchain()
 {
@@ -8494,60 +7508,29 @@ void create_swapchain()
     const uint32_t fifo = swapchain_fifo();
     g_swapchain_fifo = fifo;
     uint32_t width = 0, height = 0;
-    desired_swapchain_extent(&width, &height, &g_swapchain_window_revision);
+    desired_swapchain_extent(&width, &height);
     gpu_result result = gpu_swapchain_create(g_gpu, width, height, fifo);
     if (result != k_gpu_ok) {
         device_log_text("swapchain creation failed: ");
         port_write_error(gpu_result_string(result));
         port_write_error("\n");
-#ifdef __ANDROID__
-        release_android_surface();
-#else
         g_window = 0;
-#endif
     }
 }
 
 static bool can_present()
 {
-#ifdef __ANDROID__
-    return g_android_surface && !port_android_surface_retiring();
-#else
     return g_window != 0;
-#endif
 }
 
-#ifdef __ANDROID__
-static void retire_android_surface()
-{
-    if (port_android_surface_retiring()) {
-        release_android_surface();
-        port_write_error("port: Android presentation surface released\n");
-    }
-}
-
-static void prepare_android_surface()
-{
-    retire_android_surface();
-    ANativeWindow *window = port_android_render_window();
-    if (!window || g_android_surface) return;
-    if (gpu_surface_create(g_gpu, k_gpu_window_system_android, nullptr, (uintptr_t)window) != k_gpu_ok) {
-        port_android_surface_released();
-        return;
-    }
-    g_android_surface = true;
-    create_swapchain();
-}
-#endif
 
 // ---- the persistent pipeline cache ----
 
-// <data directory>/<the backend's file> (port_storage_data_file, gpu_backend_pipeline_cache_file: pipeline_cache.bin
-// for Vulkan): the backend's pipeline cache blob (gpu_get_pipeline_cache) behind a header of its own, so a file cut
+// <data directory>/<the backend's file> (port_storage_data_file, gpu_backend_pipeline_cache_file: metal3-pipelines.bin
+// for Metal): the backend's pipeline cache blob (gpu_get_pipeline_cache) behind a header of its own, so a file cut
 // short (the process killed while writing it) or from another build is ignored rather than handed to the driver. The
 // driver checks its own header (vendor, device, cache UUID) and the backend starts empty when the driver refuses the
 // data. HALO3_PIPELINE_CACHE=0 neither reads nor writes it (cold-start measurements).
-uint64_t g_pipeline_cache_stamp; // restored only from a complete, checksummed launcher cache
 const uint32_t k_pipeline_cache_quiet_frames = 90; // presented frames without a new pipeline before it is saved
 char g_pipeline_cache_path[PORT_STORAGE_PATH];
 uint32_t g_pipeline_cache_saved;   // gpu_pipelines_created when the file was last written (or read)
@@ -8567,7 +7550,6 @@ uint32_t pipeline_cache_hash(const uint8_t *data, uint32_t size)
 void *pipeline_cache_load(const char *file_name, uint32_t *out_size)
 {
     *out_size = 0;
-    g_pipeline_cache_stamp = 0;
     g_pipeline_cache_path[0] = '\0';
     g_pipeline_cache_written_size = g_pipeline_cache_written_hash = 0;
     const char *setting = getenv("HALO3_PIPELINE_CACHE");
@@ -8588,9 +7570,6 @@ void *pipeline_cache_load(const char *file_name, uint32_t *out_size)
             free(data);
             data = 0;
         }
-#ifndef __APPLE__
-        if (data) g_pipeline_cache_stamp = read_pipeline_stamp(g_pipeline_cache_path, file);
-#endif
     }
     fclose(file);
     if (data == 0) {
@@ -8633,14 +7612,10 @@ s_pipeline_cache_header *pipeline_cache_fetch(size_t *out_size)
             return header;
         }
         if (r == k_gpu_incomplete) {
-            if (attempt == 3 && size && size <= capacity
-#ifndef __APPLE__
-                && gpu_fp_has_pipeline_cache_payload(data, size)
-#endif
-            ) {
+            if (attempt == 3 && size && size <= capacity) {
                 char note[160];
                 snprintf(note, sizeof(note),
-                         "pipeline_cache_fetch accepting partial VK_INCOMPLETE blob: size=%zu capacity=%zu\n",
+                         "pipeline_cache_fetch accepting a partial incomplete blob: size=%zu capacity=%zu\n",
                          size, capacity);
                 device_log_text(note);
                 *out_size = size;
@@ -8676,35 +7651,14 @@ bool pipeline_cache_write(uint32_t *last_size, uint32_t *last_hash)
     if (!header) return false;
     uint8_t *data = (uint8_t *)(header + 1);
     bool ok = true;
-#ifndef __APPLE__
-    if (g_pipeline_cache_stamp)
-        ok = gpu_fp_has_pipeline_cache_payload(data, size);
-#endif
-    if (ok) {
-        const uint32_t hash = pipeline_cache_hash(data, (uint32_t)size);
-        if (size != *last_size || hash != *last_hash) {
-            *header = { k_pipeline_cache_magic, k_pipeline_cache_version, (uint32_t)size, hash };
-            ok = !port_pipeline_publish(g_pipeline_cache_path, header, sizeof(*header) + size);
-#ifndef __APPLE__
-            if (ok && g_pipeline_cache_stamp) {
-                // Check the published file before stamping it: a still-running game and the
-                // launcher can both save caches in separate processes.
-                char path[PORT_STORAGE_PATH];
-                FILE *file = fopen(g_pipeline_cache_path, "rb");
-                s_pipeline_cache_header published;
-                s_pipeline_stamp stamp;
-                ok = file && fread(&published, sizeof(published), 1, file) &&
-                     !memcmp(header, &published, sizeof(published)) && pipeline_file_stamp(file, g_pipeline_cache_stamp, &stamp) &&
-                     snprintf(path, sizeof(path), "%s.warm", g_pipeline_cache_path) < (int)sizeof(path);
-                if (file) fclose(file);
-                if (ok) ok = !port_pipeline_publish(path, &stamp, sizeof(stamp));
-            }
-#endif
-            if (ok) {
-                *last_size = (uint32_t)size;
-                *last_hash = hash;
-            } else device_log_text("cannot write the pipeline cache\n");
-        }
+    const uint32_t hash = pipeline_cache_hash(data, (uint32_t)size);
+    if (size != *last_size || hash != *last_hash) {
+        *header = { k_pipeline_cache_magic, k_pipeline_cache_version, (uint32_t)size, hash };
+        ok = !port_host_write_file_atomic(g_pipeline_cache_path, header, sizeof(*header) + size);
+        if (ok) {
+            *last_size = (uint32_t)size;
+            *last_hash = hash;
+        } else device_log_text("cannot write the pipeline cache\n");
     }
     free(header);
     return ok;
@@ -8787,12 +7741,10 @@ int fail(const char *what, const char *why)
     port_write_error(": ");
     port_write_error(why);
     port_write_error(windowed ? "; exiting (no renderer)\n" : "; staying on the null device\n");
-    port_vulkan_device_shutdown();
+    port_gpu_device_shutdown();
     __atomic_store_n(&g_started, -1, __ATOMIC_RELEASE);
-#ifndef __ANDROID__
     if (windowed)
         port_exit(1);
-#endif
     return 0;
 }
 
@@ -8819,32 +7771,22 @@ bool parse_resolution(const char *text, uint32_t *w, uint32_t *h)
 // A draw's viewport (the half-pixel offset on its origin) and scissor rectangle, clamped to the rendering area. Both
 // are in guest pixels: HALO3_RES_SCALE multiplies them (the half-pixel offset too, as xenia's GetHostViewportInfo
 // scales it with the draw resolution).
-void set_viewport_scissor(const s_port_vk_draw *draw)
+void set_viewport_scissor(const s_port_gpu_draw *draw)
 {
     if (draw->vp_gen != 0 && g_vp_cache.frame == g_frame_serial &&
-        g_vp_cache.vp_gen == draw->vp_gen && g_vp_cache.pass_epoch == g_pass_format_epoch &&
-        (!g_vk || gpu_fp_viewport_cache_valid(g_vk, g_vp_cache.command_buffer, g_vp_cache.rendering_epoch)))
+        g_vp_cache.vp_gen == draw->vp_gen && g_vp_cache.pass_epoch == g_pass_format_epoch)
         return;
     const float *vp = draw->viewport;
     const uint32_t res_scale = bound_res_scale();
     const float scale = (float)res_scale;
     const float center = draw->pixel_center_offset * scale; // xenia: on the viewport origin, after the window offset
     uint32_t width = 0, height = 0;
-    if (g_vk)
-        gpu_fp_rendering_size(g_vk, &width, &height);
-    else
-        gpu_rendering(g_gpu, &width, &height);
+    gpu_rendering(g_gpu, &width, &height);
     const auto viewport = [&](float x, float y, float w, float h, float min_depth, float max_depth) {
-        if (g_vk)
-            gpu_fp_set_viewport(g_vk, x, y, w, h, min_depth, max_depth);
-        else
-            gpu_cmd_set_viewport(g_gpu, x, y, w, h, min_depth, max_depth);
+        gpu_cmd_set_viewport(g_gpu, x, y, w, h, min_depth, max_depth);
     };
     const auto scissor = [&](int32_t x, int32_t y, uint32_t w, uint32_t h) {
-        if (g_vk)
-            gpu_fp_set_scissor(g_vk, x, y, w, h);
-        else
-            gpu_cmd_set_scissor(g_gpu, x, y, w, h);
+        gpu_cmd_set_scissor(g_gpu, x, y, w, h);
     };
     if (vp[2] > 0.0f && vp[3] > 0.0f)
         viewport(vp[0] * scale + center, vp[1] * scale + center, vp[2] * scale, vp[3] * scale,
@@ -8866,8 +7808,6 @@ void set_viewport_scissor(const s_port_vk_draw *draw)
     g_vp_cache.frame = g_frame_serial;
     g_vp_cache.vp_gen = draw->vp_gen;
     g_vp_cache.pass_epoch = g_pass_format_epoch;
-    if (g_vk)
-        gpu_fp_viewport_cache_record(g_vk, &g_vp_cache.command_buffer, &g_vp_cache.rendering_epoch);
 }
 
 #ifdef HALO3_64BIT
@@ -9030,82 +7970,12 @@ bool shell_pixel_coordinates(s_shader_entry &entry, const s_shader_pack_xenos &p
 }
 #endif
 
-// Prefer the other pack beside the selected one. Launcher-managed packs can also
-// live in userdata/shaders, beside the executable, or in Android's disc directory.
-extern "C" void *port_find_companion(const char *path, int original,
-                                     void *(*open)(const char *, void *), void *context)
-{
-    auto open_companion = [&](const char *candidate) { return open(candidate, context); };
-    if (const char *override_path = getenv("HALO3_SHADER_PACK_ALT"))
-        return *override_path ? open_companion(override_path) : nullptr;
-
-    const char *base = path;
-    for (const char *c = path; *c; ++c)
-        if (*c == '/' || *c == '\\') base = c + 1;
-    const char *names[] = {original ? "halo3_shaders_performance.pack" : "halo3_shaders_xenos.pack",
-                           original ? nullptr : "halo3_shaders.pack",
-                           original ? nullptr : "halo3_shaders.abi6.pack"};
-    char exe[PORT_STORAGE_PATH] = {}, candidate[PORT_STORAGE_PATH], relative[80];
-    port_host_executable_directory(exe, sizeof(exe));
-    for (const char *file : names) {
-        if (!file) break;
-        if (snprintf(candidate, sizeof(candidate), "%.*s%s", (int)(base - path), path, file) < (int)sizeof(candidate))
-            if (auto *pack = open_companion(candidate)) return pack;
-        if (*exe && snprintf(candidate, sizeof(candidate), "%s/%s", exe, file) < (int)sizeof(candidate))
-            if (auto *pack = open_companion(candidate)) return pack;
-        snprintf(relative, sizeof(relative), "shaders/%s", file);
-        const char *data_names[] = {file, relative};
-        for (const char *name : data_names) {
-            if (port_storage_data_file(name, candidate))
-                if (auto *pack = open_companion(candidate)) return pack;
-        }
-#ifdef __ANDROID__
-        unsigned long error;
-        snprintf(relative, sizeof(relative), "d:\\%s", file);
-        if (port_storage_path(relative, PORT_STORAGE_READ, candidate, &error))
-            if (auto *pack = open_companion(candidate)) return pack;
-#endif
-    }
-    return nullptr;
-}
-
-s_shader_pack *companion_pack(s_shader_pack *selected)
-{
-#ifdef __ANDROID__
-    (void)selected;
-    return nullptr;
-#else
-    const bool original = shader_pack_is_xenos(selected);
-    const char *path = shader_pack_path(selected);
-    auto open_companion = [](const char *candidate, void *context) -> void * {
-        auto *selected = static_cast<s_shader_pack *>(context);
-        const char *path = shader_pack_path(selected);
-        const bool original = shader_pack_is_xenos(selected);
-        if (!strcmp(path, candidate)) return nullptr;
-        auto *pack = shader_pack_open(candidate);
-        if (pack && shader_pack_module_format(pack) == SHADER_PACK_MODULE_FORMAT_SPIRV &&
-            (original ? shader_pack_version(pack) == 2 && shader_pack_microcode_count(pack)
-                      : shader_pack_is_xenos(pack)))
-            return pack;
-        shader_pack_close(pack);
-        return nullptr;
-    };
-    return static_cast<s_shader_pack *>(port_find_companion(path, original, open_companion, selected));
-#endif
-}
-
 // Water uses its CPU tessellator when the device lacks the optional shader stages.
-// Skip their modules during eager loading too, before they reach vkCreateShaderModule.
+// Skip their modules during eager loading too, before they reach the backend.
 static bool preload_source_module(s_shader_pack *pack, uint32_t module)
 {
-    if (!g_gpu->caps.tessellation && g_gpu->caps.kind == k_gpu_backend_vulkan) {
-        size_t bytes = 0;
-        const uint32_t *code = shader_pack_module_code(pack, module, &bytes);
-        for (size_t i = 5; code && i + 1 < bytes / 4 && code[i] == (2u << 16 | 17u); i += 2)
-            if (code[i+1] == 3) return true; // OpCapability Tessellation
-    }
     // Metal has neither stage: its library holds no such modules, and their draws take the fallbacks.
-    if (g_gpu->caps.kind == k_gpu_backend_metal && (!g_gpu->caps.tessellation || !g_gpu->caps.geometry)) {
+    if (!g_gpu->caps.tessellation || !g_gpu->caps.geometry) {
         size_t bytes = 0;
         const uint32_t *code = shader_pack_module_code(pack, module, &bytes);
         for (size_t i = 5; code && i + 1 < bytes / 4 && code[i] == (2u << 16 | 17u); i += 2)
@@ -9115,8 +7985,7 @@ static bool preload_source_module(s_shader_pack *pack, uint32_t module)
     return gpu_pack_shader_module(g_gpu, pack, module, nullptr) != GPU_NULL_HANDLE;
 }
 
-// Metal draws the Xenos SPIR-V pack of ABI 5 (version 3; its modules come from the metallib built from it). ABI 6 is
-// Vulkan's bindless layout and is never taken. Without HALO3_SHADER_PACK: the default search (shader_pack_open), else
+// Metal draws the Xenos SPIR-V pack of ABI 5 (version 3; its modules come from the metallib built from it). Without HALO3_SHADER_PACK: the default search (shader_pack_open), else
 // the launcher's managed pack in the data directory, else a Performance (version 2) pack only when no Xenos pack is
 // there.
 bool metal_xenos_pack(s_shader_pack *pack)
@@ -9150,17 +8019,17 @@ s_shader_pack *metal_shader_pack_open(const char *path)
             return performance;
         }
     }
-    return found; // none, or a Xenos pack Metal cannot take (ABI 6, DXIL): refused below with the reason
+    return found; // none, or a Xenos pack Metal cannot take (another ABI or module format): refused below
 }
 } // namespace
 
 extern "C" {
 
-int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsigned int back_buffer_height)
+int PORT_MS_ABI port_gpu_device_startup(unsigned int back_buffer_width, unsigned int back_buffer_height)
 {
     if (g_started)
         return g_started > 0;
-    const char *enabled = getenv("HALO3_VULKAN");
+    const char *enabled = getenv("HALO3_GPU");
     if (!enabled || enabled[0] != '1' || enabled[1] != '\0') {
         __atomic_store_n(&g_started, -1, __ATOMIC_RELEASE);
         return 0;
@@ -9261,7 +8130,6 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     create.application_name = "halo3";
     create.window_system = g_window ? (uint32_t)port_window_system() : (uint32_t)k_gpu_window_system_none;
     create.device_index = -1;
-    s_shader_pack *alternate = nullptr;
     const char *why = "no renderer";
     const char *what = "gpu_backend_create";
     for (uint32_t i = 0; i < kind_count && g_gpu == 0; i++) {
@@ -9269,199 +8137,49 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         g_log_name = gpu_backend_name(kind);
         const char *explicit_pack = getenv("HALO3_SHADER_PACK");
         const char *path = explicit_pack && *explicit_pack ? explicit_pack : 0;
-        const bool discover_abi6 =
-#ifdef __ANDROID__
-            false;
-#else
-            kind == k_gpu_backend_vulkan && path == 0;
-#endif
-        for (uint32_t attempt = 0; attempt < (discover_abi6 ? 2u : 1u) && !g_gpu; ++attempt) {
-            shader_pack_close(g_pack);
-            g_pack = 0;
-            if (discover_abi6 && attempt == 0) {
-                char installed[PORT_STORAGE_PATH];
-                const char *candidates[] = { "shaders/halo3_shaders.abi6.pack", installed,
-                                             "play/halo3_shaders.abi6.pack" };
-                installed[0] = '\0';
-                port_storage_data_file(candidates[0], installed);
-                s_shader_pack *older = 0;
-                for (const char *candidate : candidates) {
-                    if (!*candidate)
-                        continue;
-                    g_pack = shader_pack_open(candidate);
-                    if (shader_pack_xenos_abi_version(g_pack) == XE_ABI_VERSION_BINDLESS) {
-                        if (shader_pack_mask_grid(g_pack) == k_shader_pack_mask_grid_display)
-                            break;
-                        if (!older || shader_pack_mask_grid(g_pack) > shader_pack_mask_grid(older)) {
-                            shader_pack_close(older);
-                            older = g_pack;
-                            g_pack = 0;
-                        }
-                    }
-                    shader_pack_close(g_pack);
-                    g_pack = 0;
-                }
-                // An optional ABI 6 pack from a previous install must not hide the launcher's
-                // newly rebuilt managed pack. Keep the old pack usable when it is the only one.
-                if (!g_pack && older && port_storage_data_file("shaders/halo3_shaders.pack", installed)) {
-                    g_pack = shader_pack_open(installed);
-                    if (shader_pack_mask_grid(g_pack) <= shader_pack_mask_grid(older)) {
-                        shader_pack_close(g_pack);
-                        g_pack = 0;
-                    }
-                }
-                if (g_pack)
-                    shader_pack_close(older);
-                else
-                    g_pack = older;
-                if (!g_pack)
-                    continue;
-            } else if (kind == k_gpu_backend_metal) {
-                g_pack = metal_shader_pack_open(path);
-            } else {
-                g_pack = shader_pack_open(path);
-                if (!g_pack && !path && kind == k_gpu_backend_vulkan) {
-                    char installed[PORT_STORAGE_PATH];
-#ifndef __ANDROID__
-                    if (port_storage_data_file("shaders/halo3_shaders.pack", installed))
-                        g_pack = shader_pack_open(installed);
-#endif
-                    if (!g_pack && port_storage_data_file("shaders/halo3_shaders_performance.pack", installed))
-                        g_pack = shader_pack_open(installed);
-                }
-            }
-            if (!g_pack) {
-                why = shader_pack_last_error();
-                what = "shader pack";
-                continue;
-            }
-            if (shader_pack_xenos_abi_version(g_pack) == XE_ABI_VERSION_BINDLESS && discover_abi6 && attempt != 0) {
-                why = "the fallback shader pack does not contain ABI 5";
-                what = "shader pack";
-                continue;
-            }
-            if (kind == k_gpu_backend_metal && shader_pack_is_xenos(g_pack) && !metal_xenos_pack(g_pack)) {
-                why = "Metal takes a SPIR-V Xenos shader pack of ABI 5 (ABI 6 is Vulkan-only)";
-                what = "shader pack";
-                continue;
-            }
-            what = "gpu_backend_create";
-            g_xenos = shader_pack_is_xenos(g_pack) != 0;
-            const uint32_t abi = shader_pack_xenos_abi_version(g_pack);
-            bool abi6 = abi == XE_ABI_VERSION_BINDLESS;
-            shader_pack_close(alternate);
-            alternate = kind == k_gpu_backend_vulkan ? companion_pack(g_pack) : nullptr;
-            create.shader_abi = g_xenos ? abi : SHADER_PACK_VERSION;
-            create.xenos_features = g_xenos || alternate;
-            const char *cache_file = gpu_backend_pipeline_cache_file(kind);
-            char pack_cache_file[96];
-            if (kind == k_gpu_backend_vulkan) {
-                vulkan_cache_filename(pack_cache_file, abi, shader_pack_table_crc(g_pack));
-#ifndef __ANDROID__
-                if (g_xenos && alternate)
-                    snprintf(pack_cache_file, sizeof(pack_cache_file), "pipeline_cache.abi%u.%08x.v2.%08x.bin",
-                             abi, shader_pack_table_crc(g_pack), shader_pack_table_crc(alternate));
-#endif
-                cache_file = pack_cache_file;
-            }
-            uint32_t pipeline_cache_size = 0;
-            void *pipeline_cache_data = pipeline_cache_load(cache_file, &pipeline_cache_size);
-            create.pipeline_cache_data = pipeline_cache_data;
-            create.pipeline_cache_size = pipeline_cache_size;
-            gpu_result result = gpu_backend_create(kind, &create, &g_gpu);
-            if (result != k_gpu_ok && !g_xenos && alternate) {
-                shader_pack_close(alternate);
-                alternate = nullptr;
-                create.xenos_features = 0;
-                result = gpu_backend_create(kind, &create, &g_gpu);
-            } else if (result != k_gpu_ok && g_xenos && alternate && (!discover_abi6 || attempt != 0)) {
-                log_text("Original shaders unavailable on this device; falling back to Performance shaders\n");
-                shader_pack_close(g_pack);
-                g_pack = alternate;
-                alternate = nullptr;
-                g_xenos = false;
-                abi6 = false;
-                create.shader_abi = SHADER_PACK_VERSION;
-                create.xenos_features = 0;
-                free(pipeline_cache_data);
-                pipeline_cache_data = nullptr;
-                pipeline_cache_size = 0;
-                if (kind == k_gpu_backend_vulkan) {
-                    vulkan_cache_filename(pack_cache_file, 0, shader_pack_table_crc(g_pack));
-                    cache_file = pack_cache_file;
-                }
-                pipeline_cache_data = pipeline_cache_load(cache_file, &pipeline_cache_size);
-                create.pipeline_cache_data = pipeline_cache_data;
-                create.pipeline_cache_size = pipeline_cache_size;
-                result = gpu_backend_create(kind, &create, &g_gpu);
-            }
-            free(pipeline_cache_data);
-            if (result != k_gpu_ok) {
-                why = gpu_result_string(result);
-                g_gpu = 0;
-                continue;
-            }
-            if (!g_gpu->caps.pipeline_cache_loaded) g_pipeline_cache_stamp = 0;
-            if (g_pipeline_cache_stamp) device_log_text("loaded launcher-optimized pipeline cache\n");
-            s_gpu_fastpath *vk = gpu_fp_from_device(g_gpu);
-            if (g_gpu->caps.shader_module_format != shader_pack_module_format(g_pack)) {
-                log_text("the shader pack holds ");
-                port_write_error(module_format_name(shader_pack_module_format(g_pack)));
-                port_write_error(" modules, this renderer takes ");
-                port_write_error(module_format_name(g_gpu->caps.shader_module_format));
-                port_write_error(" (HALO3_SHADER_PACK)\n");
-                why = "the shader pack is for another renderer";
-            } else if (abi6 && !gpu_fp_supports_xenos_abi6(vk)) {
-                why = "the device lacks ABI 6 buffer address or descriptor indexing support";
-            } else {
-                s_gpu_xenos_layout layout;
-                if (!abi6 || (g_gpu->caps.clip_distance && gpu_xenos_layout(g_gpu, g_pack, &layout) &&
-                              xe_v6_allocate_arenas(vk))) {
-                    g_vk = vk;
-                    g_xe_abi6 = abi6;
-                    break;
-                }
-                why = "the device could not create the ABI 6 Xenos layout";
-            }
-            gpu_backend_destroy(g_gpu);
+        shader_pack_close(g_pack);
+        g_pack = metal_shader_pack_open(path);
+        if (!g_pack) {
+            why = shader_pack_last_error();
+            what = "shader pack";
+            continue;
+        }
+        if (shader_pack_is_xenos(g_pack) && !metal_xenos_pack(g_pack)) {
+            why = "Metal takes a SPIR-V Xenos shader pack of ABI 5";
+            what = "shader pack";
+            continue;
+        }
+        what = "gpu_backend_create";
+        g_xenos = shader_pack_is_xenos(g_pack) != 0;
+        create.shader_abi = g_xenos ? shader_pack_xenos_abi_version(g_pack) : SHADER_PACK_VERSION;
+        create.xenos_features = g_xenos;
+        uint32_t pipeline_cache_size = 0;
+        void *pipeline_cache_data = pipeline_cache_load(gpu_backend_pipeline_cache_file(kind), &pipeline_cache_size);
+        create.pipeline_cache_data = pipeline_cache_data;
+        create.pipeline_cache_size = pipeline_cache_size;
+        const gpu_result result = gpu_backend_create(kind, &create, &g_gpu);
+        free(pipeline_cache_data);
+        if (result != k_gpu_ok) {
+            why = gpu_result_string(result);
             g_gpu = 0;
-            if (discover_abi6 && attempt == 0)
-                log_text("ABI 6 unavailable on this device, trying the fallback shader pack\n");
+            continue;
         }
-        if (g_gpu == 0 && i + 1u < kind_count) {
-            log_text("could not start (");
-            port_write_error(why);
-            port_write_error("); trying ");
-            port_write_error(gpu_backend_name(kinds[i + 1u]));
-            port_write_error("\n");
-        }
+        if (g_gpu->caps.shader_module_format == shader_pack_module_format(g_pack))
+            break;
+        log_text("the shader pack holds ");
+        port_write_error(module_format_name(shader_pack_module_format(g_pack)));
+        port_write_error(" modules, this renderer takes ");
+        port_write_error(module_format_name(g_gpu->caps.shader_module_format));
+        port_write_error(" (HALO3_SHADER_PACK)\n");
+        why = "the shader pack is for another renderer";
+        gpu_backend_destroy(g_gpu);
+        g_gpu = 0;
     }
     g_pipeline_cache_saved = g_pipeline_cache_seen = g_pipeline_cache_quiet = 0;
-    if (g_gpu == 0) {
-        shader_pack_close(alternate);
+    if (g_gpu == 0)
         return fail(what, why);
-    }
     g_log_name = g_gpu->caps.name;
     g_replay_pack = g_pack;
-    // Keep Original in slot zero for its ABI resources. Replay keys always belong to the
-    // pack selected at launch, including when Performance occupies slot one.
-    if (!g_xenos && alternate) {
-        const bool bindless = shader_pack_xenos_abi_version(alternate) == XE_ABI_VERSION_BINDLESS;
-        s_gpu_xenos_layout layout;
-        // Defer ABI 6 arena allocation until the player actually switches to Original so Performance-only
-        // sessions keep that VRAM free.
-        if (g_gpu->caps.clip_distance && (!bindless || gpu_fp_supports_xenos_abi6(g_vk)) &&
-            gpu_xenos_layout(g_gpu, alternate, &layout)) {
-            g_xe_abi6 = bindless;
-            g_alt_pack = g_pack;
-            g_pack = alternate;
-            g_xenos = true;
-        } else {
-            shader_pack_close(alternate);
-        }
-    } else {
-        g_alt_pack = alternate;
-    }
     g_primary_pack = g_pack;
     g_alt_ready = g_alt_pack != nullptr;
     for (uint32_t i = 0; g_alt_ready && i < shader_pack_module_count(g_alt_pack); i++) {
@@ -9476,7 +8194,6 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         QueryPerformanceFrequency(&g_pack_clock_frequency);
         log_text("Original and Performance shaders available for live switching\n");
     }
-    port_settings_register_shader_pack(vk_shader_pack_info, vk_shader_pack_toggle);
     if (!g_xenos && shader_pack_microcode_count(g_pack) == 0)
         log_text("the shader pack has no microcode table: retail shaders will not resolve\n");
     if (g_xenos && shader_pack_xenos_count(g_pack) == 0)
@@ -9507,14 +8224,8 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     const uint32_t alignment = g_gpu->caps.uniform_offset_alignment;
     if (alignment > g_uniform_alignment && alignment <= 4096u)
         g_uniform_alignment = alignment;
-#ifdef __ANDROID__
-    const bool compact_ring = true;
-#else
-    const uint64_t dev_vram = g_vk ? gpu_fp_device_local_bytes(g_vk) : 0ull;
-    const bool compact_ring = dev_vram != 0ull && dev_vram < (8192ull << 20);
-#endif
-    g_ring_size = compact_ring ? k_compact_ring_size : k_default_ring_size;
-    g_ring_headroom = compact_ring ? (8u << 20) : (16u << 20);
+    g_ring_size = k_default_ring_size;
+    g_ring_headroom = 16u << 20;
     for (uint32_t i = 0; i < g_gpu->caps.frames_in_flight; i++) {
         const uint32_t usage = k_gpu_buffer_vertex | k_gpu_buffer_index | k_gpu_buffer_uniform | k_gpu_buffer_storage;
         if (g_xenos) {
@@ -9548,7 +8259,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         return fail("fallback texture", "creation failed");
     if (g_xenos && !xenos_startup())
         return fail("Xenos shader pack", "the device cannot run the translated shaders (see above)");
-    if (g_vk || g_xenos)
+    if (g_xenos)
         prewarm_start();
     if (++g_pack_serial == 0u)
         g_pack_serial = 1u;
@@ -9557,7 +8268,6 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         g_pack = g_alt_pack;
         g_xenos = false;
     }
-#ifndef __ANDROID__
     if (g_window) {
         const gpu_result surface = gpu_surface_create(g_gpu, (uint32_t)port_window_system(), port_window_native_display(),
                                                       (uintptr_t)port_window_native_window());
@@ -9568,7 +8278,6 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
             create_swapchain();
         }
     }
-#endif
 
     const s_gpu_caps &caps = g_gpu->caps;
     log_text("up on ");
@@ -9616,9 +8325,6 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         port_write_error("x");
         write_uint(g_window_height);
     }
-    if (g_vk)
-        port_write_error(caps.pipeline_library_fast_link ? ", GPL fast linking" :
-                         caps.pipeline_library ? ", GPL available (no fast linking)" : ", monolithic pipelines");
     if (g_dump_directory != 0) {
         port_write_error(", dumping frames to ");
         port_write_error(g_dump_directory);
@@ -9629,12 +8335,12 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     return 1;
 }
 
-int PORT_MS_ABI port_vulkan_device_active(void)
+int PORT_MS_ABI port_gpu_device_active(void)
 {
-    return port_vulkan_device_active_fast();
+    return port_gpu_device_active_fast();
 }
 
-void PORT_MS_ABI port_vulkan_device_shutdown(void)
+void PORT_MS_ABI port_gpu_device_shutdown(void)
 {
     const bool threaded = record_remote();
     if (threaded) {
@@ -9657,10 +8363,6 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
         finish_frame();
         gpu_wait_idle(g_gpu);
     }
-#ifdef HALO3_64BIT
-    if (g_vk)
-        gpu_fp_cropped_depth_destroy_pipeline(g_vk);
-#endif
     pipeline_cache_save(true);
     for (uint32_t i = 0; i < g_pipelines.count; i++)
         gpu_pipeline_destroy(g_gpu, g_pipelines.items[i].pipeline);
@@ -9693,7 +8395,7 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     }
     for (uint32_t i = 0; i < g_export_buffers.count; i++)
         if (g_export_buffers.items[i].storage != 0)
-            port_vulkan_storage_destroy(g_export_buffers.items[i].storage);
+            port_gpu_storage_destroy(g_export_buffers.items[i].storage);
     for (uint32_t i = 0; i < g_targets.count; i++) {
         if (g_targets.items[i].shell_image)
             gpu_image_destroy(g_gpu, g_targets.items[i].shell_image);
@@ -9729,22 +8431,12 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     if (g_window) {
         gpu_swapchain_destroy(g_gpu);
         gpu_surface_destroy(g_gpu);
-#ifdef __ANDROID__
-        g_android_surface = false;
-        port_android_surface_released();
-#endif
         port_window_close();
         g_window = 0;
     }
     for (s_scratch_image &scratch : g_resolve_scratch) {
         gpu_image_destroy(g_gpu, scratch.image);
         scratch = s_scratch_image();
-    }
-    s_scratch_image *aa_slots[3] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights };
-    for (int i = 0; i < 3; i++) {
-        if (aa_slots[i]->image != 0)
-            gpu_image_destroy(g_gpu, aa_slots[i]->image);
-        *aa_slots[i] = s_scratch_image();
     }
     for (s_display_target &display : g_display_targets) {
         if (display.target != 0)
@@ -9767,8 +8459,6 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     if (++g_pack_serial == 0u)
         g_pack_serial = 1u;
     g_gpu = 0;
-    g_vk = 0;
-    g_xe_abi6 = false;
     g_active_query = 0;
     g_queries.release();
     map_free(&g_query_index);
@@ -9803,18 +8493,10 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     memset(g_vertex_cache, 0, sizeof(g_vertex_cache));
     memset(g_last_stream_cache, 0, sizeof(g_last_stream_cache));
     memset(g_slot_resolved, 0, sizeof(g_slot_resolved));
-    memset(g_source_sets, 0, sizeof(g_source_sets));
     memset(g_source_uniform_meta, 0, sizeof(g_source_uniform_meta));
-    memset(g_source_tex_cache, 0, sizeof(g_source_tex_cache));
-    memset(g_source_tex_key_cache, 0, sizeof(g_source_tex_key_cache));
     memset(g_source_samp_cache, 0, sizeof(g_source_samp_cache));
-    memset(g_src_draw_cache, 0, sizeof(g_src_draw_cache));
-    memset(g_src_draw_lru, 0, sizeof(g_src_draw_lru));
     g_identity_fetch_scale_frame = 0;
     g_identity_fetch_scale_offset = 0;
-    memset(g_identity_fetch_scale_table_frame, 0, sizeof(g_identity_fetch_scale_table_frame));
-    memset(g_identity_fetch_scale_table_set, 0, sizeof(g_identity_fetch_scale_table_set));
-    memset(g_identity_fetch_scale_table_index, 0, sizeof(g_identity_fetch_scale_table_index));
     record_reset_tex_tracking();
     map_free(&g_shader_index);
     memset(g_shader_lookup_cache, 0, sizeof(g_shader_lookup_cache));
@@ -9844,14 +8526,10 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     g_texture_scratch = 0;
     g_texture_scratch_size = 0;
     g_last_frame = 0;
-    g_vk_display_gamma_initialized = false;
-    g_vram_pressure_pct = 0;
-    g_vram_pressure_frame = 0;
-    g_vk_reinterpret_7e3_initialized = false;
     __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
 }
 
-void PORT_MS_ABI port_vk_record_drain(void)
+void PORT_MS_ABI port_gpu_record_drain(void)
 {
     if (!record_remote()) return;
     if (record_owner()) return record_wait(record_head(), "drain");
@@ -9861,7 +8539,7 @@ void PORT_MS_ABI port_vk_record_drain(void)
 
 // Final release and BlockUntilNotBusy only fence packets that can still use
 // the resource's guest storage. All other resource descriptors are packet-owned.
-void PORT_MS_ABI port_vk_record_resource_idle(const void *texture, const void *base, uint32_t size)
+void PORT_MS_ABI port_gpu_record_resource_idle(const void *texture, const void *base, uint32_t size)
 {
     if (!record_remote()) return;
     s_record_client client;
@@ -9879,7 +8557,7 @@ void PORT_MS_ABI port_vk_record_resource_idle(const void *texture, const void *b
     for (const auto &r : ranges) record_wait_reads(r, "res-idle");
 }
 
-void PORT_MS_ABI port_vk_record_acquire(void)
+void PORT_MS_ABI port_gpu_record_acquire(void)
 {
     // The HAL ownership handoff serializes the two producers. Packets and the
     // slab stay live through their own sequence numbers across that handoff.
@@ -9887,7 +8565,7 @@ void PORT_MS_ABI port_vk_record_acquire(void)
         __atomic_exchange_n(&g_record.owner, (uint32_t)GetCurrentThreadId(), __ATOMIC_ACQ_REL);
 }
 
-void PORT_MS_ABI port_vk_record_release(void)
+void PORT_MS_ABI port_gpu_record_release(void)
 {
     if (record_remote() && record_owner())
         __atomic_store_n(&g_record.owner, 0u, __ATOMIC_RELEASE);
@@ -9897,14 +8575,14 @@ void PORT_MS_ABI port_vk_record_release(void)
 // fence. The original GPU lifetime is already handled by the backend's slot fences.
 static uint64_t g_record_fences[k_record_slots];
 
-void PORT_MS_ABI port_vk_record_fence(uint32_t fence)
+void PORT_MS_ABI port_gpu_record_fence(uint32_t fence)
 {
     if (record_remote())
         __atomic_store_n(&g_record_fences[fence % k_record_slots],
                          (uint64_t(fence) << 32) | uint32_t(record_head()), __ATOMIC_RELEASE);
 }
 
-int PORT_MS_ABI port_vk_record_fence_pending(uint32_t fence, int wait)
+int PORT_MS_ABI port_gpu_record_fence_pending(uint32_t fence, int wait)
 {
     if (!fence || !record_remote()) return 0;
     s_record_client client;
@@ -9919,7 +8597,7 @@ int PORT_MS_ABI port_vk_record_fence_pending(uint32_t fence, int wait)
     return !wait;
 }
 
-void PORT_MS_ABI port_vk_set_shadows(const s_port_vk_shadows *shadows)
+void PORT_MS_ABI port_gpu_set_shadows(const s_port_gpu_shadows *shadows)
 {
     if (record_remote() && shadows) {
         // A foreign synchronous draw can be using the previous live shadows.
@@ -9942,9 +8620,6 @@ static void prewarm_shader_slot(s_shader_entry *entry, s_shader_pack *pack)
             entry->prewarmed = true;
             xe_prewarm_shader(entry->xenos);
         }
-    } else if (entry->shader_index != SHADER_PACK_NOT_FOUND) {
-        entry->prewarmed = true;
-        performance_prewarm_shader(pack, entry->shader_index, entry->stage);
     }
 }
 
@@ -9970,7 +8645,7 @@ static void register_shader_slot(s_shader_entry *entry, s_shader_pack *pack, con
 #ifdef HALO3_64BIT
     // The legacy pack has no translation for the executable's Bink pixel shader.
     // Its yuv_to_rgb shader uses the same four texture slots and c3-c6 conversion constants.
-    if (!xenos && stage == PORT_VK_STAGE_PIXEL && hi == 0xb8be9f32u && lo == 0xf317135bu &&
+    if (!xenos && stage == PORT_GPU_STAGE_PIXEL && hi == 0xb8be9f32u && lo == 0xf317135bu &&
         entry->shader_index == SHADER_PACK_NOT_FOUND) {
         const uint32_t fallback = shader_pack_find_microcode(pack, stage, 0xd49b09f5u, 0x1b880144u, &m);
         if (fallback != SHADER_PACK_NOT_FOUND && m.shader_index != SHADER_PACK_NOT_FOUND) {
@@ -9984,24 +8659,24 @@ static void register_shader_slot(s_shader_entry *entry, s_shader_pack *pack, con
         entry->xenos = shader_pack_find_xenos(pack, stage, lo, hi, &x);
     }
     // Only prewarm pipelines for the currently active shader pack so we do not compile and retain
-    // thousands of unused GPL VkPipeline libraries for the inactive pack across multi-level sessions.
+    // thousands of unused pipeline libraries for the inactive pack across multi-level sessions.
     if (prewarm)
         prewarm_shader_slot(entry, pack);
 }
 
-void PORT_MS_ABI port_vk_shader_register(const void *object, uint32_t stage, const void *microcode, uint32_t size_bytes,
+void PORT_MS_ABI port_gpu_shader_register(const void *object, uint32_t stage, const void *microcode, uint32_t size_bytes,
                              uint32_t words_in_host_order)
 {
     if (record_remote()) {
         auto &hint = record_linear_vs_slot(object);
-        if (stage == PORT_VK_STAGE_VERTEX) {
+        if (stage == PORT_GPU_STAGE_VERTEX) {
             s_record_resource_guard guard;
             ++hint.pending;
             __atomic_store_n(&hint.shader, (const void *)nullptr, __ATOMIC_RELEASE);
         }
         return record_array((const uint8_t *)microcode, size_bytes, [=](const uint8_t *copy) {
-            port_vk_shader_register(object, stage, copy, size_bytes, words_in_host_order);
-            if (stage == PORT_VK_STAGE_VERTEX) {
+            port_gpu_shader_register(object, stage, copy, size_bytes, words_in_host_order);
+            if (stage == PORT_GPU_STAGE_VERTEX) {
                 auto *entry = shader_entry(object);
                 bool linear = false;
                 if (g_xenos) {
@@ -10059,7 +8734,7 @@ void PORT_MS_ABI port_vk_shader_register(const void *object, uint32_t stage, con
         unknown_directory[0] != 0) {
         char path[512];
         snprintf(path, sizeof(path), "%s/%08x%08x.%s.bin", unknown_directory, hi, lo,
-                 stage == PORT_VK_STAGE_VERTEX ? "vs" : "ps");
+                 stage == PORT_GPU_STAGE_VERTEX ? "vs" : "ps");
         if (FILE *file = fopen(path, "wb")) {
             const uint32_t *words = (const uint32_t *)microcode;
             for (uint32_t w = 0; w < size_bytes / 4u; w++) {
@@ -10071,10 +8746,10 @@ void PORT_MS_ABI port_vk_shader_register(const void *object, uint32_t stage, con
     }
 }
 
-void PORT_MS_ABI port_vk_shader_forget(const void *object)
+void PORT_MS_ABI port_gpu_shader_forget(const void *object)
 {
     if (record_remote()) {
-        return record_dispatch([=] { port_vk_shader_forget(object); });
+        return record_dispatch([=] { port_gpu_shader_forget(object); });
     }
     uint32_t index;
     if (g_started > 0 && map_find(&g_shader_index, key_of(object), &index)) {
@@ -10089,20 +8764,20 @@ void PORT_MS_ABI port_vk_shader_forget(const void *object)
     }
 }
 
-uint32_t PORT_MS_ABI port_vk_shader_pack_index(const void *object)
+uint32_t PORT_MS_ABI port_gpu_shader_pack_index(const void *object)
 {
     if (record_remote()) {
-        return record_read([&] { return port_vk_shader_pack_index(object); });
+        return record_read([&] { return port_gpu_shader_pack_index(object); });
     }
     const s_shader_entry *entry = shader_entry(object);
     return entry != 0 ? entry->shader_index : SHADER_PACK_NOT_FOUND;
 }
 
-void PORT_MS_ABI port_vk_set_back_buffer(const s_port_vk_surface *surface)
+void PORT_MS_ABI port_gpu_set_back_buffer(const s_port_gpu_surface *surface)
 {
     if (record_remote()) {
         const auto copy = record_optional(surface);
-        return record_dispatch([=] { port_vk_set_back_buffer(copy.get()); });
+        return record_dispatch([=] { port_gpu_set_back_buffer(copy.get()); });
     }
     if (g_started <= 0 || surface == 0)
         return;
@@ -10150,11 +8825,11 @@ uint32_t PORT_MS_ABI port_vk_config_revision(void)
     return (uint32_t)port_config_revision();
 }
 
-void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int height, unsigned int res_scale)
+void PORT_MS_ABI port_gpu_resize_back_buffer(unsigned int width, unsigned int height, unsigned int res_scale)
 {
     if (record_remote()) {
         __atomic_add_fetch(&g_record_revision, 1u, __ATOMIC_RELEASE);
-        return record_dispatch([=] { port_vk_resize_back_buffer(width, height, res_scale); });
+        return record_dispatch([=] { port_gpu_resize_back_buffer(width, height, res_scale); });
     }
     if (res_scale == 0u) {
         res_scale = 1u;
@@ -10191,12 +8866,6 @@ void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int hei
         if (scratch.image != 0)
             gpu_image_destroy(g_gpu, scratch.image);
         scratch = s_scratch_image();
-    }
-    s_scratch_image *aa_slots[3] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights };
-    for (int i = 0; i < 3; i++) {
-        if (aa_slots[i]->image != 0)
-            gpu_image_destroy(g_gpu, aa_slots[i]->image);
-        *aa_slots[i] = s_scratch_image();
     }
     if (g_gather_scratch != 0) {
         gpu_image_destroy(g_gpu, g_gather_scratch);
@@ -10284,20 +8953,17 @@ void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int hei
     __atomic_store_n(&g_res_scale, res_scale, __ATOMIC_RELAXED);
     g_back_buffer = gpu_render_target_create(g_gpu, width * g_res_scale, height * g_res_scale,
                                              k_gpu_format_b8g8r8a8_unorm, 0);
-    if (g_window && !g_window_closed && !g_window_explicit_res &&
-        port_window_system() == PORT_WINDOW_SYSTEM_WAYLAND)
-        create_swapchain();
     pass_format_changed();
 }
 
-void PORT_MS_ABI port_vk_set_render_target(uint32_t index, const s_port_vk_surface *surface)
+void PORT_MS_ABI port_gpu_set_render_target(uint32_t index, const s_port_gpu_surface *surface)
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_set_render_target(index, surface); });
+            return record_sync([&] { port_gpu_set_render_target(index, surface); });
         const bool bound = surface != nullptr;
-        const auto copy = bound ? *surface : s_port_vk_surface{};
-        return record_post([=] { port_vk_set_render_target(index, bound ? &copy : nullptr); });
+        const auto copy = bound ? *surface : s_port_gpu_surface{};
+        return record_post([=] { port_gpu_set_render_target(index, bound ? &copy : nullptr); });
     }
     if (g_started <= 0 || index >= 4)
         return;
@@ -10309,10 +8975,10 @@ void PORT_MS_ABI port_vk_set_render_target(uint32_t index, const s_port_vk_surfa
     }
 }
 
-void PORT_MS_ABI port_vk_release_surface(const void *key)
+void PORT_MS_ABI port_gpu_release_surface(const void *key)
 {
     if (record_remote()) {
-        return record_sync([&] { port_vk_release_surface(key); });
+        return record_sync([&] { port_gpu_release_surface(key); });
     }
     if (g_started <= 0 || key == 0)
         return;
@@ -10371,10 +9037,10 @@ void PORT_MS_ABI port_vk_release_surface(const void *key)
     entry->pending_clear_flags = 0;
 }
 
-void PORT_MS_ABI port_vk_release_texture(const void *key)
+void PORT_MS_ABI port_gpu_release_texture(const void *key)
 {
     if (record_remote()) {
-        return record_sync([&] { port_vk_release_texture(key); });
+        return record_sync([&] { port_gpu_release_texture(key); });
     }
     if (g_started <= 0 || key == 0)
         return;
@@ -10419,23 +9085,33 @@ void PORT_MS_ABI port_vk_release_texture(const void *key)
 }
 
 #ifdef HALO3_64BIT
-void PORT_MS_ABI port_vk_shell_analyze_shader(const void *object, const uint32_t *code, uint32_t words, int host, int dynamic_loops)
+// Single-pass predicated tiling (the "shell"): opt-in on Metal (HALO3_SHELL_SINGLE_PASS=1), where it is not yet verified.
+static bool shell_enabled()
+{
+    static const bool enabled = [] {
+        const char *v = getenv("HALO3_SHELL_SINGLE_PASS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+void PORT_MS_ABI port_gpu_shell_analyze_shader(const void *object, const uint32_t *code, uint32_t words, int host, int dynamic_loops)
 {
     if (record_remote()) {
         return record_array(code, words, [=](const uint32_t *copy) {
-            port_vk_shell_analyze_shader(object, copy, words, host, dynamic_loops);
+            port_gpu_shell_analyze_shader(object, copy, words, host, dynamic_loops);
         });
     }
     s_shader_entry *entry = shader_entry_for_slot(object, 0);
     s_shader_pack_xenos ps;
-    if (g_vk && entry && shader_pack_get_xenos(g_primary_pack, entry->xenos, &ps))
+    if (shell_enabled() && entry && shader_pack_get_xenos(g_primary_pack, entry->xenos, &ps))
         entry->shell_coordinates = shell_pixel_coordinates(*entry, ps, code, words, host != 0, dynamic_loops != 0);
 }
 
-void PORT_MS_ABI port_vk_shell_trace(int single, unsigned draws, unsigned resolves, unsigned op, const void *pixel)
+void PORT_MS_ABI port_gpu_shell_trace(int single, unsigned draws, unsigned resolves, unsigned op, const void *pixel)
 {
     if (record_remote()) {
-        return record_dispatch([=] { port_vk_shell_trace(single, draws, resolves, op, pixel); });
+        return record_dispatch([=] { port_gpu_shell_trace(single, draws, resolves, op, pixel); });
     }
     static const bool enabled = getenv("HALO3_FRAME_STATS") || getenv("HALO3_GPU_PASS_TRACE");
     if (!enabled) return;
@@ -10449,23 +9125,23 @@ void PORT_MS_ABI port_vk_shell_trace(int single, unsigned draws, unsigned resolv
     port_write_error(line);
 }
 
-int PORT_MS_ABI port_vk_shell_available()
+int PORT_MS_ABI port_gpu_shell_available()
 {
     if (record_remote()) {
-        return record_read([&] { return port_vk_shell_available(); });
+        return record_read([&] { return port_gpu_shell_available(); });
     }
-    return g_vk && g_xenos && !g_active_query && !g_export.base && g_present_resolve < 0;
+    return shell_enabled() && g_xenos && !g_active_query && !g_export.base && g_present_resolve < 0;
 }
 
 // A shadow projection uses normalized point samples at (abs(VPOS) + c108 + 0.5) / frame size
 // for depth and normals. Its filtered shadow-map samples have independent caster coordinates.
-int PORT_MS_ABI port_vk_shell_draw(const void *vertex, const void *pixel, uint32_t scene_samples,
+int PORT_MS_ABI port_gpu_shell_draw(const void *vertex, const void *pixel, uint32_t scene_samples,
                                    uint32_t forbidden_samples, uint32_t point_samples, int origin,
                                    int local_view, const float *screen_texel, uint32_t width, uint32_t height,
                                    const uint32_t *loops, int first_band)
 {
     if (record_remote()) {
-        return record_read([&] { return port_vk_shell_draw(vertex, pixel, scene_samples, forbidden_samples, point_samples, origin, local_view, screen_texel, width, height, loops, first_band); });
+        return record_read([&] { return port_gpu_shell_draw(vertex, pixel, scene_samples, forbidden_samples, point_samples, origin, local_view, screen_texel, width, height, loops, first_band); });
     }
     s_shader_entry *v = shader_entry(vertex), *p = shader_entry(pixel);
     s_shader_pack_xenos vs, ps;
@@ -10527,10 +9203,10 @@ int PORT_MS_ABI port_vk_shell_draw(const void *vertex, const void *pixel, uint32
 }
 
 // Prepare every allocation before switching any attachment. An allocation failure can still replay the strips.
-int PORT_MS_ABI port_vk_shell_begin(const s_port_vk_surface *surfaces, uint32_t count, uint32_t frame_height)
+int PORT_MS_ABI port_gpu_shell_begin(const s_port_gpu_surface *surfaces, uint32_t count, uint32_t frame_height)
 {
     if (record_remote()) {
-        return record_result([&] { return port_vk_shell_begin(surfaces, count, frame_height); });
+        return record_result([&] { return port_gpu_shell_begin(surfaces, count, frame_height); });
     }
     // A redefined header can retire its old image and materialize pending resolves in target_for.
     // Leave all of that to normal replay if any header changed since its last bind.
@@ -10604,11 +9280,11 @@ int PORT_MS_ABI port_vk_shell_begin(const s_port_vk_surface *surfaces, uint32_t 
     return 1;
 }
 
-void PORT_MS_ABI port_vk_shell_apply_begin_clear(const s_port_vk_surface *surfaces, uint32_t count)
+void PORT_MS_ABI port_gpu_shell_apply_begin_clear(const s_port_gpu_surface *surfaces, uint32_t count)
 {
     if (record_remote()) {
-        return record_array(surfaces, count, [=](const s_port_vk_surface *copy) {
-            port_vk_shell_apply_begin_clear(copy, count);
+        return record_array(surfaces, count, [=](const s_port_gpu_surface *copy) {
+            port_gpu_shell_apply_begin_clear(copy, count);
         });
     }
     // The begin bindings can still be the guest's ordinary (configuration 0) headers. Apply each
@@ -10626,11 +9302,11 @@ void PORT_MS_ABI port_vk_shell_apply_begin_clear(const s_port_vk_surface *surfac
     }
 }
 
-void PORT_MS_ABI port_vk_shell_end(const s_port_vk_surface *surfaces, uint32_t count, uint32_t last_y, const void *setup_color)
+void PORT_MS_ABI port_gpu_shell_end(const s_port_gpu_surface *surfaces, uint32_t count, uint32_t last_y, const void *setup_color)
 {
     if (record_remote()) {
-        return record_array(surfaces, count, [=](const s_port_vk_surface *copy) {
-            port_vk_shell_end(copy, count, last_y, setup_color);
+        return record_array(surfaces, count, [=](const s_port_gpu_surface *copy) {
+            port_gpu_shell_end(copy, count, last_y, setup_color);
         });
     }
     end_pass();
@@ -10659,14 +9335,14 @@ void PORT_MS_ABI port_vk_shell_end(const s_port_vk_surface *surfaces, uint32_t c
 }
 #endif
 
-void PORT_MS_ABI port_vk_set_depth_stencil(const s_port_vk_surface *surface)
+void PORT_MS_ABI port_gpu_set_depth_stencil(const s_port_gpu_surface *surface)
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_set_depth_stencil(surface); });
+            return record_sync([&] { port_gpu_set_depth_stencil(surface); });
         const bool bound = surface != nullptr;
-        const auto copy = bound ? *surface : s_port_vk_surface{};
-        return record_post([=] { port_vk_set_depth_stencil(bound ? &copy : nullptr); });
+        const auto copy = bound ? *surface : s_port_gpu_surface{};
+        return record_post([=] { port_gpu_set_depth_stencil(bound ? &copy : nullptr); });
     }
     if (g_started <= 0)
         return;
@@ -10693,13 +9369,13 @@ void queue_placed(const void *base, uint32_t size, uint32_t streamed)
     placed_unlock();
 }
 
-void PORT_MS_ABI port_vk_memory_placed(const void *base, uint32_t size)
+void PORT_MS_ABI port_gpu_memory_placed(const void *base, uint32_t size)
 {
     if (record_remote()) {
         resource_touch_changed();
         record_drop_export_hints();
         return record_dispatch([=] {
-            port_vk_memory_placed(base, size);
+            port_gpu_memory_placed(base, size);
             record_finish_export_invalidation();
         });
     }
@@ -10709,7 +9385,7 @@ void PORT_MS_ABI port_vk_memory_placed(const void *base, uint32_t size)
     resource_touch_changed(); // the render thread drops the exports it replaces at its next draw
 }
 
-int PORT_MS_ABI port_vk_buffer_lock(const void *base, uint32_t size, int read_only)
+int PORT_MS_ABI port_gpu_buffer_lock(const void *base, uint32_t size, int read_only)
 {
     if (record_remote()) {
         s_record_client client;
@@ -10719,7 +9395,7 @@ int PORT_MS_ABI port_vk_buffer_lock(const void *base, uint32_t size, int read_on
             return 0;
         }
         record_drop_export_hints();
-        const int changed = record_result([&] { return port_vk_buffer_lock(base, size, read_only); });
+        const int changed = record_result([&] { return port_gpu_buffer_lock(base, size, read_only); });
         record_finish_export_invalidation();
         return changed;
     }
@@ -10732,7 +9408,7 @@ int PORT_MS_ABI port_vk_buffer_lock(const void *base, uint32_t size, int read_on
     return xe_buffer_lock(base, size, read_only != 0) ? 1 : 0;
 }
 
-int PORT_MS_ABI port_vk_buffer_was_mapped(const void *key, const void *base)
+int PORT_MS_ABI port_gpu_buffer_was_mapped(const void *key, const void *base)
 {
     if (!record_remote()) return 0;
     const uint64_t hash = mix64(key_of(key));
@@ -10743,7 +9419,7 @@ int PORT_MS_ABI port_vk_buffer_was_mapped(const void *key, const void *base)
     return map_find(&g_record_written_buffers, key_of(key), &mapped) && mapped == key_of(base);
 }
 
-void PORT_MS_ABI port_vk_buffer_written(const void *key, const void *base)
+void PORT_MS_ABI port_gpu_buffer_written(const void *key, const void *base)
 {
     if (record_remote()) {
         s_record_resource_guard guard;
@@ -10753,13 +9429,13 @@ void PORT_MS_ABI port_vk_buffer_written(const void *key, const void *base)
         __atomic_store_n(&word, __atomic_load_n(&word, __ATOMIC_RELAXED) | (1ull << (hash & 63)), __ATOMIC_RELEASE);
         resource_touch_changed();
     }
-    port_vk_resource_touched(key);
+    port_gpu_resource_touched(key);
 }
 
-void PORT_MS_ABI port_vk_resource_touched(const void *key)
+void PORT_MS_ABI port_gpu_resource_touched(const void *key)
 {
     if (record_remote()) {
-        return record_dispatch([=] { port_vk_resource_touched(key); });
+        return record_dispatch([=] { port_gpu_resource_touched(key); });
     }
     if (g_started <= 0 || key == 0)
         return;
@@ -10793,7 +9469,7 @@ void PORT_MS_ABI port_vk_resource_touched(const void *key)
 static void texture_written(const void *texture_header, const s_port_d3d_texture_source &source)
 {
     if (g_started <= 0 || !texture_header) return;
-    port_vk_resource_touched(texture_header);
+    port_gpu_resource_touched(texture_header);
     s_memory_records_lock lock;
     if (source.base != 0)
         map_set(&g_host_order_memory, key_of(source.base), 1);
@@ -10801,7 +9477,7 @@ static void texture_written(const void *texture_header, const s_port_d3d_texture
         map_set(&g_host_order_memory, key_of(source.mip), 1);
 }
 
-void PORT_MS_ABI port_vk_texture_written(const void *texture_header)
+void PORT_MS_ABI port_gpu_texture_written(const void *texture_header)
 {
     s_port_d3d_texture_source source = {};
     if (texture_header) port_d3d_texture_get_source(texture_header, &source);
@@ -10810,10 +9486,10 @@ void PORT_MS_ABI port_vk_texture_written(const void *texture_header)
     texture_written(texture_header, source);
 }
 
-void PORT_MS_ABI port_vk_texels_written(const void *base, uint32_t size)
+void PORT_MS_ABI port_gpu_texels_written(const void *base, uint32_t size)
 {
     if (record_remote()) {
-        return record_dispatch([=] { port_vk_texels_written(base, size); });
+        return record_dispatch([=] { port_gpu_texels_written(base, size); });
     }
     if (g_started <= 0 || base == 0 || size == 0)
         return;
@@ -10842,13 +9518,13 @@ void PORT_MS_ABI port_vk_texels_written(const void *base, uint32_t size)
 // is "no record" for both (an open-addressing key is never removed). A few dozen records, a few pages a second. The
 // device copies of memory exports over the range stop holding it too (the render thread drops them at its next draw,
 // xe_apply_placements): the page is new data, wherever its buffers' headers are placed next.
-void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
+void PORT_MS_ABI port_gpu_memory_streamed(const void *base, uint32_t size)
 {
     if (record_remote()) {
         resource_touch_changed();
         record_drop_export_hints();
         return record_dispatch([=] {
-            port_vk_memory_streamed(base, size);
+            port_gpu_memory_streamed(base, size);
             record_finish_export_invalidation();
         });
     }
@@ -10869,7 +9545,7 @@ void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
             }
 }
 
-// ---- device-loss diagnostics (HALO3_VULKAN_CHECKPOINTS, gpu_cmd_checkpoint) ----
+// ---- device-loss diagnostics (gpu_cmd_checkpoint) ----
 
 // The recent draws, by serial: a checkpoint before each draw carries its serial, and a lost device's last
 // checkpoints are described from here.
@@ -10965,7 +9641,7 @@ void checkpoint_draw(s_draw_geometry draw, const s_shader_entry *vs, const s_sha
 
 // D3DPT_RECTLIST: every three vertices are three corners of a screen-aligned rectangle, and the Xenos makes the
 // fourth by mirroring the right-angle corner across the diagonal, the longest of the three edges (xenia's
-// kRectangleList geometry shader, src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc). The renderer has no geometry
+// kRectangleList geometry shader). The renderer has no geometry
 // stage, so the fourth vertex is made from the vertex data instead: every attribute extrapolated as
 // a + b - corner, and the rectangle drawn as a quad (corner, a, fourth, b). That is what the hardware draws when the
 // vertex shader is affine in its inputs with a constant w, which is what rectangles are drawn with (screen quads:
@@ -11075,17 +9751,17 @@ uint32_t vertex_element_size(uint32_t type)
     }
 }
 
-// The draws of one decorator group (port_vk_draw, after its pipeline, streams and sets are bound): `count` vertices =
+// The draws of one decorator group (port_gpu_draw, after its pipeline, streams and sets are bound): `count` vertices =
 // index_count (VS c242.x) per instance. Each instance record (stream 1, 16 bytes: USHORT4 position, BYTE4N quaternion,
 // D3DCOLOR) names its mesh variant in position.w's high byte; variant t is stream 0's vertices t * index_count ..
-// (t + 1) * index_count - 1 (unindexed). One instanced vkCmdDraw per run of equal variant: firstVertex selects the
+// (t + 1) * index_count - 1 (unindexed). One instanced draw per run of equal variant: firstVertex selects the
 // variant, firstInstance the run's records.
 static void draw_decorator_instances(s_draw_geometry draw, uint32_t start, uint32_t count)
 {
     const float per_instance_float = g_shadows.vertex_float != 0 ? g_shadows.vertex_float[242 * 4] : 0.0f;
     const uint32_t per_instance = per_instance_float >= 1.0f ? (uint32_t)per_instance_float : 0u;
-    const s_port_vk_stream &mesh = draw.stream(0);
-    const s_port_vk_stream &records = draw.stream(1);
+    const s_port_gpu_stream &mesh = draw.stream(0);
+    const s_port_gpu_stream &records = draw.stream(1);
     if (start != 0 || per_instance == 0 || count % per_instance != 0 || records.data == 0 || records.stride < 8 ||
         records.size <= records.offset || mesh.stride == 0 || mesh.size <= mesh.offset) {
         report(0x64656372u, "a decorator draw the device cannot split into instances (skipped)");
@@ -11138,12 +9814,12 @@ bool expand_rectangles(s_draw_geometry draw, const s_xenos_vertex_declaration *d
         return false;
     }
     // the converted corners of every stream, side by side in the scratch buffer
-    uint32_t scratch_offset[PORT_VK_MAX_STREAMS] = {};
+    uint32_t scratch_offset[PORT_GPU_MAX_STREAMS] = {};
     uint32_t total = 0;
-    for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS; s++) {
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS; s++) {
         if ((declaration->stream_mask & (1u << s)) == 0)
             continue;
-        const s_port_vk_stream &stream = draw.stream(s);
+        const s_port_gpu_stream &stream = draw.stream(s);
         if ((draw.stream_mask() & (1u << s)) == 0 || stream.data == 0 || stream.stride == 0 ||
             stream.size < stream.offset || (stream.size - stream.offset) / stream.stride < first + 3u * rects) {
             report(0x7374726du + s, "a draw whose vertex stream is not set or not readable (skipped)");
@@ -11155,10 +9831,10 @@ bool expand_rectangles(s_draw_geometry draw, const s_xenos_vertex_declaration *d
     uint8_t *scratch = rect_scratch(total ? total : 1u);
     if (scratch == 0)
         return false;
-    for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS; s++) {
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS; s++) {
         if ((declaration->stream_mask & (1u << s)) == 0)
             continue;
-        const s_port_vk_stream &stream = draw.stream(s);
+        const s_port_gpu_stream &stream = draw.stream(s);
         const uint8_t *source = vertex_bytes(stream, s, stream.offset + size_t(first) * stream.stride);
         xenos_vertex_convert_stream_ex(declaration, s, source, scratch + scratch_offset[s], 3u * rects, stream.stride,
                                        stream.big_endian, g_gpu && g_gpu->caps.vertex_snorm10_unpack ? 1u : 0u);
@@ -11185,7 +9861,7 @@ bool expand_rectangles(s_draw_geometry draw, const s_xenos_vertex_declaration *d
         corners[r] = 0;
         if (!float_position)
             continue;
-        const s_port_vk_stream &stream = draw.stream(position->stream);
+        const s_port_gpu_stream &stream = draw.stream(position->stream);
         float xy[3][2];
         for (uint32_t v = 0; v < 3; v++)
             memcpy(xy[v], scratch + scratch_offset[position->stream] + (3u * r + v) * stream.stride + position->offset, 8);
@@ -11197,7 +9873,7 @@ bool expand_rectangles(s_draw_geometry draw, const s_xenos_vertex_declaration *d
         corners[r] = edge[0] > edge[1] && edge[0] > edge[2] ? 0u : edge[1] > edge[2] ? 1u : 2u;
     }
     bool ok = true;
-    for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS && ok; s++) {
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS && ok; s++) {
         if ((declaration->stream_mask & (1u << s)) == 0)
             continue;
         const uint32_t stride = draw.stream(s).stride;
@@ -11238,7 +9914,7 @@ static void report_stream(s_draw_geometry draw, const s_shader_entry *vs, uint32
 {
     if (!first_report(0x7374726du ^ (key_of(draw->vertex_shader) * 31u + s)))
         return;
-    const s_port_vk_stream &stream = draw.stream(s);
+    const s_port_gpu_stream &stream = draw.stream(s);
     const char *why = (draw.stream_mask() & (1u << s)) == 0 ? "not set"
                       : stream.data == 0                    ? "no data"
                       : stream.stride == 0                  ? "stride 0"
@@ -11253,9 +9929,9 @@ static void report_stream(s_draw_geometry draw, const s_shader_entry *vs, uint32
     port_write_error("\n");
 }
 
-void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask, uint32_t primitive_type,
+void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mask, uint32_t primitive_type,
                               uint32_t start, uint32_t count, int base_vertex, uint32_t indexed,
-                              const s_port_vk_geometry *geometry)
+                              const s_port_gpu_geometry *geometry)
 {
     if (record_remote() && packet) {
         record_draw(packet, dirty_mask, { primitive_type, start, count, base_vertex, indexed, 0, 0, 0, false }, geometry);
@@ -11311,8 +9987,8 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
                 port_write_error(text);
             }
         }
-        for (uint32_t s = 0; s < PORT_VK_SAMPLER_COUNT; s++) {
-            const s_port_vk_sampler &slot = draw->samplers[s];
+        for (uint32_t s = 0; s < PORT_GPU_SAMPLER_COUNT; s++) {
+            const s_port_gpu_sampler &slot = draw->samplers[s];
             if (!slot.bound)
                 continue;
             const s_xenos_texture_desc &d = slot.texture.source.desc;
@@ -11358,7 +10034,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
             return;
         }
         // Halo 3's water: the factor pass and the triangle-list shading pass (water_draw; the tessellated pass comes through
-        // port_vk_draw_tessellated)
+        // port_gpu_draw_tessellated)
         if (__builtin_expect(vs->pack_info_cached && vs->pack_vertex_type == k_shader_pack_vertex_water, 0)) {
             s_shader_pack_shader_info vs_info = {};
             if (shader_pack_get_shader(g_pack, vs->shader_index, &vs_info) &&
@@ -11385,7 +10061,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
         } else if (bad != 0 && !bad->reported) {
             bad->reported = 1;
             device_log_text("a ");
-            port_write_error(bad->stage == PORT_VK_STAGE_VERTEX ? "vertex" : "pixel");
+            port_write_error(bad->stage == PORT_GPU_STAGE_VERTEX ? "vertex" : "pixel");
             char hash[64] = " shader whose microcode (hash ";
             size_t n = strlen(hash);
             for (int k = 0; k < 16; k++)
@@ -11418,22 +10094,11 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
         report(0x6e6f6463u, "a draw without a vertex declaration (skipped)");
         return;
     }
-    if (g_vk && !depth_only && !ps->source_color_outputs) {
-        s_xe_layout_lock lock;
-        const uint32_t outputs = gpu_fp_pack_color_outputs(g_vk, g_pack, ps_index);
-        ps->source_color_outputs = outputs ? outputs : 0xfu;
-    }
-    const uint32_t written = written_color_slots(draw->state, depth_only ? 0u : g_vk ? ps->source_color_outputs : 0xfu);
+    const uint32_t written = written_color_slots(draw->state, depth_only ? 0u : 0xfu);
     uint32_t slots = attached_color_slots(written);
     if (!begin_frame())
         return;
-    auto *overwrite = primitive_type == PORT_VK_PT_RECTLIST && !indexed && !start && count == 3
-        ? bloom_overwrite(draw, vs, ps, slots) : nullptr;
-    // The replacement is color-only. Prepare the pipeline, geometry and descriptors
-    // first so a skipped draw leaves the texture's authoritative snapshot intact.
-    if (overwrite)
-        end_pass();
-    else if (!ensure_pass(touches_depth(draw->state), slots, written, g_vk ? &slots : nullptr))
+    if (!ensure_pass(touches_depth(draw->state), slots, written))
         return;
     if (!vs->pack_info_cached)
         return;
@@ -11447,7 +10112,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     s_xenos_vertex_declaration instanced_declaration;
     const bool decorator = vs->pack_vertex_type == k_shader_pack_vertex_decorator;
     if (decorator) {
-        if (indexed || (primitive_type != PORT_VK_PT_TRIANGLESTRIP && primitive_type != PORT_VK_PT_TRIANGLELIST)) {
+        if (indexed || (primitive_type != PORT_GPU_PT_TRIANGLESTRIP && primitive_type != PORT_GPU_PT_TRIANGLELIST)) {
             report(0x64656331u ^ primitive_type, "a decorator draw that is not an auto-indexed strip or list (skipped)");
             return;
         }
@@ -11465,31 +10130,6 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
         declaration = &instanced_declaration;
         declaration_hash ^= 0x64656331u; // its own pipelines: the vertex input differs from the per-vertex layout
     }
-    // Without extended dynamic state (Vulkan 1.1), VkVertexInputBindingDescription::stride is
-    // baked statically into the pipeline instead of set per draw via vkCmdBindVertexBuffers2.
-    s_xenos_vertex_declaration static_stride_decl;
-    if (g_vk && !g_gpu->caps.extended_dynamic_state && declaration->stream_mask != 0) {
-        const uint32_t bound_streams = draw.stream_mask() & declaration->stream_mask;
-        bool stride_differs = false;
-        for (uint32_t m = bound_streams; m; m &= m - 1u) {
-            const uint32_t s = (uint32_t)__builtin_ctz(m);
-            if (draw.stream(s).stride != declaration->stream_size[s]) {
-                stride_differs = true;
-                break;
-            }
-        }
-        if (stride_differs) {
-            static_stride_decl = *declaration;
-            uint32_t stride_hash = 0x53747231u;
-            for (uint32_t m = bound_streams; m; m &= m - 1u) {
-                const uint32_t s = (uint32_t)__builtin_ctz(m);
-                static_stride_decl.stream_size[s] = draw.stream(s).stride;
-                stride_hash = mix32(stride_hash ^ (s << 24) ^ draw.stream(s).stride);
-            }
-            declaration = &static_stride_decl;
-            declaration_hash ^= stride_hash;
-        }
-    }
     // The DX11 GPU-effect render shaders split the Xbox's one vertex index into (SV_InstanceID, SV_VertexID): a quad
     // list becomes 4-vertex strips, one instance per quad (particle_render.hlsl: index = instance * 4 + corner +
     // particle_index_range.x; light_volume.fx: profile = instance; corner = vertex_id ^ ((vertex_id & 2) >> 1) undoes
@@ -11498,14 +10138,14 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     uint32_t instance_count = 1, first_instance = 0;
     g_index_range[0] = g_index_range[1] = 0;
     if (!indexed && shader_reads_instance(vs)) {
-        if (primitive_type == PORT_VK_PT_QUADLIST && start % 4u == 0 && count % 4u == 0) {
+        if (primitive_type == PORT_GPU_PT_QUADLIST && start % 4u == 0 && count % 4u == 0) {
             instance_count = count / 4u;
             first_instance = start / 4u;
             start = 0;
             count = 4;
-            primitive_type = PORT_VK_PT_TRIANGLESTRIP;
+            primitive_type = PORT_GPU_PT_TRIANGLESTRIP;
             g_index_range[1] = 4;
-        } else if (primitive_type == PORT_VK_PT_TRIANGLESTRIP && start % count == 0) {
+        } else if (primitive_type == PORT_GPU_PT_TRIANGLESTRIP && start % count == 0) {
             first_instance = start / count;
             start = 0;
             g_index_range[1] = count;
@@ -11520,17 +10160,17 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     bool quads = false, rects = false;
     switch (primitive_type) {
     case k_water_patch_primitive: topology = k_gpu_topology_patch_list; break;
-    case PORT_VK_PT_POINTLIST: topology = k_gpu_topology_point_list; break;
-    case PORT_VK_PT_LINELIST: topology = k_gpu_topology_line_list; break;
-    case PORT_VK_PT_LINESTRIP: topology = k_gpu_topology_line_strip; break;
-    case PORT_VK_PT_TRIANGLELIST: topology = k_gpu_topology_triangle_list; break;
-    case PORT_VK_PT_TRIANGLEFAN: topology = k_gpu_topology_triangle_fan; break;
-    case PORT_VK_PT_TRIANGLESTRIP: topology = k_gpu_topology_triangle_strip; break;
-    case PORT_VK_PT_QUADLIST:
+    case PORT_GPU_PT_POINTLIST: topology = k_gpu_topology_point_list; break;
+    case PORT_GPU_PT_LINELIST: topology = k_gpu_topology_line_list; break;
+    case PORT_GPU_PT_LINESTRIP: topology = k_gpu_topology_line_strip; break;
+    case PORT_GPU_PT_TRIANGLELIST: topology = k_gpu_topology_triangle_list; break;
+    case PORT_GPU_PT_TRIANGLEFAN: topology = k_gpu_topology_triangle_fan; break;
+    case PORT_GPU_PT_TRIANGLESTRIP: topology = k_gpu_topology_triangle_strip; break;
+    case PORT_GPU_PT_QUADLIST:
         topology = k_gpu_topology_triangle_list;
         quads = true;
         break;
-    case PORT_VK_PT_RECTLIST:
+    case PORT_GPU_PT_RECTLIST:
         if (indexed) {
             report(0x72656332u, "an indexed rectangle list (skipped)");
             return;
@@ -11545,7 +10185,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     const bool strip = topology == k_gpu_topology_triangle_strip || topology == k_gpu_topology_line_strip ||
                        topology == k_gpu_topology_triangle_fan;
     const bool restart = indexed && strip && draw->state.primitive_reset_enable;
-    // The low half carries the signed D3D tile origin. The v2 Vulkan pipeline
+    // The low half carries the signed D3D tile origin. A version 2 pack pipeline
     // uses the high half for the fixed-function RT0 alpha test.
     const uint32_t alpha_func = draw->state.alpha_func & 7u;
     const uint32_t alpha_control = !depth_only && draw->state.alpha_test_enable && alpha_func != 7u
@@ -11561,170 +10201,17 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
             report(key_of(draw->vertex_shader) ^ 0x75637031u,
                    "user clip planes on with a vertex shader that has no clip-plane cbuffer member (not clipped)");
     }
-    const auto &rs = draw->state;
-    const uint32_t res_scale = g_pass_depth && rs.slope_scale_depth_bias ? bound_res_scale() : 1u;
-    uint64_t fmt_sig = (uint64_t)(g_pass_depth != 0) | ((uint64_t)(g_pass_depth_format & 0xffu) << 8);
-    uint32_t bias_sig = 0;
-    for (uint32_t i = 0; i < 4; ++i) {
-        if ((slots & (1u << i)) && g_bound_color[i] != 0 && g_bound_color[i]->image != 0) {
-            const uint32_t f = g_bound_color[i]->host_format;
-            fmt_sig |= (uint64_t)(f & 0xffu) << (16u + i * 8u);
-            if (f != k_gpu_format_undefined)
-                bias_sig |= (uint32_t)(g_bound_color[i]->color_exp_bias & 0xff) << (i * 8u);
-        }
-    }
-    const bool dyn_blend = gpu_fp_dynamic_blend(g_vk);
-    const uint32_t blend_hash = dyn_blend ? 0u : ((rs.blend_control[0] * 374761393u) ^ (rs.color_write_enable[0] << 4));
-    const uint32_t cache_h = mix32(
-        vs->shader_index ^ (ps_index * 2654435761u) ^ declaration_hash ^ (topology << 8) ^ (slots << 16) ^
-        (uint32_t)(fmt_sig ^ (fmt_sig >> 32)) ^ (bias_sig * 2246822519u) ^
-        (fc0 * 3266489917u) ^ (fc1 * 668265263u) ^ blend_hash ^ (rs.fill_mode << 2));
-    const uint32_t cache_set = cache_h & 255u;
-    auto check_way = [&](const s_source_draw_cache &e, bool &out_exact) __attribute__((always_inline)) -> bool {
-        if (e.pack_serial != g_pack_serial || e.pipeline == 0 ||
-            e.vs_index != vs->shader_index || e.ps_index != ps_index || e.decl_hash != declaration_hash ||
-            e.topology != topology || e.restart != restart || e.slots != slots ||
-            e.fmt_sig != fmt_sig || e.bias_sig != bias_sig || e.fc0 != fc0 || e.fc1 != fc1)
-            return false;
-        if (draw->state_gen != 0 && e.state_frame == g_source_frame && e.state_gen == draw->state_gen && e.scale == res_scale) {
-            out_exact = true;
-            return true;
-        }
-        if (e.is_dynamic && e.fill_mode == rs.fill_mode &&
-            (dyn_blend ||
-             (e.blend_control[0] == rs.blend_control[0] && e.blend_control[1] == rs.blend_control[1] &&
-              e.blend_control[2] == rs.blend_control[2] && e.blend_control[3] == rs.blend_control[3] &&
-              e.color_write_enable[0] == rs.color_write_enable[0] && e.color_write_enable[1] == rs.color_write_enable[1] &&
-              e.color_write_enable[2] == rs.color_write_enable[2] && e.color_write_enable[3] == rs.color_write_enable[3]))) {
-            out_exact = false;
-            return true;
-        }
-        return false;
-    };
-    uint32_t hit_way = 2u;
-    bool exact_hit = false;
-    if (g_vk) {
-        if (check_way(g_src_draw_cache[cache_set][0], exact_hit)) hit_way = 0u;
-        else if (check_way(g_src_draw_cache[cache_set][1], exact_hit)) hit_way = 1u;
-    }
-    const uint32_t way = hit_way < 2u ? hit_way : (uint32_t)(g_src_draw_lru[cache_set] & 1u);
-    auto &dc = g_src_draw_cache[cache_set][way];
-    s_gpu_pipeline *pipeline = 0;
-    const s_gpu_fp_dynamic_state *dyn_ptr = 0;
-    uint32_t used_streams = 0;
-    uint32_t stage_mask = UINT32_MAX;
-    gpu_bind_group stage_sets[2] = { GPU_NULL_HANDLE, GPU_NULL_HANDLE };
-    uint32_t draw_view_epoch = 0u;
-    bool have_stage_sets = false;
-    const bool static_hit = hit_way < 2u && !exact_hit;
-    if (hit_way < 2u) {
-        g_src_draw_lru[cache_set] = (uint8_t)(way ^ 1u);
-        if (static_hit) {
-            const bool dyn_same = dc.scale == res_scale && dc.cull_mode == rs.cull_mode &&
-                dc.z_enable == rs.z_enable && dc.z_write_enable == rs.z_write_enable &&
-                dc.z_func == rs.z_func && dc.depth_bias == rs.depth_bias &&
-                dc.slope_scale_depth_bias == rs.slope_scale_depth_bias &&
-                dc.stencil_enable == rs.stencil_enable && !rs.stencil_enable &&
-                dc.blend_factor == rs.blend_factor &&
-                (!dyn_blend ||
-                 (dc.blend_control[0] == rs.blend_control[0] && dc.blend_control[1] == rs.blend_control[1] &&
-                  dc.blend_control[2] == rs.blend_control[2] && dc.blend_control[3] == rs.blend_control[3] &&
-                  dc.color_write_enable[0] == rs.color_write_enable[0] && dc.color_write_enable[1] == rs.color_write_enable[1] &&
-                  dc.color_write_enable[2] == rs.color_write_enable[2] && dc.color_write_enable[3] == rs.color_write_enable[3]));
-            if (!dyn_same) {
-                s_gpu_graphics_state tmp_state;
-                tmp_state.stencil_format = dc.stencil_format;
-                build_blend_state(rs, slots, tmp_state);
-                build_raster_depth_state(rs, res_scale, tmp_state);
-                gpu_fp_translate_dynamic_state(&tmp_state, &dc.dynamic);
-                dc.scale = res_scale;
-                dc.cull_mode = rs.cull_mode;
-                dc.z_enable = rs.z_enable;
-                dc.z_write_enable = rs.z_write_enable;
-                dc.z_func = rs.z_func;
-                dc.depth_bias = rs.depth_bias;
-                dc.slope_scale_depth_bias = rs.slope_scale_depth_bias;
-                dc.stencil_enable = rs.stencil_enable;
-                dc.blend_factor = rs.blend_factor;
-                if (dyn_blend) {
-                    memcpy(dc.blend_control, rs.blend_control, sizeof(dc.blend_control));
-                    memcpy(dc.color_write_enable, rs.color_write_enable, sizeof(dc.color_write_enable));
-                }
-            }
-            dc.state_frame = g_source_frame;
-            dc.state_gen = draw->state_gen;
-        }
-        pipeline = dc.pipeline;
-        dyn_ptr = &dc.dynamic;
-        used_streams = dc.used_streams;
-        stage_mask = dc.stage_mask;
-        if (gpu_fp_reserve_source_tables_masked(g_vk, stage_mask, stage_sets, &draw_view_epoch)) {
-            have_stage_sets = true;
-        } else {
-            report(0x73726374u, "source descriptor table pool exhausted (falling back to reflected pipeline)");
-            s_gpu_graphics_state fallback_state;
-            build_state(draw->state, topology, restart, slots, &fallback_state);
-            fallback_state.fragcoord_offset[0] = fc0;
-            fallback_state.fragcoord_offset[1] = fc1;
-            pipeline = pipeline_for(vs->shader_index, ps_index, declaration, declaration_hash, fallback_state, true);
-            used_streams = pipeline ? gpu_pipeline_vertex_streams(g_gpu, pipeline) : 0;
-            stage_mask = UINT32_MAX;
-        }
-    } else {
-        s_gpu_graphics_state state;
-        build_state(draw->state, topology, restart, slots, &state);
-        state.fragcoord_offset[0] = fc0;
-        state.fragcoord_offset[1] = fc1;
-        pipeline = pipeline_for(vs->shader_index, ps_index, declaration, declaration_hash, state);
-        if (pipeline && g_vk && !gpu_fp_reserve_source_tables(g_vk, pipeline)) {
-            report(0x73726374u, "source descriptor table pool exhausted (falling back to reflected pipeline)");
-            pipeline = pipeline_for(vs->shader_index, ps_index, declaration, declaration_hash, state, true);
-        }
-        if (pipeline != 0) {
-            used_streams = gpu_pipeline_vertex_streams(g_gpu, pipeline);
-            if (g_vk) {
-                stage_mask = gpu_fp_pipeline_source_indexed_mask(g_vk, pipeline);
-                gpu_fp_translate_dynamic_state(&state, &dc.dynamic);
-                dyn_ptr = &dc.dynamic;
-                dc.pack_serial = g_pack_serial;
-                dc.fmt_sig = fmt_sig;
-                dc.bias_sig = bias_sig;
-                dc.stencil_format = state.stencil_format;
-                dc.state_frame = g_source_frame;
-                dc.vs_index = vs->shader_index;
-                dc.ps_index = ps_index;
-                dc.decl_hash = declaration_hash;
-                dc.topology = topology;
-                dc.restart = restart;
-                dc.slots = slots;
-                dc.state_gen = draw->state_gen;
-                dc.scale = res_scale;
-                dc.fc0 = fc0;
-                dc.fc1 = fc1;
-                dc.fill_mode = rs.fill_mode;
-                dc.blend_factor = rs.blend_factor;
-                memcpy(dc.blend_control, rs.blend_control, sizeof(dc.blend_control));
-                memcpy(dc.color_write_enable, rs.color_write_enable, sizeof(dc.color_write_enable));
-                dc.cull_mode = rs.cull_mode;
-                dc.z_enable = rs.z_enable;
-                dc.z_write_enable = rs.z_write_enable;
-                dc.z_func = rs.z_func;
-                dc.depth_bias = rs.depth_bias;
-                dc.slope_scale_depth_bias = rs.slope_scale_depth_bias;
-                dc.stencil_enable = rs.stencil_enable;
-                dc.is_dynamic = gpu_fp_pipeline_is_dynamic(pipeline);
-                dc.pipeline = pipeline;
-                dc.used_streams = used_streams;
-                dc.stage_mask = stage_mask;
-                g_src_draw_lru[cache_set] = (uint8_t)(way ^ 1u);
-            }
-        }
-    }
+    s_gpu_graphics_state state;
+    build_state(draw->state, topology, restart, slots, &state);
+    state.fragcoord_offset[0] = fc0;
+    state.fragcoord_offset[1] = fc1;
+    s_gpu_pipeline *pipeline = pipeline_for(vs->shader_index, ps_index, declaration, declaration_hash, state);
     if (pipeline == 0)
         return;
+    const uint32_t used_streams = gpu_pipeline_vertex_streams(g_gpu, pipeline);
 
     // vertex streams (a rectangle list's expanded to four vertices a rectangle, drawn as quads from vertex 0)
-    s_data_binding streams[PORT_VK_MAX_STREAMS];
+    s_data_binding streams[PORT_GPU_MAX_STREAMS];
     if (rects) {
         if (count < 3u || !expand_rectangles(draw, declaration, start, count / 3u, streams))
             return;
@@ -11749,7 +10236,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
         range.first = start;
         range.end = start + count;
     }
-    const uint32_t draw_touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+    const uint32_t draw_touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
     if (!rects) {
         for (uint32_t m = used_streams; m; m &= m - 1u) {
             const uint32_t s = (uint32_t)__builtin_ctz(m);
@@ -11780,26 +10267,13 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     }
 
     gpu_bind_group vs_set = GPU_NULL_HANDLE, ps_set = GPU_NULL_HANDLE;
-    uint32_t indices[k_source_vertex_indices + k_source_pixel_indices] = {};
-    uint32_t vs_count = 0, ps_count = 0;
-    if (!have_stage_sets && g_vk)
-        draw_view_epoch = gpu_fp_source_stage_sets(g_vk, stage_sets);
-    const uint32_t draw_resolve_epoch = __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE);
-    if (!write_stage_set(draw, pipeline, PORT_VK_STAGE_VERTEX, vs, &vs_set, indices, &vs_count,
-                         stage_mask, stage_sets[0], draw_view_epoch, draw_touch_epoch, draw_resolve_epoch))
+    if (!write_stage_set(draw, pipeline, PORT_GPU_STAGE_VERTEX, vs, &vs_set))
         return;
-    if (!depth_only) {
-        const uint32_t ps_view_epoch = (__builtin_expect(vs->stage_sampler_mask != 0, 0) && g_vk) ? gpu_fp_view_epoch(g_vk) : draw_view_epoch;
-        const uint32_t ps_resolve_epoch = __builtin_expect(vs->stage_sampler_mask != 0, 0) ? __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE) : draw_resolve_epoch;
-        if (!write_stage_set(draw, pipeline, PORT_VK_STAGE_PIXEL, ps, &ps_set,
-                             indices + k_source_vertex_indices, &ps_count,
-                             stage_mask, stage_sets[1], ps_view_epoch, draw_touch_epoch, ps_resolve_epoch))
-            return;
-    }
+    if (!depth_only && !write_stage_set(draw, pipeline, PORT_GPU_STAGE_PIXEL, ps, &ps_set))
+        return;
     // a texture read through the other color space is converted by a compute pass (resolved_view), which ends the
     // rendering: begin it again on the same targets
-    if ((overwrite || !(g_vk ? gpu_fp_is_rendering(g_vk) : gpu_rendering(g_gpu, 0, 0))) &&
-        !ensure_pass(touches_depth(draw->state), slots, written, nullptr, overwrite))
+    if (!gpu_rendering(g_gpu, 0, 0) && !ensure_pass(touches_depth(draw->state), slots, written))
         return;
     // after the conversions above may have begun the rendering again (logical_written): a depth restore names the
     // targets' content as this draw leaves it
@@ -11807,44 +10281,14 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
         note_depth_restore(draw.packet);
 
     checkpoint_draw(draw, vs, ps, primitive_type, start, count, indexed);
-    if (g_vk) {
-        gpu_fp_bind_pipeline_dyn(g_vk, pipeline, dyn_ptr);
-        if (vs_count || ps_count)
-            gpu_fp_push_source_indices_split(g_vk, pipeline, indices, vs_count, ps_count);
-        if (vs_set != GPU_NULL_HANDLE && ps_set != GPU_NULL_HANDLE) {
-            gpu_fp_bind_group_pair(g_vk, pipeline, vs_set, 0, 0, ps_set);
-        } else if (vs_set != GPU_NULL_HANDLE) {
-            gpu_fp_bind_group(g_vk, pipeline, 0, vs_set, 0, 0);
-        } else if (ps_set != GPU_NULL_HANDLE) {
-            gpu_fp_bind_group(g_vk, pipeline, 1, ps_set, 0, 0);
-        }
-        if (used_streams) {
-            if ((used_streams & (used_streams - 1u)) == 0) {
-                const uint32_t s = (uint32_t)__builtin_ctz(used_streams);
-                gpu_fp_bind_vertex_buffer(g_vk, s, streams[s].buffer, streams[s].offset, draw.stream(s).stride);
-            } else {
-                s_gpu_buffer *vb_bufs[PORT_VK_MAX_STREAMS];
-                uint64_t vb_offs[PORT_VK_MAX_STREAMS];
-                uint32_t vb_strs[PORT_VK_MAX_STREAMS];
-                for (uint32_t m = used_streams; m; m &= m - 1u) {
-                    const uint32_t s = (uint32_t)__builtin_ctz(m);
-                    vb_bufs[s] = streams[s].buffer;
-                    vb_offs[s] = streams[s].offset;
-                    vb_strs[s] = draw.stream(s).stride;
-                }
-                gpu_fp_bind_vertex_buffers(g_vk, used_streams, vb_bufs, vb_offs, vb_strs);
-            }
-        }
-    } else {
-        gpu_cmd_bind_pipeline(g_gpu, pipeline);
-        if (vs_set != GPU_NULL_HANDLE)
-            gpu_cmd_bind_group(g_gpu, pipeline, 0, vs_set);
-        if (ps_set != GPU_NULL_HANDLE)
-            gpu_cmd_bind_group(g_gpu, pipeline, 1, ps_set);
-        for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS; s++)
-            if ((used_streams & (1u << s)) != 0)
-                gpu_cmd_bind_vertex_buffer(g_gpu, s, streams[s].buffer, streams[s].offset, draw.stream(s).stride);
-    }
+    gpu_cmd_bind_pipeline(g_gpu, pipeline);
+    if (vs_set != GPU_NULL_HANDLE)
+        gpu_cmd_bind_group(g_gpu, pipeline, 0, vs_set);
+    if (ps_set != GPU_NULL_HANDLE)
+        gpu_cmd_bind_group(g_gpu, pipeline, 1, ps_set);
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS; s++)
+        if ((used_streams & (1u << s)) != 0)
+            gpu_cmd_bind_vertex_buffer(g_gpu, s, streams[s].buffer, streams[s].offset, draw.stream(s).stride);
     set_viewport_scissor(draw.packet);
     if (decorator) {
         draw_decorator_instances(draw, start, count);
@@ -11853,43 +10297,39 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     } else {
         record_draw(count, instance_count, start, first_instance);
     }
-    if (overwrite) {
-        unlink_color_snapshot(overwrite);
-        logical_written(overwrite);
-    }
     if (g_export.texture) {
         end_pass();
         gpu_cmd_memory_barrier(g_gpu);
     }
 }
 
-void PORT_MS_ABI port_vk_clear(uint32_t flags, const float color[4], float z, uint32_t stencil, const int *rects,
+void PORT_MS_ABI port_gpu_clear(uint32_t flags, const float color[4], float z, uint32_t stencil, const int *rects,
                    uint32_t rect_count)
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_clear(flags, color, z, stencil, rects, rect_count); });
+            return record_sync([&] { port_gpu_clear(flags, color, z, stencil, rects, rect_count); });
         const auto rgba = record_quad(color);
         const int *copy = nullptr;
         if (rects && rect_count) {
             if (rect_count > k_record_slab_size / (4 * sizeof(int)))
-                return record_sync([&] { port_vk_clear(flags, color, z, stencil, rects, rect_count); });
+                return record_sync([&] { port_gpu_clear(flags, color, z, stencil, rects, rect_count); });
             const size_t n = rect_count * 4 * sizeof(int);
             copy = (const int *)memcpy(record_reserve(n), rects, n);
         }
-        return record_post([=] { port_vk_clear(flags, rgba.get(), z, stencil, copy, rect_count); });
+        return record_post([=] { port_gpu_clear(flags, rgba.get(), z, stencil, copy, rect_count); });
     }
     if (g_started <= 0)
         return;
     // the targets cleared: one bound to two slots is attached at the lower cleared one (attached_color_slots)
-    const uint32_t slots = attached_color_slots(flags & PORT_VK_CLEAR_TARGETS);
-    const bool touches = (flags & (PORT_VK_CLEAR_ZBUFFER | PORT_VK_CLEAR_STENCIL)) != 0;
+    const uint32_t slots = attached_color_slots(flags & PORT_GPU_CLEAR_TARGETS);
+    const bool touches = (flags & (PORT_GPU_CLEAR_ZBUFFER | PORT_GPU_CLEAR_STENCIL)) != 0;
     if (!begin_frame())
         return;
     // When clearing a full target (all channels for color, or both Z and stencil for depth), discard its prior shared
     // logical-target contents BEFORE ensure_pass() so logical_sync_owner / logical_apply_clear do not copy or reinterpret
     // pixels that the clear is about to overwrite 100%. When not inside a render pass, full-target clears are deferred
-    // into pending_clear_flags and folded into VK_ATTACHMENT_LOAD_OP_CLEAR when ensure_pass() opens for a draw (avoiding
+    // into pending_clear_flags and folded into the pass's clear load action when ensure_pass() opens for a draw (avoiding
     // 0-draw clear-only render passes and preventing eager logical_sync on uncleared sibling targets like rt1 before a
     // back-to-back TARGET1 clear).
     {
@@ -11914,9 +10354,9 @@ void PORT_MS_ABI port_vk_clear(uint32_t flags, const float color[4], float z, ui
             return rect_count == 1 && rects[0] <= 0 && rects[1] <= 0 &&
                    rects[2] >= (int)t->width && rects[3] >= (int)t->height;
         };
-        const uint32_t clear_color_slots = flags & PORT_VK_CLEAR_TARGETS & slots;
-        const bool clear_z = (flags & PORT_VK_CLEAR_ZBUFFER) != 0;
-        const bool clear_s = (flags & PORT_VK_CLEAR_STENCIL) != 0;
+        const uint32_t clear_color_slots = flags & PORT_GPU_CLEAR_TARGETS & slots;
+        const bool clear_z = (flags & PORT_GPU_CLEAR_ZBUFFER) != 0;
+        const bool clear_s = (flags & PORT_GPU_CLEAR_STENCIL) != 0;
         const bool rendering = gpu_rendering(g_gpu, 0, 0);
         bool pass_matches = rendering;
         if (pass_matches) {
@@ -12017,12 +10457,12 @@ void PORT_MS_ABI port_vk_clear(uint32_t flags, const float color[4], float z, ui
     // D3DCLEAR_TARGETn clears render target n only (the lighting pass clears its HDR target, TARGET1, and keeps what
     // the albedo pass left in the LDR target)
     s_gpu_clear clear = {};
-    if ((flags & PORT_VK_CLEAR_TARGETS) != 0)
+    if ((flags & PORT_GPU_CLEAR_TARGETS) != 0)
         clear.flags |= k_gpu_clear_color;
-    clear.color_mask = flags & PORT_VK_CLEAR_TARGETS & slots;
-    if ((flags & PORT_VK_CLEAR_ZBUFFER) != 0)
+    clear.color_mask = flags & PORT_GPU_CLEAR_TARGETS & slots;
+    if ((flags & PORT_GPU_CLEAR_ZBUFFER) != 0)
         clear.flags |= k_gpu_clear_depth;
-    if ((flags & PORT_VK_CLEAR_STENCIL) != 0)
+    if ((flags & PORT_GPU_CLEAR_STENCIL) != 0)
         clear.flags |= k_gpu_clear_stencil;
     if (color != 0)
         memcpy(clear.color, color, sizeof(clear.color));
@@ -12043,15 +10483,15 @@ void PORT_MS_ABI port_vk_clear(uint32_t flags, const float color[4], float z, ui
     gpu_cmd_clear_attachments(g_gpu, &clear, rects, rect_count);
 }
 
-void PORT_MS_ABI port_vk_clear_logical_targets(uint32_t flags, const float color[4], float z, uint32_t stencil,
+void PORT_MS_ABI port_gpu_clear_logical_targets(uint32_t flags, const float color[4], float z, uint32_t stencil,
                                                const int rect[4])
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_clear_logical_targets(flags, color, z, stencil, rect); });
+            return record_sync([&] { port_gpu_clear_logical_targets(flags, color, z, stencil, rect); });
         const auto rgba = record_quad(color);
         const auto area = record_quad(rect);
-        return record_post([=] { port_vk_clear_logical_targets(flags, rgba.get(), z, stencil, area.get()); });
+        return record_post([=] { port_gpu_clear_logical_targets(flags, rgba.get(), z, stencil, area.get()); });
     }
     if (g_started <= 0 || !begin_frame())
         return;
@@ -12064,9 +10504,9 @@ void PORT_MS_ABI port_vk_clear_logical_targets(uint32_t flags, const float color
         if (!depth && (flags & (1u << t)) != 0)
             clear.flags |= k_gpu_clear_color;
         clear.color_mask = 1u; // logical_apply_clear renders into the one surface
-        if (depth && (flags & PORT_VK_CLEAR_ZBUFFER) != 0)
+        if (depth && (flags & PORT_GPU_CLEAR_ZBUFFER) != 0)
             clear.flags |= k_gpu_clear_depth;
-        if (depth && (flags & PORT_VK_CLEAR_STENCIL) != 0)
+        if (depth && (flags & PORT_GPU_CLEAR_STENCIL) != 0)
             clear.flags |= k_gpu_clear_stencil;
         if (clear.flags == 0)
             continue;
@@ -12117,10 +10557,10 @@ static s_query_entry *query_entry(const void *query, bool create)
     return entry;
 }
 
-void PORT_MS_ABI port_vk_query_begin(const void *query, uint32_t accumulate)
+void PORT_MS_ABI port_gpu_query_begin(const void *query, uint32_t accumulate)
 {
     if (record_remote()) {
-        return record_issue(query, [=] { port_vk_query_begin(query, accumulate); });
+        return record_issue(query, [=] { port_gpu_query_begin(query, accumulate); });
     }
     if (g_started <= 0 || !begin_frame())
         return;
@@ -12142,10 +10582,10 @@ void PORT_MS_ABI port_vk_query_begin(const void *query, uint32_t accumulate)
     }
 }
 
-void PORT_MS_ABI port_vk_query_end(const void *query)
+void PORT_MS_ABI port_gpu_query_end(const void *query)
 {
     if (record_remote()) {
-        return record_issue(query, [=] { port_vk_query_end(query); });
+        return record_issue(query, [=] { port_gpu_query_end(query); });
     }
     (void)query;
     if (g_started <= 0)
@@ -12154,7 +10594,7 @@ void PORT_MS_ABI port_vk_query_end(const void *query)
     g_active_query = 0;
 }
 
-int PORT_MS_ABI port_vk_query_result(const void *query, uint32_t *out_samples)
+int PORT_MS_ABI port_gpu_query_result(const void *query, uint32_t *out_samples)
 {
     if (record_remote()) return record_poll_query(query, out_samples);
     *out_samples = 0;
@@ -12175,14 +10615,14 @@ int PORT_MS_ABI port_vk_query_result(const void *query, uint32_t *out_samples)
     return 1;
 }
 
-int PORT_MS_ABI port_vk_query_result_flush(const void *query, uint32_t *samples)
+int PORT_MS_ABI port_gpu_query_result_flush(const void *query, uint32_t *samples)
 {
-    if (record_remote()) return record_result([&] { return port_vk_query_result(query, samples); });
-    return port_vk_query_result(query, samples);
+    if (record_remote()) return record_result([&] { return port_gpu_query_result(query, samples); });
+    return port_gpu_query_result(query, samples);
 }
 
 // A resolve into memory the CPU reads (s_texture_entry::cpu_read): the rectangle also goes into the entry's readback
-// buffer, for port_vk_texture_lock.
+// buffer, for port_gpu_texture_lock.
 static void record_readback(s_texture_entry *entry, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                             uint32_t h)
 {
@@ -12341,40 +10781,8 @@ static bool resolve_clamp_range(uint32_t source_host_format, uint32_t dest_d3d_f
     }
 }
 
-// The texture takes the actual, shader-readable RT backing. Its old allocation
-// stays with the target. Until a write separates them, the reciprocal indices
-// identify the exact same pixels, including on another resolve to this texture.
-static bool handoff_color_snapshot(s_target_entry *source, s_texture_entry *entry, const s_gpu_image_desc &destination)
-{
-    if (!g_vk || !(destination.usage & k_gpu_image_color_attachment) || source->depth || source->msaa ||
-        !has_logical_target(source) || !source->content || source->color_exp_bias ||
-        source->pending_clear_flags || (entry->cpu_read && (destination.width != 1 || destination.height != 1)) ||
-        g_present_resolve >= 0 || resolve_dumping() ||
-        target_host_format(entry->d3d_format, 0) != source->host_format || logical_needs_sync(source))
-        return false;
-    const uint32_t texture = uint32_t(entry - g_textures.items) + 1u;
-    if (source->snapshot_texture && source->snapshot_texture != texture)
-        return false;
-    s_gpu_image_desc rt;
-    gpu_image_get_desc(g_gpu, source->image, &rt);
-    if (memcmp(&destination, &rt, sizeof(rt)) ||
-        (!source->snapshot_texture && gpu_fp_image_layout_is_undefined(source->image)))
-        return false;
-    materialize_pending_7e3_for_owner(source);
-    end_pass();
-    gpu_fp_flush_memexports(g_vk);
-    if (!source->snapshot_texture) {
-        return_color_snapshot(entry); // its old target keeps the pixels we're about to replace
-        exchange_resolve_images(source, entry);
-        source->snapshot_texture = texture;
-        entry->snapshot_target = uint32_t(source - g_targets.items) + 1u;
-    }
-    color_snapshot_sampleable(entry->image);
-    return true;
-}
-
-void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const int *source_rect,
-                     const s_port_vk_texture *destination, uint32_t dest_x, uint32_t dest_y, uint32_t dest_level,
+void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const int *source_rect,
+                     const s_port_gpu_texture *destination, uint32_t dest_x, uint32_t dest_y, uint32_t dest_level,
                      uint32_t dest_slice, const float clear_color[4], float clear_z, uint32_t clear_stencil)
 {
     if (record_remote()) {
@@ -12383,13 +10791,12 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
         const auto texture = record_optional(destination);
         return record_target_command({destination ? destination->source.base : nullptr, 1},
                                      destination ? destination->key : nullptr, [=] {
-            port_vk_resolve(flags, source_index, area.get(), texture.get(), dest_x, dest_y, dest_level, dest_slice,
+            port_gpu_resolve(flags, source_index, area.get(), texture.get(), dest_x, dest_y, dest_level, dest_slice,
                             rgba.get(), clear_z, clear_stencil);
         });
     }
     if (g_started <= 0 || !begin_frame())
         return;
-    xe_flush_compute_batch();
     resolve_state_changed(); // what resolved_entry finds changes below (slot_resolved)
     if (s_draw_record *record = checkpoint_record(2)) {
         record->count = flags;
@@ -12491,23 +10898,8 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
                      source->host_format == k_gpu_format_r16g16b16a16_unorm) &&
                     gpu_format_storage(g_gpu, source->host_format))
                     image_desc.usage |= k_gpu_image_storage;
-                // Only recycle an image the RT can render into and the texture can
-                // sample with every usage it would ordinarily have (including storage).
                 current = image_desc;
-                if (g_vk && !depth && !source->back_buffer && !source->msaa &&
-                    (!entry->cpu_read || (image_w == 1 && image_h == 1)) &&
-                    desc.dimension == k_xenos_dimension_2d && levels == 1 && layers == 1 &&
-                    source->host_width == image_w && source->host_height == image_h) {
-                    s_gpu_image_desc rt;
-                    gpu_image_get_desc(g_gpu, source->image, &rt);
-                    if ((rt.usage & image_desc.usage) == image_desc.usage)
-                        current.usage |= k_gpu_image_color_attachment;
-                }
                 entry->image = gpu_image_create(g_gpu, &current);
-                if (!entry->image && current.usage != image_desc.usage) {
-                    current = image_desc;
-                    entry->image = gpu_image_create(g_gpu, &current);
-                }
                 g_resolved_headers.add(destination->key);
                 entry->resolved = 1;
                 entry->resolved_scale = ss;
@@ -12576,41 +10968,23 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
                     report(0x7a72736cu, "a depth resolve into a texture level or slice other than the first (skipped)");
                 } else if (depth && w != 0 && h != 0) {
                     if (entry->snapshot_target) restore_color_snapshot(&g_targets.items[entry->snapshot_target - 1u]);
-                    bool gathered = false;
-#ifdef HALO3_64BIT
-                    if (ss == 1)
-                        gathered = resolve_cropped_depth(source, entry->image, rect, dest_x, dest_y, w, h);
-#endif
-                    if (!gathered) {
-                        logical_sync(source);
-                        if (g_vk && source->pending_clear_flags &&
-                            gpu_fp_transfer_clear_depth(g_vk, source->image, source->pending_clear_flags,
-                                                        source->pending_clear_depth, source->pending_clear_stencil)) {
-                            source->pending_clear_flags = 0;
-                            clear_pass_attachments();
-                        } else {
-                            materialize_target_contents(source);
-                        }
-                        gpu_cmd_copy_depth(g_gpu, source->image, x0 * n, y0 * n, hw, hh, entry->image, (int)dest_x * n,
-                                           (int)dest_y * n);
-                        for (uint32_t i = 0; i < fill; i++) {
-                            const int f = (int)fill, sx = x0 * n, sy = y0 * n, dx = (int)dest_x * n, dy = (int)dest_y * n;
-                            gpu_cmd_copy_depth(g_gpu, source->image, sx + f, sy, 1, hh, entry->image, dx + (int)i, dy);
-                            gpu_cmd_copy_depth(g_gpu, source->image, sx, sy + f, hw, 1, entry->image, dx, dy + (int)i);
-                            for (uint32_t j = 0; j < fill; j++)
-                                gpu_cmd_copy_depth(g_gpu, source->image, sx + f, sy + f, 1, 1, entry->image, dx + (int)i,
-                                                   dy + (int)j);
-                        }
+                    logical_sync(source);
+                    materialize_target_contents(source);
+                    gpu_cmd_copy_depth(g_gpu, source->image, x0 * n, y0 * n, hw, hh, entry->image, (int)dest_x * n,
+                                       (int)dest_y * n);
+                    for (uint32_t i = 0; i < fill; i++) {
+                        const int f = (int)fill, sx = x0 * n, sy = y0 * n, dx = (int)dest_x * n, dy = (int)dest_y * n;
+                        gpu_cmd_copy_depth(g_gpu, source->image, sx + f, sy, 1, hh, entry->image, dx + (int)i, dy);
+                        gpu_cmd_copy_depth(g_gpu, source->image, sx, sy + f, hw, 1, entry->image, dx, dy + (int)i);
+                        for (uint32_t j = 0; j < fill; j++)
+                            gpu_cmd_copy_depth(g_gpu, source->image, sx + f, sy + f, 1, 1, entry->image, dx + (int)i,
+                                               dy + (int)j);
                     }
                 } else if (!depth && w != 0 && h != 0) {
                     const int32_t bias = (int32_t)(((flags >> 26) ^ 0x20u) & 0x3fu) - 0x20;
                     float low = 0.0f, high = 1.0f;
                     const bool clamp = resolve_clamp_range(source->host_format, desc.d3d_format, &low, &high);
-                    const bool full_copy = !bias && !clamp && !fill && !dest_level && !dest_slice &&
-                        !x0 && !y0 && !dest_x && !dest_y && w == source->width && h == source->height &&
-                        w == desc.width && h == desc.height && hw == source->host_width && hh == source->host_height &&
-                        desc.dimension == k_xenos_dimension_2d && levels == 1 && layers == 1;
-                    bool direct_logical = full_copy && handoff_color_snapshot(source, entry, current);
+                    bool direct_logical = false;
                     if (!direct_logical && entry->snapshot_target)
                         restore_color_snapshot(&g_targets.items[entry->snapshot_target - 1u]);
                     if (!direct_logical && source->pending_clear_flags == 0 && bias == 0 && !clamp && fill == 0 &&
@@ -12636,9 +11010,7 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
                                     entry->pending_7e3_content = owner_7e3->content;
                                     g_pending_7e3_texture = (uint32_t)(entry - g_textures.items) + 1u;
                                 } else {
-                                    xe_layout_call_once(g_vk_reinterpret_7e3_initialized, g_frame_open != 0,
-                                                        gpu_cmd_reinterpret_7e3, g_gpu, from, entry->image);
-                                    finish_resolve_conversion(entry->image);
+                                    xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, from, entry->image);
                                 }
                                 direct_logical = true;
                             }
@@ -12653,7 +11025,6 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
                                 dst_desc.width == owner_pwl->width * os && dst_desc.height == owner_pwl->height * os) {
                                 if (xe_layout_call(gpu_cmd_convert_pwl, g_gpu, target_read_image(owner_pwl),
                                                    entry->image, pwl_encode)) {
-                                    finish_resolve_conversion(entry->image);
                                     direct_logical = true;
                                 }
                             }
@@ -12693,7 +11064,6 @@ void PORT_MS_ABI port_vk_resolve(uint32_t flags, uint32_t source_index, const in
                                 gpu_cmd_copy_image(g_gpu, src, sx + f, sy + f, 1, 1, entry->image, dest_level, layer, dx,
                                                    dy, fill, fill);
                             }
-                            if (source->snapshot_texture) color_snapshot_sampleable(pixels);
                         }
                     }
                     note.index = g_resolve_dump_index;
@@ -12813,7 +11183,7 @@ static void write_back(const s_texture_entry *entry, const s_port_d3d_texture_so
     }
 }
 
-void PORT_MS_ABI port_vk_texture_lock_mode(const void *texture, uint32_t level, uint32_t layer, int read_only)
+void PORT_MS_ABI port_gpu_texture_lock_mode(const void *texture, uint32_t level, uint32_t layer, int read_only)
 {
     if (record_remote()) {
         s_record_client client;
@@ -12824,7 +11194,7 @@ void PORT_MS_ABI port_vk_texture_lock_mode(const void *texture, uint32_t level, 
         record_texture_ranges(source, ranges);
         if (record_gpu_write(ranges[0], texture) || (ranges[1].base && record_gpu_write(ranges[1], nullptr))) {
             record_drop_export_hints();
-            record_sync([&] { port_vk_texture_lock(texture, level, layer); });
+            record_sync([&] { port_gpu_texture_lock(texture, level, layer); });
             record_finish_export_invalidation();
         } else if (!read_only) {
             for (const auto &r : ranges) record_wait_reads(r, "tex-lock");
@@ -12866,9 +11236,9 @@ void PORT_MS_ABI port_vk_texture_lock_mode(const void *texture, uint32_t level, 
     write_back(entry, source);
 }
 
-void PORT_MS_ABI port_vk_texture_lock(const void *texture, uint32_t level, uint32_t layer)
+void PORT_MS_ABI port_gpu_texture_lock(const void *texture, uint32_t level, uint32_t layer)
 {
-    port_vk_texture_lock_mode(texture, level, layer, 0);
+    port_gpu_texture_lock_mode(texture, level, layer, 0);
 }
 
 // The display image for a source of this size (made on first use, kept: the front buffer's size does not change).
@@ -12893,14 +11263,14 @@ static s_gpu_render_target *display_target(uint32_t width, uint32_t height)
     return 0;
 }
 
-void PORT_MS_ABI port_vk_display_gamma_query(uint32_t *type, float *power)
+void PORT_MS_ABI port_gpu_display_gamma_query(uint32_t *type, float *power)
 {
     *type = 2;
     *power = 2.22222233f;
     if (const char *v = getenv("HALO3_DISPLAY_GAMMA")) {
         if (*v >= '0' && *v <= '9')
             *type = (uint32_t)(*v - '0');
-        // ",<power>": a decimal number (the Windows CRT the device links has no atof)
+        // ",<power>": a decimal number (no atof: the device parses it itself)
         const char *c = v;
         while (*c != 0 && *c != ',')
             c++;
@@ -12921,23 +11291,23 @@ void PORT_MS_ABI port_vk_display_gamma_query(uint32_t *type, float *power)
     }
 }
 
-void PORT_MS_ABI port_vk_set_display_gamma(uint32_t mode, const uint16_t *words)
+void PORT_MS_ABI port_gpu_set_display_gamma(uint32_t mode, const uint16_t *words)
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_set_display_gamma(mode, words); });
+            return record_sync([&] { port_gpu_set_display_gamma(mode, words); });
         const uint16_t *copy = nullptr;
-        if (words && (mode == k_port_vk_display_gamma_ramp || mode == k_port_vk_display_gamma_pwl))
+        if (words && (mode == k_port_gpu_display_gamma_ramp || mode == k_port_gpu_display_gamma_pwl))
             copy = (uint16_t *)memcpy(record_reserve(768 * sizeof(uint16_t)), words, 768 * sizeof(uint16_t));
-        return record_post([=] { port_vk_set_display_gamma(mode, copy); });
+        return record_post([=] { port_gpu_set_display_gamma(mode, copy); });
     }
     uint32_t table[4u * 257u] = {};
-    if (words != 0 && mode == k_port_vk_display_gamma_ramp) {
+    if (words != 0 && mode == k_port_gpu_display_gamma_ramp) {
         for (uint32_t i = 0; i < 256; i++) {
             for (uint32_t c = 0; c < 3; c++)
                 table[4u + i * 4u + c] = words[c * 256u + i];
         }
-    } else if (words != 0 && mode == k_port_vk_display_gamma_pwl) {
+    } else if (words != 0 && mode == k_port_gpu_display_gamma_pwl) {
         for (uint32_t i = 0; i < 128; i++) {
             for (uint32_t c = 0; c < 3; c++) {
                 const uint16_t *entry = words + (c * 128u + i) * 2u; // D3DPWLGAMMAENTRY { Base, Delta }
@@ -12945,7 +11315,7 @@ void PORT_MS_ABI port_vk_set_display_gamma(uint32_t mode, const uint16_t *words)
             }
         }
     } else {
-        mode = k_port_vk_display_gamma_none;
+        mode = k_port_gpu_display_gamma_none;
     }
     table[0] = mode;
     memcpy(g_display_gamma, table, sizeof(table));
@@ -12958,42 +11328,13 @@ static void window_close_and_exit(const char *message)
     if (message != 0)
         device_log_text(message);
     port_exit_flush();
-    port_vulkan_device_shutdown();
+    port_gpu_device_shutdown();
     port_exit(0);
 }
 
-#ifdef __ANDROID__
-// The game thread can be blocked in map I/O while the recording worker is idle.
-// Dispatch retirement there independently of the next game frame. The glue looper
-// only waits on the bounded window acknowledgement, never on the GPU mailbox.
-extern "C" void port_android_gpu_request_retirement(void)
-{
-    static unsigned pending;
-    if (!record_remote() || __atomic_exchange_n(&pending, 1u, __ATOMIC_ACQ_REL)) return;
-    pthread_t request;
-    if (pthread_create(&request, nullptr, [](void *) -> void * {
-            record_sync([] { retire_android_surface(); });
-            __atomic_store_n(&pending, 0u, __ATOMIC_RELEASE);
-            return nullptr;
-        }, nullptr) == 0) {
-        pthread_detach(request);
-    } else {
-        __atomic_store_n(&pending, 0u, __ATOMIC_RELEASE);
-    }
-}
-
-extern "C" void port_android_gpu_retire_surface(void)
-{
-    if (record_remote()) record_sync([] { retire_android_surface(); });
-    else retire_android_surface();
-}
-#endif
 
 static void pump_present_window()
 {
-#ifdef __ANDROID__
-    if (g_window) port_android_window_wait(1);
-#endif
     if (g_window && !__atomic_load_n(&g_window_closed, __ATOMIC_ACQUIRE) && !port_window_pump())
         window_close_and_exit("the window was closed; exiting\n");
 }
@@ -13001,7 +11342,7 @@ static void pump_present_window()
 // Pixel dimensions of the image fitted to the client area (including internal resolution scaling).
 static uint32_t g_presented_extent;
 
-void PORT_MS_ABI port_vk_presented_extent(int *width, int *height)
+void PORT_MS_ABI port_gpu_presented_extent(int *width, int *height)
 {
     const uint32_t extent = __atomic_load_n(&g_presented_extent, __ATOMIC_RELAXED);
     if (extent) {
@@ -13011,34 +11352,18 @@ void PORT_MS_ABI port_vk_presented_extent(int *width, int *height)
 }
 
 // Amortized LRU eviction of idle GPU textures and static buffers so VRAM stays bounded across long sessions and
-// map transitions without shifting table indices or spiking frame times. Tightens automatically under VRAM pressure.
+// map transitions without shifting table indices or spiking frame times.
 static void evict_stale_gpu_resources()
 {
     const uint32_t now = g_presented;
-    if (g_vk && (now - g_vram_pressure_frame >= 30u || g_vram_pressure_pct >= 70u)) {
-        g_vram_pressure_frame = now;
-        g_vram_pressure_pct = gpu_fp_vram_pressure(g_vk);
-    }
     const uint32_t rate = configured_frame_rate();
     uint32_t idle_frames = (rate != 0u ? rate : 120u) * 45u;
     if (idle_frames < 2700u)
         idle_frames = 2700u;
     if (idle_frames > 10800u)
         idle_frames = 10800u;
-    uint32_t scan_budget = 64u;
-    uint32_t evict_cap = 8u;
-    if (g_vram_pressure_pct >= 85u) {
-        idle_frames = 30u;
-        scan_budget = 512u;
-        evict_cap = 64u;
-    } else if (g_vram_pressure_pct >= 70u) {
-        uint32_t tight = (rate != 0u ? rate : 60u) * 5u;
-        if (tight < 180u) tight = 180u;
-        if (tight > 600u) tight = 600u;
-        idle_frames = tight;
-        scan_budget = 256u;
-        evict_cap = 32u;
-    }
+    const uint32_t scan_budget = 64u;
+    const uint32_t evict_cap = 8u;
     if (now < idle_frames)
         return;
 
@@ -13080,129 +11405,21 @@ static void evict_stale_gpu_resources()
         xenos_evict_stale_buffers(now, idle_frames, scan_budget, evict_cap);
 }
 
-static s_gpu_image *ensure_aa_image(s_scratch_image *slot, uint32_t width, uint32_t height, uint32_t format,
-                                    uint32_t target_usage = 0)
-{
-    if (slot->image != 0 && slot->width == width && slot->height == height && slot->format == format)
-        return slot->image;
-    if (slot->image != 0) {
-        gpu_image_retire(g_gpu, slot->image);
-        *slot = s_scratch_image();
-    }
-    s_gpu_image_desc desc = {};
-    desc.view_type = k_gpu_view_2d;
-    desc.format = format;
-    desc.width = width;
-    desc.height = height;
-    desc.depth = 1;
-    desc.mip_levels = 1;
-    desc.array_layers = 1;
-    desc.usage = k_gpu_image_sampled | k_gpu_image_storage | k_gpu_image_transfer_src;
-    if (target_usage && (target_usage & desc.usage) == desc.usage) {
-        s_gpu_image_desc attachment = desc;
-        attachment.usage = target_usage;
-        slot->image = gpu_image_create(g_gpu, &attachment);
-    }
-    if (!slot->image)
-        slot->image = gpu_image_create(g_gpu, &desc);
-    if (slot->image == 0)
-        return 0;
-    slot->width = width;
-    slot->height = height;
-    slot->format = format;
-    return slot->image;
-}
-
+// The game's post-process anti-aliasing hook (render_objects.cpp): Metal has no FXAA / SMAA pass, so the HUD draws over
+// the scene as it was rendered.
 void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1)
 {
-    const uint32_t mode = port_config_antialiasing();
-    if (mode == 0u)
-        return;
-    if (record_remote()) {
-        return record_dispatch([=] { port_vk_apply_antialiasing(x0, y0, x1, y1); });
-    }
-    if (g_started <= 0 || g_vk == 0 || !g_frame_open)
-        return;
-    s_target_entry *target = g_bound_color[0];
-    if (target == 0 || target->image == 0 || target->msaa != 0)
-        return;
-    if (target->host_format != k_gpu_format_r16g16b16a16_sfloat &&
-        target->host_format != k_gpu_format_r8g8b8a8_unorm)
-        return;
-    const uint32_t ss = target->scale != 0 ? target->scale : g_res_scale;
-    int rx0 = x0 * (int)ss;
-    int ry0 = y0 * (int)ss;
-    int rx1 = x1 * (int)ss;
-    int ry1 = y1 * (int)ss;
-    if (rx0 < 0) rx0 = 0;
-    if (ry0 < 0) ry0 = 0;
-    if (rx1 > (int)target->host_width) rx1 = (int)target->host_width;
-    if (ry1 > (int)target->host_height) ry1 = (int)target->host_height;
-    const int rw = rx1 - rx0;
-    const int rh = ry1 - ry0;
-    if (rw <= 0 || rh <= 0)
-        return;
-
-    const bool full_target = rw == (int)target->host_width && rh == (int)target->host_height;
-    const bool can_exchange = full_target && !target->back_buffer && !target->snapshot_texture &&
-        !target->pending_clear_flags && !logical_needs_sync(target) && g_present_resolve < 0 && !resolve_dumping();
-    s_gpu_image_desc current = {};
-    if (can_exchange)
-        gpu_image_get_desc(g_gpu, target->image, &current);
-    s_gpu_image *dst = ensure_aa_image(&g_aa_scratch, target->host_width, target->host_height, target->host_format,
-                                      current.usage);
-    if (dst == 0)
-        return;
-    s_gpu_image *edges = 0;
-    s_gpu_image *weights = 0;
-    if (mode == 2u) {
-        edges = ensure_aa_image(&g_aa_edges, target->host_width, target->host_height, k_gpu_format_r8g8b8a8_unorm);
-        weights = ensure_aa_image(&g_aa_weights, target->host_width, target->host_height, k_gpu_format_r8g8b8a8_unorm);
-        if (edges == 0 || weights == 0)
-            return;
-    }
-
-    uint32_t params_offset = 0;
-    int32_t *params = (int32_t *)ring_alloc(16u, 256u, &params_offset);
-    if (params == 0)
-        return;
-    params[0] = rx0;
-    params[1] = ry0;
-    params[2] = rw;
-    params[3] = rh;
-
-    if (can_exchange)
-        materialize_pending_7e3_for_owner(target);
-    end_pass();
-    bool ok = false;
-    if (mode == 1u) {
-        ok = gpu_fp_fxaa(g_vk, target->image, dst, ring_buffer(), params_offset, (uint32_t)rw, (uint32_t)rh);
-    } else if (mode == 2u) {
-        ok = gpu_fp_smaa(g_vk, target->image, edges, weights, dst, ring_buffer(), params_offset, (uint32_t)rw,
-                         (uint32_t)rh);
-    }
-    if (ok) {
-        s_gpu_image_desc result = {};
-        if (can_exchange)
-            gpu_image_get_desc(g_gpu, dst, &result);
-        if (can_exchange && !memcmp(&current, &result, sizeof(current))) {
-            // A whole-image AA pass produced every pixel. The HUD can load that backing directly.
-            g_aa_scratch.image = target->image;
-            target->image = dst;
-            clear_pass_attachments();
-        } else {
-            gpu_cmd_copy_image(g_gpu, dst, rx0, ry0, (uint32_t)rw, (uint32_t)rh, target->image, 0, 0, rx0, ry0,
-                               (uint32_t)rw, (uint32_t)rh);
-        }
-        target->content = ++g_logical_serial;
-    }
+    (void)x0;
+    (void)y0;
+    (void)x1;
+    (void)y1;
 }
 
-const char *port_vk_request_shader_pack(unsigned int slot)
+const char *port_gpu_request_shader_pack(unsigned int slot)
 {
     if (slot > 1)
         return "expected shader pack slot 0 or 1";
-    if (!port_vulkan_device_active_fast() || !g_alt_ready)
+    if (!port_gpu_device_active_fast() || !g_alt_ready)
         return "alternate shader pack unavailable";
     unsigned int idle = k_pack_idle;
     const unsigned int request = slot ? k_pack_request_alt : k_pack_request_primary;
@@ -13211,7 +11428,7 @@ const char *port_vk_request_shader_pack(unsigned int slot)
     return nullptr;
 }
 
-int port_vk_poll_shader_pack(unsigned int *slot, const char **path, double *switch_ms, unsigned int *after_frame)
+int port_gpu_poll_shader_pack(unsigned int *slot, const char **path, double *switch_ms, unsigned int *after_frame)
 {
     if (__atomic_load_n(&g_pack_request, __ATOMIC_ACQUIRE) != k_pack_complete)
         return 0;
@@ -13245,10 +11462,6 @@ static void switch_shader_pack_after_present()
         g_xenos = slot == 0;
         if (++g_pack_serial == 0u)
             g_pack_serial = 1u;
-        memset(g_src_draw_cache, 0, sizeof(g_src_draw_cache));
-        memset(g_src_draw_lru, 0, sizeof(g_src_draw_lru));
-        memset(g_source_tex_cache, 0, sizeof(g_source_tex_cache));
-        memset(g_source_tex_key_cache, 0, sizeof(g_source_tex_key_cache));
         memset(g_source_samp_cache, 0, sizeof(g_source_samp_cache));
         xe_invalidate_draw_caches();
         xe_sync_exports_for_pack_switch();
@@ -13267,14 +11480,14 @@ static void switch_shader_pack_after_present()
     }
 }
 
-void PORT_MS_ABI port_vk_present(const void *front_buffer)
+void PORT_MS_ABI port_gpu_present(const void *front_buffer)
 {
     if (record_remote()) {
         pump_present_window();
         if (record_owner()) {
             if (g_record.prev_present_seq)
                 record_wait(g_record.prev_present_seq, "prev-present");
-            const auto cmd_fn = [front_buffer] { port_vk_present(front_buffer); };
+            const auto cmd_fn = [front_buffer] { port_gpu_present(front_buffer); };
             const uint64_t seq = record_publish(record_command(cmd_fn), sizeof(cmd_fn));
             g_record.prev_present_seq = seq;
             {
@@ -13288,7 +11501,7 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
             return;
         }
         record_wait(record_head(), "present-drain");
-        record_sync([&] { port_vk_present(front_buffer); });
+        record_sync([&] { port_gpu_present(front_buffer); });
         if (g_record.trace) record_trace("submit-ack", record_head(), 0, 0, frame_stats_now());
         return;
     }
@@ -13344,12 +11557,11 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     if (ramp != 0) {
         memcpy(ramp, g_display_gamma, GPU_DISPLAY_GAMMA_RAMP_SIZE);
         if (!gamma)
-            *(uint32_t *)ramp = k_port_vk_display_gamma_none;
+            *(uint32_t *)ramp = k_port_gpu_display_gamma_none;
         ((uint32_t *)ramp)[1] = fused_7e3 ? 1u : 0u;
         s_gpu_image *display_image = gpu_render_target_color_image(g_gpu, display);
         s_gpu_buffer *ramp_buffer = ring_buffer();
-        xe_layout_call_once(g_vk_display_gamma_initialized, scanout != 0 && display_image != 0 && ramp_buffer != 0,
-                            gpu_cmd_apply_display_gamma, g_gpu, scanout, display_image, ramp_buffer, ramp_offset);
+        xe_layout_call(gpu_cmd_apply_display_gamma, g_gpu, scanout, display_image, ramp_buffer, ramp_offset);
     } else {
         display = 0;
     }
@@ -13365,16 +11577,10 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
         gpu_cmd_readback(g_gpu, display);
     bool acquired = false;
     if (!g_record_worker) pump_present_window();
-#ifdef __ANDROID__
-    if (g_window && !g_window_closed) prepare_android_surface();
-#endif
     if (can_present() && !g_window_closed) {
-        // a live setting changed (Start Menu > Settings) or Wayland resized/toggled mode: remake the swapchain as needed
+        // a live setting changed (Start Menu > Settings): remake the swapchain as needed
         const unsigned long revision = port_config_revision();
-        unsigned long win_revision = g_swapchain_window_revision;
-        if (port_window_system() == PORT_WINDOW_SYSTEM_WAYLAND || port_window_system() == PORT_WINDOW_SYSTEM_ANDROID)
-            port_window_extent(0, 0, &win_revision);
-        bool recreate = win_revision != g_swapchain_window_revision;
+        bool recreate = false;
         if (revision != g_swapchain_revision) {
             g_swapchain_revision = revision;
             if (swapchain_fifo() != g_swapchain_fifo)
@@ -13387,9 +11593,6 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
             create_swapchain();
             result = can_present() ? gpu_swapchain_acquire(g_gpu, 0) : result;
         }
-#ifdef __ANDROID__
-        if (result == k_gpu_surface_lost && g_android_surface) release_android_surface();
-#endif
         acquired = result == k_gpu_ok || result == k_gpu_suboptimal;
         if (acquired) {
             const uint32_t w = display ? scanout_desc.width : g_back_buffer_width * g_res_scale;
@@ -13399,18 +11602,12 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
         }
     }
     const long long submit_start = g_frame_stats_window != 0 ? frame_stats_now() : 0;
-#ifdef HALO3_64BIT
-    xe_readback_prefetch();
-#endif
     submit_frame(capture || g_resolve_dump_count != 0 ? 1u : 0u);
     g_frame_open = 0;
     if (acquired) {
         gpu_result result = gpu_swapchain_present(g_gpu);
-#ifdef __ANDROID__
-        if (result == k_gpu_surface_lost) release_android_surface();
-#endif
         if (can_present() && (result == k_gpu_out_of_date ||
-            (result == k_gpu_suboptimal && port_window_system() != PORT_WINDOW_SYSTEM_ANDROID)))
+            result == k_gpu_suboptimal))
             create_swapchain();
     }
     if (g_frame_stats_window != 0)
@@ -13426,7 +11623,7 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
                 g_last_frame = (uint8_t *)malloc(bytes);
             }
             if (g_last_frame != 0) {
-                // kept as B8G8R8A8 (port_vk_last_frame)
+                // kept as B8G8R8A8 (port_gpu_last_frame)
                 for (uint32_t y = 0; y < info.height; y++) {
                     const uint8_t *row = pixels + (size_t)y * info.readback_row_pitch;
                     uint8_t *out = g_last_frame + (size_t)y * info.width * 4u;
@@ -13466,7 +11663,7 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     switch_shader_pack_after_present();
 }
 
-uint32_t PORT_MS_ABI port_vk_frame_count(void)
+uint32_t PORT_MS_ABI port_gpu_frame_count(void)
 {
     return __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
 }
@@ -13482,18 +11679,14 @@ uint32_t PORT_MS_ABI port_vk_frame_rate(void)
     return rate;
 }
 
-uint32_t PORT_MS_ABI port_vk_vertical_blank_rate(int clock_thread)
+uint32_t PORT_MS_ABI port_gpu_vertical_blank_rate(int clock_thread)
 {
-#ifdef __ANDROID__
-    if (clock_thread && g_window) port_android_window_wait(0);
-#else
     (void)clock_thread;
-#endif
     const uint32_t rate = port_vk_frame_rate();
     return rate == 30u ? 60u : rate == 0u ? 1000u : rate;
 }
 
-uint32_t PORT_MS_ABI port_vk_frame_interpolation(void)
+uint32_t PORT_MS_ABI port_gpu_frame_interpolation(void)
 {
     static int off = -1; // HALO3_INTERPOLATE=0, read once; -1: not read yet
     if (off < 0) {
@@ -13503,7 +11696,7 @@ uint32_t PORT_MS_ABI port_vk_frame_interpolation(void)
     return port_vk_frame_rate() != 30u && !off ? 1u : 0u;
 }
 
-uint32_t PORT_MS_ABI port_vk_frame_blanks(void)
+uint32_t PORT_MS_ABI port_gpu_frame_blanks(void)
 {
     static uint32_t forced = 0xffffffffu; // HALO3_FRAME_BLANKS 1..4 (0: not set), read once
     if (forced == 0xffffffffu) {
@@ -13513,10 +11706,10 @@ uint32_t PORT_MS_ABI port_vk_frame_blanks(void)
     return forced != 0u ? forced : port_vk_frame_rate() == 30u ? 2u : 1u;
 }
 
-const void * PORT_MS_ABI port_vk_last_frame(uint32_t *out_width, uint32_t *out_height)
+const void * PORT_MS_ABI port_gpu_last_frame(uint32_t *out_width, uint32_t *out_height)
 {
     if (record_remote()) {
-        return record_result([&] { return port_vk_last_frame(out_width, out_height); });
+        return record_result([&] { return port_gpu_last_frame(out_width, out_height); });
     }
     if (out_width != 0)
         *out_width = g_last_width;
@@ -13532,11 +11725,11 @@ const void * PORT_MS_ABI port_vk_last_frame(uint32_t *out_width, uint32_t *out_h
 // follow the pack's register spaces: b# cbuffers (gathered from the vertex shader register shadows, where the Xbox
 // updates read their constants, then the caller's values for PC-only members such as the *_index_range of each
 // update), t# structured buffers at 100 + #, u# read-write structured buffers at 300 + #. The buffers are
-// port_vulkan_storage objects (device-local, kept across frames).
+// port_gpu_storage objects (device-local, kept across frames).
 
 } // extern "C"
 
-struct s_port_vk_storage {
+struct s_port_gpu_storage {
     s_gpu_buffer *buffer;
     uint32_t size;
 };
@@ -13585,7 +11778,7 @@ s_export_buffer *export_buffer_find(const void *base)
     return &g_export_buffers.items[index];
 }
 
-s_gpu_buffer *storage_buffer_of(const s_port_vk_storage *storage, uint32_t *out_size)
+s_gpu_buffer *storage_buffer_of(const s_port_gpu_storage *storage, uint32_t *out_size)
 {
     if (storage == 0)
         return 0;
@@ -13609,7 +11802,7 @@ s_export_buffer *export_buffer_for(const void *base, uint32_t guest_size, uint32
     if (entry != 0 && entry->storage != 0) {
         // the game reused the memory for another effect type, or a bigger guest buffer: its records do not carry over
         report(key_of(base) ^ 0x72656d6bu, "an exported buffer changed its record layout (its storage is re-created)");
-        port_vulkan_storage_destroy(entry->storage);
+        port_gpu_storage_destroy(entry->storage);
         entry->storage = 0;
     }
     if (entry == 0) {
@@ -13622,7 +11815,7 @@ s_export_buffer *export_buffer_for(const void *base, uint32_t guest_size, uint32
     entry->guest_size = guest_size;
     entry->stride = stride;
     entry->records = records != 0 ? records : 1u;
-    entry->storage = port_vulkan_storage_create(entry->records * stride, 0);
+    entry->storage = port_gpu_storage_create(entry->records * stride, 0);
     if (entry->storage == 0)
         report(key_of(base) ^ 0x7374636bu, "export storage creation failed");
     return entry->storage != 0 ? entry : 0;
@@ -13658,7 +11851,7 @@ const s_xenos_d3d_vertex_element *find_element(const s_xenos_vertex_declaration 
 
 // One vertex of a draw's stream in host order (each element swapped in its GPUENDIAN unit when the buffer is in
 // Xenos order), `stride` bytes into dst.
-void read_vertex(const s_port_vk_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
+void read_vertex(const s_port_gpu_stream &stream, const s_xenos_vertex_declaration *declaration, uint32_t s,
                  uint32_t vertex, uint8_t *dst)
 {
     memcpy(dst, vertex_bytes(stream, s, stream.offset + size_t(vertex) * stream.stride), stream.stride);
@@ -13721,13 +11914,13 @@ bool upload_spawn_input(s_draw_geometry draw, const s_xenos_vertex_declaration *
     if (want_address && address == 0)
         return false;
     // the address stream, or the first other stream the declaration reads
-    uint32_t s = want_address ? address->stream : PORT_VK_MAX_STREAMS;
-    for (uint32_t i = 0; i < PORT_VK_MAX_STREAMS && s == PORT_VK_MAX_STREAMS; i++)
+    uint32_t s = want_address ? address->stream : PORT_GPU_MAX_STREAMS;
+    for (uint32_t i = 0; i < PORT_GPU_MAX_STREAMS && s == PORT_GPU_MAX_STREAMS; i++)
         if ((declaration->stream_mask & (1u << i)) != 0 && (address == 0 || i != address->stream))
             s = i;
-    if (s >= PORT_VK_MAX_STREAMS || (draw.stream_mask() & (1u << s)) == 0)
+    if (s >= PORT_GPU_MAX_STREAMS || (draw.stream_mask() & (1u << s)) == 0)
         return false;
-    const s_port_vk_stream &stream = draw.stream(s);
+    const s_port_gpu_stream &stream = draw.stream(s);
     if (stream.data == 0 || stream.stride == 0 || stream.size < stream.offset ||
         (stream.size - stream.offset) / stream.stride < start + count)
         return false;
@@ -13773,7 +11966,7 @@ bool upload_spawn_input(s_draw_geometry draw, const s_xenos_vertex_declaration *
 // CPU-written spawn streams; textures and samplers from the vertex sampler slots (`micro`).
 bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
                     const s_shader_pack_microcode *micro, s_draw_geometry draw, s_shader_entry *entry,
-                    uint32_t start, uint32_t count, const s_port_vk_compute_dispatch *api)
+                    uint32_t start, uint32_t count, const s_port_gpu_compute_dispatch *api)
 {
     if (!begin_frame())
         return false;
@@ -13792,38 +11985,14 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
     s_gpu_pipeline *pipeline = compute_pipeline_for(shader_index);
     if (pipeline == 0)
         return false;
-    const bool batch_export = g_vk && micro && !api && groups_y == 1 && groups_z == 1;
-    s_gpu_fp_memexport_range accesses[8];
-    uint32_t access_count = 0;
-    // These Performance particle_update and contrail_update modules read and write pool[id],
-    // bounded by their index cbuffer. Scatter kernels and other packs keep the entire binding.
-    uint32_t linear_stride = 0;
-    if (batch_export && entry && !entry->compute_spawn) {
-        if (!entry->linear_stride_cached) {
-            entry->linear_stride = gpu_fp_compute_linear_stride(g_pack, shader_index);
-            entry->linear_stride_cached = 1;
-        }
-        linear_stride = entry->linear_stride;
-    }
-    const bool particle_row = linear_stride == 80 && count && count <= 16;
     gpu_bind_group set = GPU_NULL_HANDLE;
-    gpu_bind_layout layout = gpu_pipeline_bind_layout(g_gpu, pipeline, 0);
-    const bool staged_set = g_vk && binding_count <= k_gpu_fp_descriptor_batch;
-    if (!particle_row && binding_count != 0 && layout != GPU_NULL_HANDLE) {
+    const gpu_bind_layout layout = gpu_pipeline_bind_layout(g_gpu, pipeline, 0);
+    if (binding_count != 0 && layout != GPU_NULL_HANDLE) {
         set = gpu_bind_group_allocate(g_gpu, layout, k_gpu_bind_frame);
         if (set == GPU_NULL_HANDLE)
             return false;
     }
-    uint32_t *particle_indices = nullptr;
-    alignas(16) [[clang::uninitialized]] uint8_t uniform[k_cached_uniform_bytes];
-    [[clang::uninitialized]] s_gpu_fp_descriptor descriptors[k_gpu_fp_descriptor_batch];
-    uint32_t descriptor_count = 0;
-    auto write = [&](const s_gpu_fp_descriptor &d) {
-        if (staged_set)
-            descriptors[descriptor_count++] = d;
-        else
-            write_source_descriptor(set, d);
-    };
+    auto write = [&](const s_source_descriptor &d) { write_source_descriptor(set, d); };
     const s_xenos_vertex_declaration *declaration = 0;
     if (draw.packet != 0 && (!entry || entry->compute_spawn)) {
         uint32_t declaration_hash;
@@ -13867,40 +12036,8 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
                 buffer_id = known ? cbuffer.table_index : 0xfffeu;
             }
             uint32_t offset;
-            if (particle_row && binding.binding == 4 && size == 16 &&
-                entry && entry->pc_binding[k_pc_member_particle_index_range] == 4 &&
-                entry->pc_offset[k_pc_member_particle_index_range] == 0) {
-                uint32_t *idx = (uint32_t *)ring_alloc(16, g_uniform_alignment, &offset);
-                if (!idx) return false;
-                idx[0] = start;
-                idx[1] = start + count;
-                idx[2] = 0;
-                idx[3] = 0;
-                particle_indices = idx;
-                write({uintptr_t(ring_buffer()), binding.binding, 0, k_gpu_binding_uniform_buffer, offset, 16});
-                break;
-            }
-            const bool immutable_uniform = (particle_row || linear_stride != 0) && binding.binding != 4 && size <= sizeof(uniform);
             const uint32_t bit = 1u << (binding.binding & 31u);
-            const bool versioned = plan_ptr && draw.packet == &g_decoded.draw && g_vk && !tracing() &&
-                !(entry->pc_dynamic_mask & bit) &&
-                (!(entry->pc_clip_mask & bit) || draw->clip_plane_enable == 0) &&
-                (!plan_ptr->float_chunks || draw->vs_float_gen != 0) &&
-                (!plan_ptr->reads_flow || draw->bool_loop_gen != 0);
-            if (versioned && plan_ptr->upload_frame == (uint32_t)g_source_frame && plan_ptr->clip_nonzero == 0 &&
-                (!plan_ptr->reads_flow || plan_ptr->flow_gen == draw->bool_loop_gen)) {
-                uint64_t dirty = plan_ptr->float_chunks;
-                if (draw->vs_float_gen == plan_ptr->float_gen) dirty = 0;
-                const uint32_t *chunks = draw->vs_chunk_gen;
-                while (dirty && chunks && chunks[__builtin_ctzll(dirty)] <= plan_ptr->float_gen)
-                    dirty &= dirty - 1u;
-                if (!dirty) {
-                    plan_ptr->float_gen = draw->vs_float_gen;
-                    write({uintptr_t(ring_buffer()), binding.binding, 0, k_gpu_binding_uniform_buffer, plan_ptr->upload_offset, size});
-                    break;
-                }
-            }
-            uint8_t *data = immutable_uniform ? uniform : (uint8_t *)ring_alloc(size, g_uniform_alignment, &offset);
+            uint8_t *data = (uint8_t *)ring_alloc(size, g_uniform_alignment, &offset);
             if (data == 0)
                 return false;
             if (!plan_ptr || !plan_ptr->full_coverage)
@@ -13917,19 +12054,10 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
             if (entry != 0 && draw.packet != 0 && (entry->pc_binding_mask & bit))
                 write_pc_members(entry, binding.binding, draw.packet, data, size);
             for (uint32_t c = 0; api != 0 && c < api->constant_count; c++) {
-                const s_port_vk_compute_constants &constants = api->constants[c];
+                const s_port_gpu_compute_constants &constants = api->constants[c];
                 if (constants.name_hash == binding.name_hash && constants.data != 0 &&
                     constants.offset <= size && constants.size <= size - constants.offset)
                     memcpy(data + constants.offset, constants.data, constants.size);
-            }
-            if (immutable_uniform && !upload_source_uniform(binding.name_hash, data, size, &offset))
-                return false;
-            if (versioned) {
-                plan_ptr->upload_frame = (uint32_t)g_source_frame;
-                plan_ptr->upload_offset = offset;
-                plan_ptr->float_gen = draw->vs_float_gen;
-                plan_ptr->flow_gen = draw->bool_loop_gen;
-                plan_ptr->clip_nonzero = draw->clip_plane_enable != 0 ? 1u : 0u;
             }
             write({uintptr_t(ring_buffer()), binding.binding, 0, k_gpu_binding_uniform_buffer, offset, size});
             break;
@@ -13956,7 +12084,7 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
             } else if (buffer == 0 && draw.packet != 0) {
                 // t#: a stream an earlier export wrote, else the CPU-written spawn queue
                 const uint32_t ripple_streams = draw.stream_mask() & (declaration != 0 ? declaration->stream_mask : ~0u);
-                for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS && buffer == 0; s++) {
+                for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS && buffer == 0; s++) {
                     if (vertex_type == k_shader_pack_vertex_ripple && binding.stride == 128u) {
                         if ((ripple_streams & (1u << s)) != 0) {
                             const auto &stream = draw.stream(s);
@@ -13979,29 +12107,16 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
                        binding.name);
                 return false;
             }
-            if (batch_export) {
-                if (access_count < sizeof(accesses) / sizeof(accesses[0])) {
-                    auto &access = accesses[access_count];
-                    // A custom pack can also write through a storage binding below u0.
-                    access = {offset, range ? uint64_t(offset) + range : UINT64_MAX, true, buffer};
-                    if (linear_stride && binding.binding == 300 && binding.stride == linear_stride &&
-                        uint64_t(start) + count <= range / binding.stride) {
-                        access.base += uint64_t(start) * binding.stride;
-                        access.end = access.base + uint64_t(count) * binding.stride;
-                    }
-                }
-                ++access_count;
-            }
             write({uintptr_t(buffer), binding.binding, 0, k_gpu_binding_storage_buffer, offset, range});
             break;
         }
         case k_shader_pack_descriptor_sampled_image:
         case k_shader_pack_descriptor_sampler: {
             // particle_update's weather occlusion: an Xbox vertex sampler of the update shader
-            const s_port_vk_sampler *slot = 0;
+            const s_port_gpu_sampler *slot = 0;
             for (uint32_t m = 0; micro != 0 && draw.packet != 0 && m < micro->sampler_count && slot == 0; m++)
                 if (micro->samplers[m].binding_index == b)
-                    slot = sampler_slot(draw.packet, PORT_VK_STAGE_VERTEX, micro->samplers[m].sampler);
+                    slot = sampler_slot(draw.packet, PORT_GPU_STAGE_VERTEX, micro->samplers[m].sampler);
             if (binding.descriptor_type == k_shader_pack_descriptor_sampler) {
                 gpu_sampler sampler = slot ? sampler_for(sampler_state_of(*slot)) : g_default_sampler;
                 write({(uint64_t)sampler, binding.binding, 0, k_gpu_binding_sampler, 0, 0});
@@ -14020,41 +12135,12 @@ bool record_compute(uint32_t shader_index, uint32_t groups_x, uint32_t groups_y,
     }
     // outside any rendering; draws begin their pass again afterwards
     end_pass();
-    if (particle_indices &&
-        access_count == 1 && accesses[0].base == uint64_t(start) * 80 &&
-        accesses[0].end == (uint64_t(start) + count) * 80 &&
-        gpu_fp_dispatch_particle_row(g_vk, pipeline, descriptors, descriptor_count, particle_indices,
-                                     accesses[0], start, count))
-        return true;
-    if (descriptor_count) {
-        if (!set) {
-            set = gpu_bind_group_allocate(g_gpu, layout, k_gpu_bind_frame);
-            if (!set) return false;
-        }
-        gpu_fp_write_descriptors(g_vk, set, descriptors, descriptor_count);
-    }
-    if (!batch_export)
-        gpu_cmd_memory_barrier(g_gpu);
-    if (g_vk)
-        gpu_fp_bind_pipeline(g_vk, pipeline);
-    else
-        gpu_cmd_bind_pipeline(g_gpu, pipeline);
+    gpu_cmd_memory_barrier(g_gpu);
+    gpu_cmd_bind_pipeline(g_gpu, pipeline);
     if (set != GPU_NULL_HANDLE)
         gpu_cmd_bind_group(g_gpu, pipeline, 0, set);
-    if (batch_export) {
-        if (access_count && access_count <= sizeof(accesses) / sizeof(accesses[0]))
-            gpu_fp_dispatch_memexport(g_vk, groups_x, accesses, access_count);
-        else {
-            const s_gpu_fp_memexport_range all = {0, UINT64_MAX, true, nullptr};
-            gpu_fp_dispatch_memexport(g_vk, groups_x, &all, 1);
-        }
-    } else {
-        if (g_vk)
-            gpu_fp_dispatch(g_vk, groups_x, groups_y, groups_z);
-        else
-            gpu_cmd_dispatch(g_gpu, groups_x, groups_y, groups_z);
-        gpu_cmd_memory_barrier(g_gpu);
-    }
+    gpu_cmd_dispatch(g_gpu, groups_x, groups_y, groups_z);
+    gpu_cmd_memory_barrier(g_gpu);
     return true;
 }
 
@@ -14141,7 +12227,7 @@ const float k_water_max_level = 15.0f;              // water_tessellation.fx MAX
 
 // One element of vertex `vertex` as the Xenos fetch returns it (missing components 0, 0, 1); false for an element
 // outside its stream or of a type the water declarations do not use.
-bool fetch_element(const s_port_vk_stream &stream, const s_xenos_d3d_vertex_element *element, uint32_t vertex,
+bool fetch_element(const s_port_gpu_stream &stream, const s_xenos_d3d_vertex_element *element, uint32_t vertex,
                    float out[4])
 {
     out[0] = out[1] = out[2] = 0.0f;
@@ -14463,8 +12549,8 @@ s_water_factor_buffer *water_factor_buffer(const void *base, uint32_t size)
 struct s_water_pos_cache {
     uint32_t decl_hash, count, touch_epoch, stream_mask;
     int32_t first;
-    const void *s_key[PORT_VK_MAX_STREAMS], *s_data[PORT_VK_MAX_STREAMS];
-    uint32_t s_off[PORT_VK_MAX_STREAMS], s_size[PORT_VK_MAX_STREAMS], s_gen[PORT_VK_MAX_STREAMS];
+    const void *s_key[PORT_GPU_MAX_STREAMS], *s_data[PORT_GPU_MAX_STREAMS];
+    uint32_t s_off[PORT_GPU_MAX_STREAMS], s_size[PORT_GPU_MAX_STREAMS], s_gen[PORT_GPU_MAX_STREAMS];
     float *pos; // count * 9 (3 corners * xyz)
     uint8_t *valid;
     uint32_t capacity;
@@ -14504,7 +12590,7 @@ void water_tessellation_factors(s_draw_geometry draw, uint32_t start, uint32_t c
         water_element(declaration, k_xenos_declusage_color, 2)
     };
     for (const auto *el : wp_elems)
-        if (el && el->stream < PORT_VK_MAX_STREAMS)
+        if (el && el->stream < PORT_GPU_MAX_STREAMS)
             wp_mask |= 1u << el->stream;
     bool wp_static = !maximum && first_t >= 0 && count > 0 && wp_mask != 0 &&
                      (draw.stream_mask() & wp_mask) == wp_mask;
@@ -14513,7 +12599,7 @@ void water_tessellation_factors(s_draw_geometry draw, uint32_t start, uint32_t c
     s_water_pos_cache *wpc = nullptr;
     bool wpc_hit = false;
     if (wp_static) {
-        const uint32_t w_touch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t w_touch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         uint32_t wh = declaration_hash ^ ((uint32_t)first_t * 31u) ^ (count * 131u) ^ (wp_mask << 16);
         for (uint32_t m = wp_mask; m; m &= m - 1u) {
             const uint32_t s = __builtin_ctz(m);
@@ -14640,8 +12726,8 @@ uint32_t water_grid_index(uint32_t n, uint32_t b, uint32_t c) { return c * (n + 
 
 struct s_water_patch_cache {
     uint32_t decl_hash, first, patches, touch_epoch, stream_mask;
-    const void *s_key[PORT_VK_MAX_STREAMS], *s_data[PORT_VK_MAX_STREAMS];
-    uint32_t s_off[PORT_VK_MAX_STREAMS], s_size[PORT_VK_MAX_STREAMS], s_gen[PORT_VK_MAX_STREAMS];
+    const void *s_key[PORT_GPU_MAX_STREAMS], *s_data[PORT_GPU_MAX_STREAMS];
+    uint32_t s_off[PORT_GPU_MAX_STREAMS], s_size[PORT_GPU_MAX_STREAMS], s_gen[PORT_GPU_MAX_STREAMS];
     float *corners; // patches * k_water_patch_corner_floats
     uint8_t *valid; // patches
     uint32_t capacity;
@@ -14727,7 +12813,7 @@ void water_draw_patches(s_draw_geometry draw, uint32_t first, uint32_t patches, 
             factors = 0;
         }
     }
-    const uint32_t w_touch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+    const uint32_t w_touch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
     uint32_t w_used_mask = 0;
     const s_xenos_d3d_vertex_element *w_elems[] = {
         position, texcoord, tangent, binormal, lightmap, local_info, base_texcoord,
@@ -14736,7 +12822,7 @@ void water_draw_patches(s_draw_geometry draw, uint32_t first, uint32_t patches, 
         water_element(declaration, k_xenos_declusage_color, 2)
     };
     for (const auto *el : w_elems)
-        if (el && el->stream < PORT_VK_MAX_STREAMS)
+        if (el && el->stream < PORT_GPU_MAX_STREAMS)
             w_used_mask |= 1u << el->stream;
     bool w_static = w_used_mask != 0 && (draw.stream_mask() & w_used_mask) == w_used_mask;
     for (uint32_t m = w_used_mask; m && w_static; m &= m - 1u) {
@@ -14916,16 +13002,16 @@ void water_draw_patches(s_draw_geometry draw, uint32_t first, uint32_t patches, 
         report(0x77746634u, "water triangles whose vertex indices cannot be read (skipped)");
     if (vertex_count == 0)
         return;
-    const s_port_vk_indices indices = { 0, index_data, index_count * 4u, 4u, 0, 0 };
-    const s_port_vk_geometry geometry = { { 0, vertex_data, vertex_count * k_water_patch_floats * 4u, 0,
+    const s_port_gpu_indices indices = { 0, index_data, index_count * 4u, 4u, 0, 0 };
+    const s_port_gpu_geometry geometry = { { 0, vertex_data, vertex_count * k_water_patch_floats * 4u, 0,
                                             k_water_patch_floats * 4u, 0 }, gpu_tessellation ? 0 : &indices,
                                             k_water_patch_elements, 1u, 0 };
-    port_vk_draw(draw.packet, PORT_VK_DIRTY_STREAMS | PORT_VK_DIRTY_IB | PORT_VK_DIRTY_VDECL,
-                 gpu_tessellation ? k_water_patch_primitive : PORT_VK_PT_TRIANGLELIST, 0,
+    port_gpu_draw(draw.packet, PORT_GPU_DIRTY_STREAMS | PORT_GPU_DIRTY_IB | PORT_GPU_DIRTY_VDECL,
+                 gpu_tessellation ? k_water_patch_primitive : PORT_GPU_PT_TRIANGLELIST, 0,
                  gpu_tessellation ? vertex_count : index_count, 0, !gpu_tessellation, &geometry);
 }
 
-// The water vertex shaders' draws (vertex type water; port_vk_draw). True when handled here.
+// The water vertex shaders' draws (vertex type water; port_gpu_draw). True when handled here.
 bool water_draw(s_draw_geometry draw, const s_shader_pack_shader_info &vs_info, uint32_t primitive_type,
                 uint32_t start, uint32_t count, uint32_t indexed)
 {
@@ -14938,7 +13024,7 @@ bool water_draw(s_draw_geometry draw, const s_shader_pack_shader_info &vs_info, 
             report(0x77746635u, "a water tessellation pass outside BeginExport (skipped: it only exports)");
         return true;
     }
-    if (primitive_type == PORT_VK_PT_TRIANGLELIST && !indexed) {
+    if (primitive_type == PORT_GPU_PT_TRIANGLELIST && !indexed) {
         water_draw_patches(draw, start / 3u, count / 3u, 0, 1.0f, 1.0f); // vertex = 3 * triangle + corner
         return true;
     }
@@ -14982,18 +13068,6 @@ struct s_xe_rows {
     uint64_t chunk_mask; // bit g (0..63): any row in [4*g .. 4*g+3] is set in bits[]
 };
 
-struct s_xe_v6_float_layout {
-    uint64_t overlay_mask;
-    uint8_t table_lines; // bit 0/1: the shader reads IDs in the low/high 64 bytes
-    uint8_t first_def[64]; // first sorted literal definition in each overlaid chunk
-    // Immutable table last used by this layout, even if another shader has
-    // since replaced the bank's working set of chunk IDs.
-    mutable uint64_t table_epoch;
-    mutable uint32_t table_gen, table_offset;
-    mutable uint64_t resident_literals;
-    mutable uint16_t literal_ids[64]; // chunks with no live shadow rows
-};
-
 struct s_xe_row_run { uint16_t first, count; }; // a float bank can occupy all 256 rows
 
 // The live rows and literals for a pipeline's shaders and helper stages.
@@ -15003,7 +13077,6 @@ struct s_xe_rows_memo {
     s_xe_rows rows[k_xe_block_count];
     uint32_t literals[2];
     uint64_t shadow_chunks[2]; // chunks with at least one live float row supplied by the register shadow
-    s_xe_v6_float_layout v6_float[2];
     uint32_t fetch_slots;
     // Bound each layout's storage. Blocks that don't fit use their row bitset directly.
     s_xe_row_run runs[(sizeof(xe_system) + 16) / 32 + (sizeof(xe_bool_loop) + 16) / 32 +
@@ -15068,316 +13141,9 @@ const s_xe_dedup_literals *xe_literals_at(uint32_t index)
     return index >= 2u ? &g_xe_dedup_literals.items[index - 2u] : 0;
 }
 
-constexpr uint32_t k_xe_v6_arena_bytes = 16u << 20;
-constexpr uint32_t k_xe_v6_image_keys = 4u * 32u;
-constexpr uint32_t k_xe_v6_sampler_keys = 6u * 32u;
-static_assert(XE_V6_TABLE_START % 64u == 0 && XE_V6_TABLE_BYTES % 64u == 0, "whole cache lines in the arena");
-constexpr uint32_t k_xe_v6_max_draw_tables =
-    2u * (XE_V6_TABLE_BYTES + (k_xe_v6_image_keys + k_xe_v6_sampler_keys) * sizeof(uint32_t));
-
-struct s_xe_v6_chunk {
-    uint32_t gen;
-    uint16_t id;
-};
-
-struct s_xe_v6_overlay_chunk {
-    s_xe_v6_chunk chunk;
-    uint32_t literal_id;
-};
-
-struct s_xe_v6_bank {
-    uint32_t last_table_off, gen, literal_id, table_lines, last_shader;
-    uint64_t pure, dirty, overlay_mask, epoch;
-    const float *source;
-    const uint32_t *chunk_gen;
-    // The shader extracts the low/high 16 bits of each little-endian table word.
-    alignas(64) uint16_t ids[64];
-    s_xe_v6_chunk chunk[64];
-    s_xe_v6_overlay_chunk overlay[64];
-};
-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(s_xe_v6_bank::ids) == XE_V6_TABLE_BYTES,
-              "ABI 6 packs two chunk IDs per little-endian word");
-
-struct s_xe_v6_snapshot {
-    s_gpu_fp_buffer *buffer;
-    s_xe_v6_snapshot *next;
-};
-
-struct s_xe_v6_arena {
-    s_gpu_fp_buffer *buffer;
-    s_xe_v6_snapshot *retired;
-    uint8_t *mapped; // write-only upload memory
-    uint64_t address, recording, epoch;
-    uint32_t next_chunk, tables;
-    s_xe_v6_bank banks[2];
-};
-s_xe_v6_arena g_xe_v6_arenas[GPU_FP_MAX_FRAMES];
-uint64_t g_xe_v6_epoch;
-uint64_t g_xe_v6_bank_epoch;
-
-struct alignas(64) s_xe_v6_texture_tables {
-    xe_push_v6 push;
-    uint64_t arena_epoch;
-    uint32_t dirty_tables; // bits 0,1: VS/PS images; bits 2,3: VS/PS samplers
-    uint32_t images[2][k_xe_v6_image_keys];
-    uint32_t samplers[2][k_xe_v6_sampler_keys];
-};
-
 struct s_xe_draw_textures {
     gpu_bind_group set;
-    s_xe_v6_texture_tables *tables;
 };
-
-bool xe_v6_allocate_arena(s_gpu_fastpath *vk, s_xe_v6_arena &arena)
-{
-    // The upload allocator requires HOST_COHERENT. Each mapped arena is writable only while
-    // its frame slot is owned by the CPU, so submission publishes the writes without a mapped flush.
-    s_xe_v6_snapshot *old = 0;
-    if (arena.buffer) {
-        old = (s_xe_v6_snapshot *)malloc(sizeof(*old));
-        if (!old)
-            return false;
-    }
-    void *mapped = 0;
-    uint64_t address = 0;
-    s_gpu_fp_buffer *buffer = gpu_fp_create_upload_storage_buffer(vk, k_xe_v6_arena_bytes + 63u, &mapped, &address);
-    if (!buffer) {
-        free(old);
-        return false;
-    }
-    if (old) {
-        *old = { arena.buffer, arena.retired };
-        arena.retired = old;
-    }
-    const uint32_t align = (uint32_t)(-address & 63u);
-    arena.buffer = buffer;
-    arena.mapped = (uint8_t *)mapped + align;
-    arena.address = address + align;
-    memset(arena.mapped, 0, XE_V6_CHUNK_BYTES);
-    memset(arena.mapped + XE_V6_ZERO_TABLE, 0, XE_V6_TABLE_BYTES);
-    return true;
-}
-
-void xe_v6_release_snapshots(s_gpu_fastpath *vk, s_xe_v6_arena &arena)
-{
-    while (arena.retired) {
-        s_xe_v6_snapshot *old = arena.retired;
-        arena.retired = old->next;
-        gpu_fp_destroy_buffer(vk, old->buffer);
-        free(old);
-    }
-}
-
-void xe_v6_release_arenas(s_gpu_fastpath *vk)
-{
-    xe_flush_compute_batch();
-    for (auto &arena : g_xe_v6_arenas) {
-        xe_v6_release_snapshots(vk, arena);
-        gpu_fp_destroy_buffer(vk, arena.buffer);
-        arena = {};
-    }
-}
-
-bool xe_v6_allocate_arenas(s_gpu_fastpath *vk)
-{
-    const uint32_t count = gpu_fp_frame_count(vk);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!xe_v6_allocate_arena(vk, g_xe_v6_arenas[i])) {
-            xe_v6_release_arenas(vk);
-            return false;
-        }
-    }
-    return true;
-}
-
-void xe_v6_reset_banks(s_xe_v6_arena &arena)
-{
-    memset(arena.banks, 0, sizeof(arena.banks));
-    for (auto &bank : arena.banks) {
-        bank.epoch = ++g_xe_v6_bank_epoch;
-        bank.last_table_off = XE_V6_ZERO_TABLE;
-        bank.table_lines = 3u;
-    }
-}
-
-s_xe_v6_arena *xe_v6_prepare_arena()
-{
-    auto &arena = g_xe_v6_arenas[gpu_fp_frame_index(g_vk)];
-    if (!arena.buffer && !xe_v6_allocate_arena(g_vk, arena))
-        return 0;
-    const uint64_t serial = gpu_fp_bindless_serial(g_vk);
-    if (arena.recording == serial) {
-        if (arena.next_chunk <= XE_V6_CHUNK_COUNT - 128u &&
-            arena.tables <= k_xe_v6_arena_bytes - k_xe_v6_max_draw_tables - 4096u)
-            return &arena;
-        // Reserve a whole draw's worst case (plus compute batch table headroom) before writing anything.
-        // Flush any pending compute batch so its table stays inside the old arena snapshot.
-        xe_flush_compute_batch();
-        if (!xe_v6_allocate_arena(g_vk, arena))
-            return 0;
-    } else {
-        // Frame begin has waited for this slot's fence.
-        xe_flush_compute_batch();
-        xe_v6_release_snapshots(g_vk, arena);
-    }
-    arena.recording = serial;
-    arena.epoch = ++g_xe_v6_epoch;
-    arena.next_chunk = 1;
-    arena.tables = XE_V6_TABLE_START;
-    xe_v6_reset_banks(arena);
-    return &arena;
-}
-
-template<size_t N>
-uint32_t xe_v6_write_table(s_xe_v6_arena &arena, const uint32_t (&ids)[N], uint32_t count)
-{
-    if (count == 0)
-        return XE_V6_ZERO_TABLE;
-    // These CPU arrays and the arena reservation both cover the last whole line.
-    // The shader only indexes the first count words of its snapshot.
-    static_assert(N % 16 == 0, "whole cache lines in the descriptor table");
-    const uint32_t offset = arena.tables;
-    const uint32_t bytes = ((count + 15u) & ~15u) * sizeof(uint32_t);
-    for (uint32_t i = 0; i < bytes; i += 64)
-        __builtin_memcpy_inline(arena.mapped + offset + i, ids + i / sizeof(*ids), 64);
-    arena.tables += bytes;
-    return offset;
-}
-
-uint32_t xe_v6_chunk_table(s_xe_v6_arena &arena, uint32_t stage, const s_port_vk_draw &draw,
-                           const s_xe_rows_memo &live, const s_shader_pack_xenos *shader)
-{
-    s_xe_v6_bank &bank = arena.banks[stage];
-    const uint64_t active = live.rows[k_xe_block_float_vs + stage].chunk_mask;
-    const uint32_t gen = stage ? draw.ps_float_gen : draw.vs_float_gen;
-    if (!active && gen)
-        return XE_V6_ZERO_TABLE;
-    const float *source = stage ? g_shadows.pixel_float : g_shadows.vertex_float;
-    const uint32_t *chunk_gen = stage ? draw.ps_chunk_gen : draw.vs_chunk_gen;
-    if (bank.source != source || bank.chunk_gen != chunk_gen || gen < bank.gen) {
-        memset(bank.chunk, 0, sizeof(bank.chunk));
-        memset(bank.overlay, 0, sizeof(bank.overlay));
-        bank.source = source;
-        bank.chunk_gen = chunk_gen;
-        bank.pure = 0;
-        bank.overlay_mask = 0;
-        bank.dirty = UINT64_MAX;
-        bank.gen = 0;
-        bank.epoch = ++g_xe_v6_bank_epoch;
-    }
-    if (!active)
-        return XE_V6_ZERO_TABLE;
-    // ABI 6 float rows and literals belong to this shader alone, including when
-    // the other stage or a pipeline helper changes.
-    const uint32_t shader_index = stage ? live.ps : live.vs;
-    if (gen && bank.gen == gen && bank.last_shader == shader_index)
-        return bank.last_table_off;
-    const auto &layout = live.v6_float[stage];
-    const uint64_t shadow_chunks = live.shadow_chunks[stage];
-    const auto *changes = chunk_gen == g_decoded.banks[stage].chunks ? record_changes_for(&draw) : nullptr;
-    if (bank.gen != gen) {
-        const bool consecutive = bank.gen && changes && bank.gen == changes->float_gen[stage];
-        bank.dirty |= consecutive ? changes->chunks[stage] : changed_float_chunks(chunk_gen, bank.gen, gen);
-        bank.gen = gen;
-        bank.last_shader = SHADER_PACK_NOT_FOUND;
-    }
-    if (gen && layout.table_epoch == bank.epoch && layout.table_gen &&
-        (layout.table_gen == gen || !source || !shadow_chunks ||
-         (changes && layout.table_gen == changes->float_gen[stage] && !(changes->chunks[stage] & shadow_chunks)))) {
-        layout.table_gen = gen;
-        return layout.table_offset;
-    }
-    bank.last_shader = shader_index;
-    // Inactive IDs can stay resident: only the layout's active chunks are read. A pure
-    // shadow chunk remains usable across shader switches until its generation changes.
-    const uint64_t overlay = layout.overlay_mask;
-    const uint32_t literal_id = live.literals[stage];
-    const uint64_t pure = active & ~overlay;
-    const uint64_t dirty = gen || !source ? bank.dirty : UINT64_MAX;
-    const uint64_t installed = bank.literal_id == literal_id ? bank.overlay_mask : 0u;
-    uint64_t patch = (pure & ~bank.pure) | (overlay & ~installed) | (dirty & active & shadow_chunks);
-    const bool covered = !(layout.table_lines & ~bank.table_lines);
-    if (layout.table_epoch != bank.epoch)
-        layout.resident_literals = 0;
-    auto remember_table = [&] {
-        layout.table_epoch = bank.epoch;
-        layout.table_gen = gen;
-        layout.table_offset = bank.last_table_off;
-        return bank.last_table_off;
-    };
-    if (!patch && covered)
-        return remember_table();
-    bool changed = false;
-    while (patch) {
-        const uint32_t c = (uint32_t)__builtin_ctzll(patch);
-        patch &= patch - 1u;
-        const uint64_t bit = 1ull << c;
-        uint16_t id = 0;
-        const bool shadow = source && (shadow_chunks & bit);
-        const uint32_t stamp = shadow ? (chunk_gen ? chunk_gen[c] : gen) : 0u;
-        const bool unversioned = shadow && !gen;
-        if (layout.resident_literals & bit) {
-            id = layout.literal_ids[c];
-        } else if (overlay & bit) {
-            auto &entry = bank.overlay[c];
-            if (unversioned || entry.literal_id != literal_id || entry.chunk.gen != stamp) {
-                id = (uint16_t)arena.next_chunk++;
-                // Finish the overlay in ordinary RAM, then write the upload cache line once.
-                alignas(16) [[clang::uninitialized]] uint8_t bytes[XE_V6_CHUNK_BYTES];
-                if (shadow)
-                    __builtin_memcpy(bytes, source + c * 16u, sizeof(bytes));
-                else
-                    __builtin_memset(bytes, 0, sizeof(bytes));
-                for (uint32_t i = layout.first_def[c]; i < shader->def_count && (shader->defs[i].reg >> 2) == c; ++i) {
-                    const auto &def = shader->defs[i];
-                    __builtin_memcpy(bytes + (def.reg & 3u) * 16u, def.value, 16u);
-                }
-                __builtin_memcpy(arena.mapped + id * XE_V6_CHUNK_BYTES, bytes, sizeof(bytes));
-                entry = unversioned ? s_xe_v6_overlay_chunk {} : s_xe_v6_overlay_chunk { { stamp, id }, literal_id };
-            } else {
-                id = entry.chunk.id;
-            }
-            if (!(shadow_chunks & bit)) {
-                layout.literal_ids[c] = id;
-                layout.resident_literals |= bit;
-            }
-        } else if (shadow) {
-            auto &entry = bank.chunk[c];
-            if (unversioned || !entry.id || entry.gen != stamp) {
-                id = (uint16_t)arena.next_chunk++;
-                __builtin_memcpy(arena.mapped + id * XE_V6_CHUNK_BYTES, source + c * 16u, XE_V6_CHUNK_BYTES);
-                entry = unversioned ? s_xe_v6_chunk {} : s_xe_v6_chunk { stamp, id };
-            } else {
-                id = entry.id;
-            }
-        }
-        changed |= bank.ids[c] != id;
-        bank.ids[c] = id;
-    }
-    bank.pure = (bank.pure | pure) & ~overlay;
-    bank.dirty &= ~(active & shadow_chunks);
-    if (overlay) {
-        bank.literal_id = literal_id;
-        bank.overlay_mask = overlay;
-    } else {
-        bank.overlay_mask &= ~pure;
-    }
-    if (changed || !covered) {
-        // Publish an immutable table. A later shader needing an unwritten line
-        // gets a new snapshot even if every ID it needs is still installed.
-        const uint32_t offset = arena.tables;
-        uint8_t *dst = arena.mapped + offset;
-        if (layout.table_lines & 1u)
-            __builtin_memcpy_inline(dst, bank.ids, 64);
-        if (layout.table_lines & 2u)
-            __builtin_memcpy_inline(dst + 64, bank.ids + 32, 64);
-        bank.table_lines = layout.table_lines;
-        bank.last_table_off = offset;
-        arena.tables = offset + sizeof(bank.ids);
-    }
-    return remember_table();
-}
-
 
 // Cached xe_system block + lightweight key so consecutive draws with unchanged system state skip fill + memcmp.
 struct s_xe_sys_cache {
@@ -15427,7 +13193,7 @@ struct s_xe_buffer {
 // The device copy of memory memexport writes (s_export_buffer's counterpart): the guest bytes as the Xenos would
 // leave them (formats and byte order of the stream constant), at a device address the shaders write and read.
 // The memory is also the CPU's, which reads and writes it in host order: `endian` is the swap between the two (a
-// texture export's, port_vk_begin_texture_export: the texture format's GPUENDIAN; a vertex or index buffer export's:
+// texture export's, port_gpu_begin_texture_export: the texture format's GPUENDIAN; a vertex or index buffer export's:
 // the Endian128 of the stream constants its draws export with, xe_stream_endian). The copy is made from the memory with
 // the swap applied; a CPU lock writes it back with the swap undone (xe_export_lock, xe_buffer_lock), and once the CPU
 // holds the whole copy so (cpu_current) the memory is its contents again: the CPU may rewrite it
@@ -15476,7 +13242,7 @@ gpu_pipeline_layout g_xe_layout;
 gpu_bind_group g_xe_constant_set[GPU_FRAMES_MAX];
 uint32_t g_xe_ring_address[GPU_FRAMES_MAX][2];
 // The translated shaders reach vertex streams and memexport destinations by device address (caps.buffer_device_address:
-// Vulkan), else (Direct3D 12) by byte offsets into the buffers each draw binds as views (xe_location).
+// Metal's gpuAddress), else by byte offsets into the buffers each draw binds as views (xe_location).
 bool g_xe_device_addresses;
 s_xe_block_cache *g_xe_blocks; // [k_xe_block_count]
 t_list<s_xe_pipeline_entry> g_xe_pipelines;
@@ -15518,7 +13284,7 @@ t_list<s_xe_texture_set> g_xe_texture_sets;
 s_map g_xe_texture_set_index; // hash -> head of collision chain (index + 1)
 uint32_t g_xe_texture_set_epoch; // the backend view epoch the cached sets were made at (gpu_view_epoch)
 // cached sets before they are all dropped
-const uint32_t k_xe_texture_set_cap = 4096;
+const uint32_t k_xe_texture_set_cap = 1024;
 
 // Per-sampler-slot resolved view/type/sampler cache (keyed by draw->sampler_gen[s] and global epochs).
 struct s_xe_slot_cache {
@@ -15537,16 +13303,15 @@ struct s_xe_slot_cache {
     uint8_t skip_gamma;
     uint8_t sampler_valid_mask;
     uint8_t last_state_valid;
-    s_port_vk_sampler_state last_state;
+    s_port_gpu_sampler_state last_state;
     gpu_view view;
     gpu_view array_view;
     gpu_sampler sampler[6];
-    s_gpu_fp_bindless_token *view_token, *array_view_token;
     uint32_t sampler_entry[6];
 };
-s_xe_slot_cache g_xe_slot_cache[PORT_VK_SAMPLER_COUNT];
+s_xe_slot_cache g_xe_slot_cache[PORT_GPU_SAMPLER_COUNT];
 
-// 512-slot (256 buckets x 2 ways) xe_texture_set() cache keyed by (m0, m1, meta_count) for partially updating bindless tables.
+// 512-slot (256 buckets x 2 ways) xe_texture_set() cache keyed by (m0, m1, meta_count).
 struct alignas(64) s_xe_last_texture_set {
     uint32_t valid;
     uint32_t meta_count;
@@ -15560,14 +13325,12 @@ struct alignas(64) s_xe_last_texture_set {
     uint32_t draw_scale;
     uint32_t linear_gamma_mask;
     uint32_t stamped_frame;
-    uint64_t bindless_recording, bindless_revision;
     gpu_bind_group set;
-    uint32_t slot_gen[PORT_VK_SAMPLER_COUNT];
-    uint32_t slot_entry_index[PORT_VK_SAMPLER_COUNT];
+    uint32_t slot_gen[PORT_GPU_SAMPLER_COUNT];
+    uint32_t slot_entry_index[PORT_GPU_SAMPLER_COUNT];
 };
 const uint32_t k_xe_tex_set_cache_size = 512u;
 s_xe_last_texture_set g_xe_last_tex_set[k_xe_tex_set_cache_size];
-s_xe_v6_texture_tables g_xe_v6_texture_tables[k_xe_tex_set_cache_size];
 uint8_t g_xe_tex_rr[k_xe_tex_set_cache_size / 2u];
 
 struct s_xe_small_block_ring {
@@ -15586,8 +13349,6 @@ void xe_invalidate_sampler_caches()
 {
     memset(g_xe_slot_cache, 0, sizeof(g_xe_slot_cache));
     memset(g_source_samp_cache, 0, sizeof(g_source_samp_cache));
-    memset(g_source_tex_cache, 0, sizeof(g_source_tex_cache));
-    memset(g_source_tex_key_cache, 0, sizeof(g_source_tex_key_cache));
     xe_invalidate_tex_set_cache();
 }
 
@@ -15649,7 +13410,6 @@ struct s_xe_pipeline_fast_cache {
     s_xe_static_state static_state;
     s_gpu_pipeline *pipeline;
     s_gpu_graphics_state state;
-    s_gpu_fp_dynamic_state dynamic_state;
 };
 const uint32_t k_xe_pipe_fast_size = 1024u;
 s_xe_pipeline_fast_cache g_xe_pipe_fast[k_xe_pipe_fast_size];
@@ -15664,10 +13424,7 @@ inline s_xe_pipeline_fast_cache &xe_pipe_fast_slot(const s_xe_rows_memo &live, u
 
 void xe_bind_graphics_pipeline(const s_xe_pipeline_fast_cache &graphics)
 {
-    if (g_vk)
-        gpu_fp_bind_pipeline_dyn(g_vk, graphics.pipeline, &graphics.dynamic_state);
-    else
-        gpu_cmd_bind_pipeline_state(g_gpu, graphics.pipeline, &graphics.state);
+    gpu_cmd_bind_pipeline_state(g_gpu, graphics.pipeline, &graphics.state);
 }
 uint32_t g_xe_bool_loop_gen;
 uint32_t g_xe_fetch_buf_gen;
@@ -16010,9 +13767,6 @@ void xe_invalidate_draw_caches()
     memset(g_xe_pipe_fast, 0, sizeof(g_xe_pipe_fast));
     xe_invalidate_sampler_caches();
     g_xe_offsets.frame = 0;
-    if (g_xe_abi6)
-        for (auto &arena : g_xe_v6_arenas)
-            xe_v6_reset_banks(arena);
     g_xe_sys_cache.valid = 0;
     memset(g_xe_sys_ring, 0, sizeof(g_xe_sys_ring));
     memset(g_xe_bool_ring, 0, sizeof(g_xe_bool_ring));
@@ -16024,21 +13778,6 @@ void xe_invalidate_draw_caches()
     g_vp_cache.frame = 0;
     if (g_xe_blocks != 0)
         memset(g_xe_blocks, 0, k_xe_block_count * sizeof(*g_xe_blocks));
-}
-
-void xe_v6_rows_of_module(const s_shader_pack_xenos_module_meta &meta, s_xe_rows rows[k_xe_block_count])
-{
-    rows[k_xe_block_system].bits[0] |= meta.system_rows;
-    for (uint32_t i = 0; i < 8; ++i)
-        if (meta.bool_mask[i])
-            rows[k_xe_block_bool_loop].bits[0] |= 1u << (i / 4u);
-    for (uint32_t i = 0; i < 8; ++i)
-        if (meta.loop_mask & (15u << (i * 4u)))
-            rows[k_xe_block_bool_loop].bits[0] |= 1u << (2u + i);
-    for (uint32_t i = 0; i < 3; ++i)
-        rows[k_xe_block_fetch].bits[i] |= meta.fetch_rows[i];
-    for (uint32_t i = 0; i < 4; ++i)
-        rows[k_xe_block_vertex_fetch].bits[i] |= meta.vertex_fetch_rows[i];
 }
 
 uint32_t xe_fetch_slots(const s_xe_rows &rows)
@@ -16053,23 +13792,8 @@ uint32_t xe_fetch_slots(const s_xe_rows &rows)
     return slots;
 }
 
-void xe_v6_float_rows(const s_shader_pack_xenos *shader, s_xe_rows &rows)
-{
-    if (!shader)
-        return;
-    const auto &meta = *shader->module_meta;
-    memcpy(rows.bits, meta.direct_float_mask, sizeof(rows.bits));
-    for (uint32_t r = meta.relative_lo; r < meta.relative_hi_exclusive; ++r)
-        rows.bits[r >> 5] |= 1u << (r & 31u);
-}
-
 void xe_rows_of_module(uint32_t module, s_xe_rows rows[k_xe_block_count])
 {
-    if (g_xe_abi6) {
-        if (const auto *meta = shader_pack_xenos_get_module_meta(g_pack, module))
-            xe_v6_rows_of_module(*meta, rows);
-        return;
-    }
     const s_xe_rows *module_rows = xe_module_rows(module);
     for (uint32_t b = 0; b < k_xe_block_count; b++) {
         if (module_rows == 0) {
@@ -16118,23 +13842,17 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
     if (kind == k_xe_pipeline_tessellated)
         for (uint32_t helper = 0; helper < 2; helper++)
             xe_rows_of_module(shader_pack_xenos_helper(g_pack, helper), memo.rows);
-    if (g_xe_abi6) {
-        xe_v6_float_rows(vs, memo.rows[k_xe_block_float_vs]);
-        xe_v6_float_rows(ps, memo.rows[k_xe_block_float_ps]);
-    }
     memo.fetch_slots = xe_fetch_slots(memo.rows[k_xe_block_fetch]);
     uint32_t run_count = 0;
     for (uint32_t b = 0; b < k_xe_block_count; b++) {
         memo.rows[b].chunk_mask = xe_rows_compute_chunk_mask(memo.rows[b].bits);
         memo.first_run[b] = (uint8_t)run_count;
-        if (!g_xe_abi6 || (b != k_xe_block_float_vs && b != k_xe_block_float_ps)) {
-            for (uint32_t r = 0, n; (n = xe_rows_next_run(memo.rows[b], k_xe_block_size[b] / 16u, &r)); r += n) {
-                if (run_count == sizeof(memo.runs) / sizeof(memo.runs[0])) {
-                    run_count = memo.first_run[b];
-                    break;
-                }
-                memo.runs[run_count++] = { (uint16_t)r, (uint16_t)n };
+        for (uint32_t r = 0, n; (n = xe_rows_next_run(memo.rows[b], k_xe_block_size[b] / 16u, &r)); r += n) {
+            if (run_count == sizeof(memo.runs) / sizeof(memo.runs[0])) {
+                run_count = memo.first_run[b];
+                break;
             }
+            memo.runs[run_count++] = { (uint16_t)r, (uint16_t)n };
         }
     }
     memo.first_run[k_xe_block_count] = (uint8_t)run_count;
@@ -16146,23 +13864,13 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
         memo.shadow_chunks[s] = rows.chunk_mask;
         if (rows.chunk_mask == 0)
             continue;
-        uint32_t index;
-        const uint32_t *mask;
-        if (g_xe_abi6) {
-            index = metas[s]->index + 2u;
-            mask = metas[s]->overlay->literal_row_mask;
-            for (uint32_t i = 0; i < 8; ++i)
-                if (rows.bits[i])
-                    memo.v6_float[s].table_lines |= 1u << (i / 4u);
-        } else {
-            index = xe_float_literal_index(entries[s], metas[s]);
-            if (index == 0)
-                return 0;
-            const s_xe_dedup_literals *literals = xe_literals_at(index);
-            if (literals == 0 || (rows.chunk_mask & literals->mask.chunk_mask) == 0)
-                continue;
-            mask = literals->mask.bits;
-        }
+        const uint32_t index = xe_float_literal_index(entries[s], metas[s]);
+        if (index == 0)
+            return 0;
+        const s_xe_dedup_literals *literals = xe_literals_at(index);
+        if (literals == 0 || (rows.chunk_mask & literals->mask.chunk_mask) == 0)
+            continue;
+        const uint32_t *mask = literals->mask.bits;
         uint32_t overlap[k_xe_block_rows / 32u];
         uint32_t shadow[k_xe_block_rows / 32u];
         for (uint32_t i = 0; i < k_xe_block_rows / 32u; i++) {
@@ -16173,16 +13881,6 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
         if (overlays != 0) {
             memo.literals[s] = index;
             memo.shadow_chunks[s] = xe_rows_compute_chunk_mask(shadow);
-            if (g_xe_abi6) {
-                auto &layout = memo.v6_float[s];
-                layout.overlay_mask = overlays;
-                for (uint32_t i = 0; i < metas[s]->def_count;) {
-                    const uint32_t c = metas[s]->defs[i].reg >> 2;
-                    layout.first_def[c] = (uint8_t)i++;
-                    while (i < metas[s]->def_count && (metas[s]->defs[i].reg >> 2) == c)
-                        ++i;
-                }
-            }
         }
     }
     memo.kind = kind;
@@ -16234,41 +13932,18 @@ bool xenos_startup()
         g_xe_constant_set[i] = gpu_bind_group_allocate(g_gpu, g_xe_set_layout[XE_SET_CONSTANTS], k_gpu_bind_persistent);
         if (g_xe_constant_set[i] == GPU_NULL_HANDLE)
             return false;
-        for (uint32_t b = 0; b < k_xe_block_count; b++) {
-            if (!g_xe_abi6 || (b != k_xe_block_float_vs && b != k_xe_block_float_ps))
-                gpu_bind_write_buffer(g_gpu, g_xe_constant_set[i], b, 0, k_gpu_binding_uniform_buffer_dynamic,
-                                      g_rings[i].buffer, 0, k_xe_block_size[b]);
-        }
+        for (uint32_t b = 0; b < k_xe_block_count; b++)
+            gpu_bind_write_buffer(g_gpu, g_xe_constant_set[i], b, 0, k_gpu_binding_uniform_buffer_dynamic,
+                                  g_rings[i].buffer, 0, k_xe_block_size[b]);
         if (g_xe_device_addresses)
             gpu_buffer_device_address(g_gpu, g_rings[i].buffer, &g_xe_ring_address[i][0], &g_xe_ring_address[i][1]);
     }
     g_xe_blocks = (s_xe_block_cache *)calloc(k_xe_block_count, sizeof(s_xe_block_cache));
-    if (g_xe_blocks == 0)
-        return false;
-    if (g_xe_abi6) {
-        const s_gpu_image *dummies[] = { g_dummy_2d, g_dummy_3d, g_dummy_cube, g_dummy_array };
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (!dummies[i])
-                return false;
-            const gpu_view view = gpu_image_view(g_gpu, dummies[i]);
-            if (view == GPU_NULL_HANDLE)
-                return false;
-            gpu_fp_bindless_set_dummy_view(g_vk, i, view);
-        }
-        gpu_fp_bindless_set_dummy_sampler(g_vk, g_default_sampler);
-    }
-    return true;
+    return g_xe_blocks != 0;
 }
 
 void xenos_shutdown()
 {
-    if (g_xe_abi6) {
-        gpu_fp_bindless_destroy(g_vk);
-        xe_v6_release_arenas(g_vk);
-    }
-#ifdef HALO3_64BIT
-    xe_readback_shutdown();
-#endif
     for (uint32_t i = 0; i < g_xe_pipelines.count; i++)
         gpu_pipeline_destroy(g_gpu, g_xe_pipelines.items[i].pipeline);
     for (uint32_t i = 0; i < g_xe_compute.count; i++)
@@ -16755,7 +14430,7 @@ void xe_bool_loop_constants(xe_bool_loop *out)
         memset(out->loops + 16, 0, 64);
 }
 
-const void *xe_bool_loop_data(const s_port_vk_draw *draw, uint32_t gen)
+const void *xe_bool_loop_data(const s_port_gpu_draw *draw, uint32_t gen)
 {
     static_assert(offsetof(xe_bool_loop, loops) == 8 * sizeof(uint32_t), "decoded flow register layout");
     if (draw == &g_decoded.draw && g_shadows.vertex_bool && g_shadows.pixel_bool &&
@@ -16797,10 +14472,10 @@ static bool xe_is_depth_edge_shader(const s_shader_pack_xenos *ps)
     return xe_starts_with(s, "hud_camera") || strcmp(s, "sniper_scope") == 0;
 }
 
-void xe_fetch_constants(const s_port_vk_draw *draw, const s_xe_rows &rows,
+void xe_fetch_constants(const s_port_gpu_draw *draw, const s_xe_rows &rows,
                         uint32_t linear_gamma_mask, uint32_t slots, bool scale_depth_edge)
 {
-    static_assert(PORT_VK_SAMPLER_COUNT <= 32, "one Xenos fetch constant per sampler slot");
+    static_assert(PORT_GPU_SAMPLER_COUNT <= 32, "one Xenos fetch constant per sampler slot");
     static_assert(offsetof(xe_fetch, derived) == 48u * 16u, "xe_fetch: 48 rows of constants, then one derived row each");
     auto &shadow = g_xe_fetch_shadow;
     const uint32_t gen = draw ? draw->samplers_any_gen : 0;
@@ -16828,8 +14503,8 @@ void xe_fetch_constants(const s_port_vk_draw *draw, const s_xe_rows &rows,
         const uint32_t n = (uint32_t)__builtin_ctz(slots);
         slots &= slots - 1u;
         uint32_t *c = shadow.data.constants[n];
-        if (draw != 0 && n < PORT_VK_SAMPLER_COUNT && draw->samplers[n].bound) {
-            const s_port_vk_sampler &slot = draw->samplers[n];
+        if (draw != 0 && n < PORT_GPU_SAMPLER_COUNT && draw->samplers[n].bound) {
+            const s_port_gpu_sampler &slot = draw->samplers[n];
             memcpy(c, slot.texture.source.fetch_constant, 24);
             // the sampler's fields the translated shaders read themselves (no host sampler state covers them: the
             // stacked fetches' layer addressing and filtering, xenos_spirv io.odin sample_stacked) as the hardware
@@ -16954,7 +14629,6 @@ s_xe_export *xe_export_for(const void *base, uint32_t size, uint32_t texture, ui
         if (keep_gpu) {
             // the new buffer's guest bytes are uploaded ahead of the frame (its first upload); the copy runs in the
             // frame, after the exports that wrote the old one
-            xe_flush_compute_batch();
             gpu_cmd_copy_buffer(g_gpu, e->buffer, 0, made, 0, e->size);
             if (!gpu_rendering(g_gpu, 0, 0))
                 clear_pass_attachments();
@@ -17057,7 +14731,7 @@ void xe_exports_forget(const void *base, uint32_t size)
     }
 }
 
-// The ranges queued since the render thread last looked (port_vk_memory_placed, port_vk_memory_streamed): the exports
+// The ranges queued since the render thread last looked (port_gpu_memory_placed, port_gpu_memory_streamed): the exports
 // they replace are dropped.
 void xe_apply_placements()
 {
@@ -17102,7 +14776,7 @@ void xe_apply_placements()
 // the image is an R8G8B8A8 one of those bytes, whose view swizzle puts each component where the format's GPUENDIAN
 // swap and conversion (xenos_texture_convert) would. false: the memory is no texture export's (the caller converts the
 // texture as usual); true: *out is the view, GPU_NULL_HANDLE (a dummy texture) when the image cannot be made.
-bool xe_exported_texture_view(const s_port_vk_texture *texture, uint32_t image_dim, gpu_view *out,
+bool xe_exported_texture_view(const s_port_gpu_texture *texture, uint32_t image_dim, gpu_view *out,
                               s_gpu_image **out_image)
 {
     *out = GPU_NULL_HANDLE;
@@ -17193,7 +14867,6 @@ bool xe_exported_texture_view(const s_port_vk_texture *texture, uint32_t image_d
         view->height = desc.height;
     }
     if (view->written != e->written) {
-        xe_flush_compute_batch();
         gpu_cmd_copy_buffer_to_image(g_gpu, e->buffer, (uint32_t)(memory - export_base),
                                      level.row_pitch_bytes / 4u, view->image, desc.width, desc.height);
         if (!gpu_rendering(g_gpu, 0, 0))
@@ -17206,123 +14879,19 @@ bool xe_exported_texture_view(const s_port_vk_texture *texture, uint32_t image_d
     return true;
 }
 
-// A lock consumes the bytes immediately. Vulkan can put all of its copies after the exporting draws on the same
-// queue, then make the bytes visible to the CPU with one frame fence. The staging allocation is reused across locks.
+// A lock consumes the bytes immediately: each range is downloaded from its export's buffer.
 struct s_xe_readback_range {
     s_xe_export *exported;
     uint32_t from, to, endian;
     bool take_ownership;
 };
 
-#ifdef HALO3_64BIT
-// Small buffer exports that the CPU has locked before are likely to be locked again (the ripple event buffers
-// alternate between GPU exports and CPU writes). Snapshot at EndExport, before the scene is rendered.
-// A later writer changes the version and present can still capture the final contents.
-const uint32_t k_xe_prefetch_bytes = 16u << 10;
-struct s_xe_readback_snapshot {
-    const void *base;
-    s_gpu_buffer *staging;
-    uint32_t locked_frame, copied_frame, slot, written;
-    bool prefix, pending;
-};
-s_xe_readback_snapshot g_xe_snapshots[4];
-
-s_xe_readback_snapshot *xe_readback_snapshot(const void *base)
-{
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
-        if (snapshot.base == base)
-            return &snapshot;
-    return 0;
-}
-
-void xe_readback_track(const s_xe_export &e)
-{
-    if (e.texture != 0 || e.size == 0 || e.size > k_xe_prefetch_bytes || (e.size & 3u) != 0)
-        return;
-    s_xe_readback_snapshot *snapshot = xe_readback_snapshot(e.base);
-    if (snapshot == 0) {
-        snapshot = &g_xe_snapshots[0];
-        for (s_xe_readback_snapshot &candidate : g_xe_snapshots)
-            if (candidate.base == 0 ||
-                g_frame_serial - candidate.locked_frame > g_frame_serial - snapshot->locked_frame)
-                snapshot = &candidate;
-        snapshot->base = e.base;
-        snapshot->copied_frame = 0;
-    }
-    snapshot->locked_frame = g_frame_serial;
-}
-
-void xe_readback_prefetch(const void *ended)
-{
-    if (g_gpu->caps.kind != k_gpu_backend_vulkan || gpu_occlusion_active(g_gpu))
-        return;
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots) {
-        if (!snapshot.base || (ended && ended != snapshot.base) || g_frame_serial - snapshot.locked_frame > 120u)
-            continue;
-        uint32_t offset;
-        const s_xe_export *e = xe_export_containing(snapshot.base, &offset);
-        if (e == 0 || offset != 0 || e->texture != 0 || e->cpu_current || e->size == 0 ||
-            e->size > k_xe_prefetch_bytes || (e->size & 3u) != 0 ||
-            (snapshot.copied_frame != 0 && e->written == snapshot.written))
-            continue;
-        if (snapshot.staging == 0)
-            snapshot.staging = gpu_buffer_create(g_gpu, k_xe_prefetch_bytes, k_gpu_buffer_transfer_dst,
-                                                 k_gpu_memory_readback);
-        if (snapshot.staging == 0)
-            continue;
-        if (ended) {
-            xe_flush_compute_batch();
-            if (!g_vk || !gpu_fp_copy_readback_prefix(g_vk, e->buffer, snapshot.staging, e->size))
-                continue;
-        } else {
-            xe_flush_compute_batch();
-            gpu_cmd_copy_buffer(g_gpu, e->buffer, 0, snapshot.staging, 0, e->size);
-        }
-        snapshot.prefix = ended != nullptr;
-        snapshot.pending = true;
-        snapshot.written = e->written;
-        snapshot.copied_frame = g_frame_serial;
-        snapshot.slot = gpu_frame_index(g_gpu);
-    }
-}
-
-void xe_readback_prefetch_failed()
-{
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
-        if (snapshot.copied_frame == g_frame_serial)
-            snapshot.copied_frame = 0;
-}
-
-void xe_readback_slot_reused(uint32_t slot)
-{
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
-        if (snapshot.slot == slot)
-            snapshot.pending = false;
-}
-
-void xe_readback_shutdown()
-{
-    if (g_xe_readback != 0)
-        gpu_buffer_destroy(g_gpu, g_xe_readback);
-    g_xe_readback = 0;
-    g_xe_readback_capacity = 0;
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
-        if (snapshot.staging != 0)
-            gpu_buffer_destroy(g_gpu, snapshot.staging);
-    memset(g_xe_snapshots, 0, sizeof(g_xe_snapshots));
-}
-#endif
-
 struct s_xe_readbacks {
     bool finished = false;
     bool read_back = false;
     bool texture_lock;
-    bool track_prefetch;
-#ifdef HALO3_64BIT
-    t_list<s_xe_readback_range> ranges = {};
-#endif
 
-    explicit s_xe_readbacks(bool texture, bool track = true) : texture_lock(texture), track_prefetch(track && !texture) {}
+    explicit s_xe_readbacks(bool texture) : texture_lock(texture) {}
 
     void apply(const s_xe_readback_range &range, const uint8_t *staged)
     {
@@ -17363,140 +14932,18 @@ struct s_xe_readbacks {
                                 : "a CPU lock of exported memory failed to read it back (the memory keeps what it held)");
     }
 
-#ifdef HALO3_64BIT
-    // vkCmdCopyBuffer's transfer barriers include host reads. Keep the legacy path for sizes that cannot be
-    // represented in one staging buffer, active queries, and failures before the batch can be submitted.
-    bool batch()
-    {
-        uint64_t size = 0;
-        for (uint32_t i = 0; i < ranges.count; i++) {
-            const s_xe_readback_range &range = ranges.items[i];
-            const uint32_t bytes = range.to - range.from;
-            if (bytes == 0 || (bytes & 3u) != 0)
-                return false;
-            size += ((uint64_t)bytes + 3u) & ~3ull;
-        }
-        if (size > 0x7fffffffu || gpu_occlusion_active(g_gpu))
-            return false;
-        if (g_xe_readback_capacity < size) {
-            uint32_t capacity = 4096u;
-            while (capacity < size)
-                capacity *= 2u;
-            s_gpu_buffer *staging = gpu_buffer_create(g_gpu, capacity, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
-            if (staging == 0)
-                return false;
-            if (g_xe_readback != 0)
-                gpu_buffer_destroy(g_gpu, g_xe_readback);
-            g_xe_readback = staging;
-            g_xe_readback_capacity = capacity;
-        }
-        const uint8_t *mapped = (const uint8_t *)gpu_buffer_mapped(g_gpu, g_xe_readback);
-        if (mapped == 0 || !begin_frame())
-            return false;
-        xe_flush_compute_batch();
-        uint32_t offset = 0;
-        for (uint32_t i = 0; i < ranges.count; i++) {
-            const s_xe_readback_range &range = ranges.items[i];
-            const uint32_t bytes = range.to - range.from;
-            gpu_cmd_copy_buffer(g_gpu, range.exported->buffer, range.from, g_xe_readback, offset, bytes);
-            offset += (bytes + 3u) & ~3u;
-        }
-
-        const gpu_result result = finish_frame_wait();
-        finished = true;
-        if (result != k_gpu_ok) {
-            report(0x78657262u, "submitting or waiting for the export readback batch failed");
-            // A failed wait may leave the buffer in flight. Retire it before another lock can use it.
-            gpu_buffer_retire(g_gpu, g_xe_readback);
-            g_xe_readback = 0;
-            g_xe_readback_capacity = 0;
-            return true;
-        }
-        gpu_buffer_invalidate(g_gpu, g_xe_readback);
-        offset = 0;
-        for (uint32_t i = 0; i < ranges.count; i++) {
-            const s_xe_readback_range &range = ranges.items[i];
-            apply(range, mapped + offset);
-            offset += (range.to - range.from + 3u) & ~3u;
-        }
-        return true;
-    }
-
-    // One matching snapshot is the common buffer-lock case. Mixed or overlapping ranges use the ordered batch.
-    const char *prefetched()
-    {
-        if (texture_lock || ranges.count != 1)
-            return nullptr;
-        const s_xe_readback_range &range = ranges.items[0];
-        const s_xe_readback_snapshot *snapshot = xe_readback_snapshot(range.exported->base);
-        if (snapshot == 0 || snapshot->copied_frame == 0 || snapshot->written != range.exported->written)
-            return nullptr;
-        // Once the slot has been reused, begin_frame has already waited for this copy.
-        if (snapshot->pending) {
-            const bool ready = snapshot->prefix ? gpu_fp_wait_readback_prefix(g_vk, snapshot->slot)
-                                                : gpu_frame_wait(g_gpu, snapshot->slot) == k_gpu_ok;
-            if (!ready)
-                return nullptr;
-        }
-        const uint8_t *mapped = (const uint8_t *)gpu_buffer_mapped(g_gpu, snapshot->staging);
-        if (mapped == 0)
-            return nullptr;
-        gpu_buffer_invalidate(g_gpu, snapshot->staging);
-        apply(range, mapped + range.from);
-        return snapshot->prefix ? "prefetched-prefix" : "prefetched";
-    }
-
-    void flush()
-    {
-        if (ranges.count == 0)
-            return;
-        const long long started = g_frame_trace.on ? frame_stats_now() : 0;
-        const char *ready = prefetched();
-        const bool batched = !ready && batch();
-        if (!ready && !batched)
-            for (uint32_t i = 0; i < ranges.count; i++)
-                download(ranges.items[i]);
-        if (track_prefetch)
-            for (uint32_t i = 0; i < ranges.count; i++)
-                xe_readback_track(*ranges.items[i].exported);
-        if (started != 0) {
-            char text[192];
-            snprintf(text, sizeof(text), "ftrace export: frame %u %s lock %s ranges %u first_bytes %u %.2f ms\n",
-                     g_presented, texture_lock ? "texture" : "buffer", ready ? ready : batched ? "batch" : "download",
-                     ranges.count, ranges.items[0].to - ranges.items[0].from,
-                     frame_stats_ms(started, frame_stats_now()));
-            port_write_error(text);
-        }
-        ranges.count = 0;
-    }
-#endif
-
     void add(s_xe_export &e, uint32_t from, uint32_t to, uint32_t endian, bool take_ownership)
     {
-        const s_xe_readback_range range = { &e, from, to, endian, take_ownership };
-#ifdef HALO3_64BIT
-        if (g_gpu->caps.kind == k_gpu_backend_vulkan) {
-            if (s_xe_readback_range *slot = ranges.push()) {
-                *slot = range;
-                return;
-            }
-            flush();
-        }
-#endif
-        download(range);
+        download({ &e, from, to, endian, take_ownership });
     }
 
     bool complete()
     {
-#ifdef HALO3_64BIT
-        flush();
-        ranges.release();
-#endif
         return read_back;
     }
 };
 
-// port_vk_texture_lock, version 3 pack: the CPU reads level / layer of a texture, and memory exports wrote (some of) its
+// port_gpu_texture_lock, version 3 pack: the CPU reads level / layer of a texture, and memory exports wrote (some of) its
 // bytes, which here are in the exports' copies. The lock waits for those bytes and writes them into the level's
 // memory, the texture format's GPUENDIAN swap undone: the host order the CPU reads in (as a
 // resolve's write-back leaves it), which is what the Xbox CPU reads in its own order (the screenshot's
@@ -17505,7 +14952,7 @@ struct s_xe_readbacks {
 // draws never pay for it.
 void xe_export_lock(const s_port_d3d_texture_source &source, uint32_t level_index, uint32_t layer)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
+    xe_apply_placements(); // placements since the last draw (port_gpu_memory_placed)
     if (g_xe_exports.count == 0)
         return;
     s_xenos_texture_layout layout;
@@ -17552,7 +14999,7 @@ void xe_export_lock(const s_port_d3d_texture_source &source, uint32_t level_inde
     readbacks.complete();
 }
 
-// port_vk_buffer_lock, version 3 pack: the CPU is about to read [base, base + size) of a vertex or index buffer and,
+// port_gpu_buffer_lock, version 3 pack: the CPU is about to read [base, base + size) of a vertex or index buffer and,
 // unless read_only, to write it. On the Xbox a Lock waits until the GPU is done with the buffer, and the CPU then sees
 // the memory as the GPU left it; here memory exports wrote it into their device copies. Each export over the range
 // is read back whole into the memory before the lock returns, its swap
@@ -17564,7 +15011,7 @@ void xe_export_lock(const s_port_d3d_texture_source &source, uint32_t level_inde
 // was read back: the memory's bytes are now the export's, which a read-only lock must still count as a change.
 bool xe_buffer_lock(const void *base, uint32_t size, bool read_only)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
+    xe_apply_placements(); // placements since the last draw (port_gpu_memory_placed)
     const uintptr_t begin = (uintptr_t)base, end = begin + size;
     s_xe_readbacks readbacks(false);
     for (uint32_t i = 0; i < g_xe_exports.count; i++) { // the latest copy last: it wins where copies overlap
@@ -17583,7 +15030,7 @@ bool xe_buffer_lock(const void *base, uint32_t size, bool read_only)
 void xe_sync_exports_for_pack_switch()
 {
     xe_apply_placements();
-    s_xe_readbacks readbacks(false, false);
+    s_xe_readbacks readbacks(false);
     for (uint32_t i = 0; i < g_xe_exports.count; i++) {
         s_xe_export &e = g_xe_exports.items[i];
         if (e.texture != 0 || e.cpu_current || e.size == 0)
@@ -17592,18 +15039,12 @@ void xe_sync_exports_for_pack_switch()
             readbacks.add(e, 0, e.size, e.endian, true);
     }
     readbacks.complete();
-#ifdef HALO3_64BIT
-    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots) {
-        snapshot.copied_frame = 0;
-        snapshot.pending = false;
-    }
-#endif
 }
 
 // Where byte `offset` of a buffer is for the translated shaders (xe_vertex_stream address_lo / _hi, xe_system.memexport
 // z / w): with device addresses the buffer's (`address`: gpu_buffer_device_address) plus the offset; without, the offset
 // alone, into the view of the buffer the draw binds for that stream or export (xe_bind: gpu_cmd_xenos_bind_memory, SRV
-// t{stream} / UAV u{export} space2 on Direct3D 12).
+// t{stream} / UAV u{export} space2).
 void xe_location(const uint32_t address[2], uint32_t offset, uint32_t *out_lo, uint32_t *out_hi)
 {
     if (!g_xe_device_addresses) {
@@ -17731,7 +15172,7 @@ static bool xe_cached_vertex_upload(const uint8_t *src, uint32_t size, uint32_t 
 // export holding stream.data at export_offset: xe_export_containing), a device copy of an unchanged vertex buffer, or
 // the vertices the draw reads copied into the ring. *out_buffer: the buffer they are in (the stream's view without
 // device addresses: xe_location).
-bool xe_stream(const s_port_vk_stream &stream, unsigned slot, s_vertex_range *range, const s_xe_export *e, uint32_t export_offset,
+bool xe_stream(const s_port_gpu_stream &stream, unsigned slot, s_vertex_range *range, const s_xe_export *e, uint32_t export_offset,
                xe_vertex_stream *out, s_gpu_buffer **out_buffer, bool *out_static = 0, uint32_t *out_buf_index = 0)
 {
     *out_buffer = 0;
@@ -17765,7 +15206,7 @@ bool xe_stream(const s_port_vk_stream &stream, unsigned slot, s_vertex_range *ra
                 bc.index_1based = index + 1u;
             }
         }
-        const uint32_t touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         if (entry != 0 && (entry->buffer != 0 || entry->dynamic) && entry->data == stream.data &&
             entry->size == stream.size) {
             if (!entry->dynamic && entry->buffer != 0) {
@@ -17900,7 +15341,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
             *out_vf_gen = 0;
         return true;
     }
-    const uint32_t touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+    const uint32_t touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
     const void *declaration_key = draw.declaration();
     const uint32_t stream_gen = draw.override || draw.streams ? 0u : draw->stream_gen;
     auto matches = [&](s_xe_vf_template &cached) {
@@ -17938,7 +15379,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
             *export_slots = cached.export_slots;
         return true;
     };
-    if ((dirty_mask & (PORT_VK_DIRTY_STREAMS | PORT_VK_DIRTY_VDECL | PORT_VK_DIRTY_VS)) == 0 &&
+    if ((dirty_mask & (PORT_GPU_DIRTY_STREAMS | PORT_GPU_DIRTY_VDECL | PORT_GPU_DIRTY_VS)) == 0 &&
         g_xe_last_vf_template != 0 && matches(*g_xe_last_vf_template))
         return reuse(*g_xe_last_vf_template);
     const uint32_t decl_mix = (uint32_t)mix64(key_of(declaration_key));
@@ -17947,8 +15388,8 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     if (matches(tpl))
         return reuse(tpl);
     // 2) Template match fast path: same (vs, declaration) and matching stream endian/export mask -> fill only active streams
-    [[clang::uninitialized]] const s_xe_export *stream_export[PORT_VK_MAX_STREAMS];
-    [[clang::uninitialized]] uint32_t stream_export_offset[PORT_VK_MAX_STREAMS];
+    [[clang::uninitialized]] const s_xe_export *stream_export[PORT_GPU_MAX_STREAMS];
+    [[clang::uninitialized]] uint32_t stream_export_offset[PORT_GPU_MAX_STREAMS];
     bool all_static = true;
     auto finish_fill = [&]() {
         if (all_static && stream_gen != 0) {
@@ -18060,12 +15501,12 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     for (uint32_t k = 0; k < meta.element_count && k < 31; k++) {
         const s_shader_pack_file_xenos_element &want = meta.elements[k];
         const s_xenos_d3d_vertex_element *el = find_element(declaration, want.usage, want.usage_index);
-        if (el == 0 || el->stream >= PORT_VK_MAX_STREAMS) {
+        if (el == 0 || el->stream >= PORT_GPU_MAX_STREAMS) {
             report((meta.index * 131u + want.usage * 16u + want.usage_index) ^ 0x656c6d74u,
                    "a vertex shader element the declaration has no element for (reads zeros)", meta.name);
             continue;
         }
-        const s_port_vk_stream &stream = draw.stream(el->stream);
+        const s_port_gpu_stream &stream = draw.stream(el->stream);
         if (!(used_streams & (1u << el->stream)))
             tpl.first_stream_slot[el->stream] = uint8_t(slots);
         used_streams |= 1u << el->stream;
@@ -18117,7 +15558,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
 
 // The view type the texture of a draw's sampler slot has: a resolve wrote it (slot_resolved) -> the resolved image,
 // always 2D (texture_view); else its own dimension.
-uint32_t xe_view_type(const s_port_vk_draw *draw, uint32_t fetch)
+uint32_t xe_view_type(const s_port_gpu_draw *draw, uint32_t fetch)
 {
     return slot_resolved(draw, fetch) != 0 ? (uint32_t)k_gpu_view_2d
                                            : view_type_of(draw->samplers[fetch].texture.source.desc.dimension);
@@ -18125,9 +15566,9 @@ uint32_t xe_view_type(const s_port_vk_draw *draw, uint32_t fetch)
 
 // The view of a fetch constant's texture for a binding of view type `view_type`, or GPU_NULL_HANDLE when nothing is
 // bound, the texture is of another view type (xe_view_type) or could not be converted (texture_view reports it).
-gpu_view xe_texture_view(const s_port_vk_draw *draw, uint32_t fetch, uint32_t view_type)
+gpu_view xe_texture_view(const s_port_gpu_draw *draw, uint32_t fetch, uint32_t view_type)
 {
-    if (fetch >= PORT_VK_SAMPLER_COUNT || !draw->samplers[fetch].bound)
+    if (fetch >= PORT_GPU_SAMPLER_COUNT || !draw->samplers[fetch].bound)
         return GPU_NULL_HANDLE;
     const uint32_t actual = xe_view_type(draw, fetch);
     if (actual != view_type && !(view_type == k_gpu_view_2d_array && actual == k_gpu_view_2d))
@@ -18152,10 +15593,10 @@ gpu_view xe_dummy(uint32_t view_type)
     }
 }
 
-inline s_port_vk_sampler_state xe_effective_sampler_state(const s_port_vk_sampler &slot)
+inline s_port_gpu_sampler_state xe_effective_sampler_state(const s_port_gpu_sampler &slot)
 {
     if (!slot.bound) {
-        s_port_vk_sampler_state state = {};
+        s_port_gpu_sampler_state state = {};
         state.mag_filter = state.min_filter = state.mip_filter = 1;
         state.max_mip_level = 15;
         return state;
@@ -18163,16 +15604,16 @@ inline s_port_vk_sampler_state xe_effective_sampler_state(const s_port_vk_sample
     return sampler_state_of(slot);
 }
 
-inline bool xe_same_sampler_state(const s_port_vk_sampler_state &a, const s_port_vk_sampler_state &b)
+inline bool xe_same_sampler_state(const s_port_gpu_sampler_state &a, const s_port_gpu_sampler_state &b)
 {
     // Filter and addressing changes can reject the cached sampler before the mip
     // bounds and LOD bias. Compare the latter bitwise, including signed zero.
-    constexpr size_t mip = offsetof(s_port_vk_sampler_state, lod_bias);
+    constexpr size_t mip = offsetof(s_port_gpu_sampler_state, lod_bias);
     return !memcmp(&a, &b, mip) &&
            !memcmp((const uint8_t *)&a + mip, (const uint8_t *)&b + mip, sizeof(a) - mip);
 }
 
-gpu_sampler xe_sampler_from_state(s_port_vk_sampler_state state, uint32_t variant, uint32_t *entry_index)
+gpu_sampler xe_sampler_from_state(s_port_gpu_sampler_state state, uint32_t variant, uint32_t *entry_index)
 {
     switch (variant) {
     case XE_SAMPLER_POINT: state.mag_filter = state.min_filter = 0; break;
@@ -18196,28 +15637,19 @@ gpu_sampler xe_sampler_from_state(s_port_vk_sampler_state state, uint32_t varian
     return sampler_for(state, false, entry_index);
 }
 
-// Each token belongs to one native view and descriptor binding. The slot cache holds the
-// token pointer only while its view epoch is current.
-s_gpu_fp_bindless_token *xe_view_token(s_gpu_image *owner, gpu_view view, uint32_t binding)
-{
-    return gpu_fp_view_token(owner, view, binding);
-}
-
 // Set 1 for the textures the draw's shaders fetch (a binding no shader uses is left unwritten: never accessed); a set
 // made earlier (this frame or before: g_xe_texture_set_epoch) with the same descriptors is bound again.
-bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *const *metas, uint32_t meta_count,
+bool xe_texture_set_once(const s_port_gpu_draw *draw, const s_shader_pack_xenos *const *metas, uint32_t meta_count,
                          s_xe_draw_textures *out, uint32_t *out_linear_gamma_mask)
 {
     const uint32_t resolve_epoch = __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE);
-    const uint32_t touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
-    const auto view_epoch = []() { return g_vk ? gpu_fp_view_epoch(g_vk) : gpu_view_epoch(g_gpu); };
+    const uint32_t touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
+    const auto view_epoch = []() { return gpu_view_epoch(g_gpu); };
     const uint32_t epoch_gathered = view_epoch(); // before the views are looked up (made)
     const uint32_t draw_scale = bound_res_scale();
     const uint32_t m0 = (meta_count > 0 && metas[0] != 0) ? metas[0]->index : SHADER_PACK_NOT_FOUND;
     const uint32_t m1 = (meta_count > 1 && metas[1] != 0) ? metas[1]->index : SHADER_PACK_NOT_FOUND;
     const bool versioned = !g_texture_recheck && meta_count <= 2 && draw->samplers_any_gen != 0;
-    const uint32_t bindless_rev = g_xe_abi6 ? gpu_fp_bindless_revision(g_vk) : 0u;
-    const uint64_t bindless_serial = g_xe_abi6 ? gpu_fp_bindless_serial(g_vk) : 0ull;
     const uint32_t shader_hash = (m0 * 2654435761u) ^ (m1 * 2246822519u) ^ meta_count;
     const uint32_t bucket = (shader_hash ^ (shader_hash >> 16)) & (k_xe_tex_set_cache_size / 2u - 1u);
     const uint32_t base = bucket * 2u;
@@ -18235,30 +15667,8 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
             idx += g_xe_last_tex_set[base + 1u].valid ? (g_xe_tex_rr[bucket] ^= 1u) : 1u;
     }
     auto &tc = g_xe_last_tex_set[idx];
-    auto &tables = g_xe_v6_texture_tables[idx];
-    // Cached indices can be evicted between recordings. Pin the unchanged slots before
-    // gathering a changed slot can recycle any of them.
-    auto pin_slots = [&](uint32_t slots) {
-        for (uint32_t m = 0; m < meta_count; ++m) {
-            const auto *meta = metas[m];
-            if (!meta) continue;
-            for (uint32_t i = 0; i < meta->module_meta->image_count; ++i) {
-                const uint32_t key = meta->image_keys[i];
-                if (slots & (1u << (key & 31u)))
-                    gpu_fp_bindless_pin(g_vk, key >> 5, tables.images[m][i]);
-            }
-            for (uint32_t i = 0; i < meta->module_meta->sampler_count; ++i) {
-                const uint32_t key = meta->sampler_keys[i];
-                if (slots & (1u << (key & 31u)))
-                    gpu_fp_bindless_pin(g_vk, 4, tables.samplers[m][i]);
-            }
-        }
-    };
-    uint32_t changed_slots = UINT32_MAX;
-    bool patch_tables = false;
     if (versioned && same_shaders && tc.resolve_epoch == resolve_epoch && tc.view_epoch == epoch_gathered &&
-        tc.touch_epoch == touch_epoch && tc.export_serial == g_xe_tex_export_serial && tc.draw_scale == draw_scale &&
-        (!g_xe_abi6 || tc.bindless_revision == bindless_rev)) {
+        tc.touch_epoch == touch_epoch && tc.export_serial == g_xe_tex_export_serial && tc.draw_scale == draw_scale) {
         uint32_t changes = 0;
         if (tc.samplers_any_gen != draw->samplers_any_gen) {
             const auto *packet_changes = record_changes_for(draw);
@@ -18272,8 +15682,6 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
                 }
             }
         }
-        if (g_xe_abi6 && tc.bindless_recording != bindless_serial)
-            pin_slots(~changes);
         if (!changes) {
             tc.samplers_any_gen = draw->samplers_any_gen;
             if (tc.stamped_frame != g_presented) {
@@ -18285,27 +15693,18 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
                         g_textures.items[eidx - 1u].last_used_frame = g_presented;
                 }
             }
-            if (g_xe_abi6) {
-                tc.bindless_recording = bindless_serial;
-                out->tables = &tables;
-            } else {
-                out->set = tc.set;
-            }
+            out->set = tc.set;
             if (out_linear_gamma_mask)
                 *out_linear_gamma_mask = tc.linear_gamma_mask;
             return true;
-        }
-        if (g_xe_abi6) {
-            patch_tables = true;
-            changed_slots = changes;
         }
     }
     // written before they are read (count): not zeroed on every draw (-ftrivial-auto-var-init)
     [[clang::uninitialized]] uint32_t binding[k_xe_max_texture_writes];
     [[clang::uninitialized]] uint64_t handle[k_xe_max_texture_writes];
     uint32_t count = 0;
-    uint32_t fetch_mask = patch_tables ? tc.fetch_mask : 0u;
-    uint32_t linear_gamma_mask = patch_tables ? tc.linear_gamma_mask & ~changed_slots : 0u;
+    uint32_t fetch_mask = 0u;
+    uint32_t linear_gamma_mask = 0u;
     bool cacheable = versioned;
     bool overflow = false;
     uint64_t seen[5] = {};
@@ -18333,13 +15732,13 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
         // An earlier fetch in this set can retire a view while converting or repacking an aliased texture.
         const uint32_t slot_view_epoch = view_epoch();
         const uint32_t slot_resolve_epoch = __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE);
-        const uint32_t slot_touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t slot_touch_epoch = __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE);
         if (sgen == 0)
             cacheable = false;
         if (g_texture_recheck || sgen == 0 || sc.gen != sgen || sc.resolve_epoch != slot_resolve_epoch ||
             sc.view_epoch != slot_view_epoch || sc.touch_epoch != slot_touch_epoch ||
             sc.export_serial != g_xe_tex_export_serial || sc.draw_scale != draw_scale) {
-            const s_port_vk_sampler &slot = draw->samplers[fetch];
+            const s_port_gpu_sampler &slot = draw->samplers[fetch];
             s_texture_entry *resolved = slot.bound ? slot_resolved(draw, fetch) : 0;
             sc.actual_type = resolved != 0 ? (uint32_t)k_gpu_view_2d
                                            : view_type_of(slot.texture.source.desc.dimension);
@@ -18357,9 +15756,8 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
         }
         return sc;
     };
-    auto slot_view = [&](uint32_t fetch, s_xe_slot_cache &sc, uint32_t view_type, uint32_t binding = 0,
-                         s_gpu_fp_bindless_token **token = 0) -> gpu_view {
-        const s_port_vk_sampler &slot = draw->samplers[fetch];
+    auto slot_view = [&](uint32_t fetch, s_xe_slot_cache &sc, uint32_t view_type) -> gpu_view {
+        const s_port_gpu_sampler &slot = draw->samplers[fetch];
         if (!slot.bound)
             return GPU_NULL_HANDLE;
         if (view_type == sc.actual_type) {
@@ -18374,11 +15772,8 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
                                                                               : k_shader_pack_image_2d;
                 bool skip_gamma = false;
                 bool view_cacheable = true;
-                s_gpu_image *owner = 0;
                 sc.view = texture_view_resolved(&slot.texture, image_dim, resolved, &skip_gamma, &view_cacheable,
-                                                token ? &owner : 0, false, &sc.tex_entry_index);
-                if (token)
-                    sc.view_token = xe_view_token(owner, sc.view, binding);
+                                                0, false, &sc.tex_entry_index);
                 sc.view_valid = view_cacheable && sc.view != GPU_NULL_HANDLE;
                 sc.skip_gamma = skip_gamma && sc.view != GPU_NULL_HANDLE;
             } else if (sc.tex_entry_index != 0 && sc.tex_entry_index <= g_textures.count) {
@@ -18388,8 +15783,6 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
                 linear_gamma_mask |= 1u << fetch;
             if (!sc.view_valid)
                 cacheable = false;
-            if (token)
-                *token = sc.view_token;
             return sc.view;
         }
         if (view_type == k_gpu_view_2d_array && sc.actual_type == k_gpu_view_2d) {
@@ -18399,11 +15792,8 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
                         ? &g_textures.items[sc.resolved_index - 1u]
                         : 0;
                 bool view_cacheable = true;
-                s_gpu_image *owner = 0;
                 sc.array_view = texture_view_resolved(&slot.texture, k_shader_pack_image_2d_array, resolved, 0,
-                                                      &view_cacheable, token ? &owner : 0, false, &sc.tex_entry_index);
-                if (token)
-                    sc.array_view_token = xe_view_token(owner, sc.array_view, binding);
+                                                      &view_cacheable, 0, false, &sc.tex_entry_index);
                 if (view_cacheable && sc.array_view != GPU_NULL_HANDLE)
                     sc.array_view_valid = 1;
             } else if (sc.tex_entry_index != 0 && sc.tex_entry_index <= g_textures.count) {
@@ -18411,17 +15801,15 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
             }
             if (!sc.array_view_valid)
                 cacheable = false;
-            if (token)
-                *token = sc.array_view_token;
             return sc.array_view;
         }
         return GPU_NULL_HANDLE;
     };
     auto slot_sampler = [&](uint32_t fetch, uint32_t variant, s_xe_slot_cache *sc,
                             uint32_t *entry_index = 0) -> gpu_sampler {
-        static const s_port_vk_sampler k_unbound = {};
+        static const s_port_gpu_sampler k_unbound = {};
         if (!sc || variant >= 6)
-            return xe_sampler_from_state(xe_effective_sampler_state(fetch < PORT_VK_SAMPLER_COUNT
+            return xe_sampler_from_state(xe_effective_sampler_state(fetch < PORT_GPU_SAMPLER_COUNT
                                                                       ? draw->samplers[fetch] : k_unbound),
                                          variant, entry_index);
         // Samplers depend on the slot state and texture mip bounds. Resolving an
@@ -18453,29 +15841,19 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
     auto remember_last_set = [&](gpu_bind_group set, uint32_t cur_epoch) {
         if (cacheable && cur_epoch == epoch_gathered &&
             __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE) == resolve_epoch &&
-            __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE) == touch_epoch) {
+            __atomic_load_n(&g_port_gpu_resource_touch_epoch, __ATOMIC_ACQUIRE) == touch_epoch) {
             tc.valid = 1;
             tc.meta_count = meta_count;
             tc.meta_index[0] = m0;
             tc.meta_index[1] = m1;
             tc.fetch_mask = fetch_mask;
             tc.samplers_any_gen = draw->samplers_any_gen;
-            uint32_t fm = fetch_mask & changed_slots;
+            uint32_t fm = fetch_mask;
             while (fm) {
                 const uint32_t s = (uint32_t)__builtin_ctz(fm);
                 fm &= fm - 1u;
                 tc.slot_gen[s] = draw->sampler_gen[s];
                 tc.slot_entry_index[s] = g_xe_slot_cache[s].tex_entry_index;
-            }
-            if (patch_tables && tc.stamped_frame != g_presented) {
-                uint32_t unchanged = fetch_mask & ~changed_slots;
-                while (unchanged) {
-                    const uint32_t s = (uint32_t)__builtin_ctz(unchanged);
-                    unchanged &= unchanged - 1u;
-                    const uint32_t eidx = tc.slot_entry_index[s];
-                    if (eidx != 0 && eidx <= g_textures.count)
-                        g_textures.items[eidx - 1u].last_used_frame = g_presented;
-                }
             }
             tc.stamped_frame = g_presented;
             tc.resolve_epoch = resolve_epoch;
@@ -18485,80 +15863,15 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
             tc.draw_scale = draw_scale;
             tc.linear_gamma_mask = linear_gamma_mask;
             tc.set = set;
-            if (g_xe_abi6) {
-                tc.bindless_recording = bindless_serial;
-                tc.bindless_revision = gpu_fp_bindless_revision(g_vk);
-            }
         }
     };
-    if (g_xe_abi6) {
-        if (!same_shaders)
-            tables.dirty_tables = 15u; // lengths can differ even when the common prefix matches
-        tc.valid = 0;
-        static const uint32_t types[] = { k_gpu_view_2d, k_gpu_view_3d, k_gpu_view_cube, k_gpu_view_2d_array };
-        for (uint32_t stage = 0; stage < meta_count; ++stage) {
-            const s_shader_pack_xenos *meta = metas[stage];
-            if (!meta)
-                continue;
-            for (uint32_t i = 0; i < meta->module_meta->image_count; ++i) {
-                const uint32_t key = meta->image_keys[i], dim = key >> 5, fetch = key & 31u;
-                if ((changed_slots & (1u << fetch)) == 0)
-                    continue;
-                gpu_view view = GPU_NULL_HANDLE;
-                s_gpu_fp_bindless_token *token = 0;
-                if (fetch < PORT_VK_SAMPLER_COUNT) {
-                    fetch_mask |= 1u << fetch;
-                    view = slot_view(fetch, get_slot_cache(fetch), types[dim], dim, &token);
-                }
-                const uint32_t slot = gpu_fp_bindless_slot_view(g_vk, dim, view, token);
-                if (slot == UINT32_MAX)
-                    return false;
-                if (tables.images[stage][i] != slot) {
-                    tables.images[stage][i] = slot;
-                    tables.dirty_tables |= 1u << stage;
-                }
-            }
-            for (uint32_t i = 0; i < meta->module_meta->sampler_count; ++i) {
-                const uint32_t key = meta->sampler_keys[i], variant = key >> 5, fetch = key & 31u;
-                if ((changed_slots & (1u << fetch)) == 0)
-                    continue;
-                s_xe_slot_cache *sc = 0;
-                if (fetch < PORT_VK_SAMPLER_COUNT) {
-                    fetch_mask |= 1u << fetch;
-                    sc = &g_xe_slot_cache[fetch];
-                }
-                uint32_t entry = 0;
-                const gpu_sampler sampler = slot_sampler(fetch, variant, sc, &entry);
-                const uint32_t slot = gpu_fp_bindless_slot_sampler(
-                    g_vk, sampler, entry ? &g_samplers.items[entry - 1u].bindless : 0);
-                if (slot == UINT32_MAX)
-                    return false;
-                if (tables.samplers[stage][i] != slot) {
-                    tables.samplers[stage][i] = slot;
-                    tables.dirty_tables |= 4u << stage;
-                }
-            }
-        }
-        if (patch_tables && (view_epoch() != epoch_gathered ||
-            __atomic_load_n(&g_resolve_epoch, __ATOMIC_ACQUIRE) != resolve_epoch ||
-            __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE) != touch_epoch)) {
-            // Gathering a changed fetch can retire a view shared by a skipped fetch. The invalidated
-            // table forces a full gather on the retry.
-            return xe_texture_set_once(draw, metas, meta_count, out, out_linear_gamma_mask);
-        }
-        out->tables = &tables;
-        *out_linear_gamma_mask = linear_gamma_mask;
-        remember_last_set(GPU_NULL_HANDLE, view_epoch());
-        return true;
-    }
-
-    static const s_port_vk_sampler k_unbound = {};
+    static const s_port_gpu_sampler k_unbound = {};
     for (uint32_t m = 0; m < meta_count; m++) {
         const s_shader_pack_xenos *meta = metas[m];
         for (uint32_t t = 0; meta != 0 && t < meta->texture_count; t++) {
             const s_shader_pack_file_xenos_texture &use = meta->textures[t];
-            const bool valid_slot = use.fetch < PORT_VK_SAMPLER_COUNT;
-            const s_port_vk_sampler &slot = valid_slot ? draw->samplers[use.fetch] : k_unbound;
+            const bool valid_slot = use.fetch < PORT_GPU_SAMPLER_COUNT;
+            const s_port_gpu_sampler &slot = valid_slot ? draw->samplers[use.fetch] : k_unbound;
             s_xe_slot_cache *sc = 0;
             if (valid_slot) {
                 fetch_mask |= 1u << use.fetch;
@@ -18628,8 +15941,7 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
         out->set = set;
         return true;
     }
-    const uint32_t texture_set_cap = g_vk != 0 ? k_xe_texture_set_cap : 1024u;
-    if (g_xe_texture_set_epoch != epoch || g_xe_texture_sets.count >= texture_set_cap) {
+    if (g_xe_texture_set_epoch != epoch || g_xe_texture_sets.count >= k_xe_texture_set_cap) {
         // a cached set may hold a view or sampler that is gone (or the cache is full): drop them all (their pools are
         // destroyed once the frames that bound them are done)
         gpu_bind_groups_reset_cached(g_gpu);
@@ -18673,60 +15985,15 @@ bool xe_texture_set_once(const s_port_vk_draw *draw, const s_shader_pack_xenos *
     return true;
 }
 
-// If all slots of a binding were used by this command buffer, submit it and retry preparation.
-bool xe_texture_set(const s_port_vk_draw *draw, const s_shader_pack_xenos *const *metas,
+bool xe_texture_set(const s_port_gpu_draw *draw, const s_shader_pack_xenos *const *metas,
                     uint32_t count, s_xe_draw_textures *out, uint32_t *linear_gamma_mask)
 {
-    if (g_xe_abi6) {
-        bool empty = true;
-        for (uint32_t s = count; s-- > 0;) {
-            if (metas[s] && (metas[s]->module_meta->image_count || metas[s]->module_meta->sampler_count)) {
-                empty = false;
-                break;
-            }
-        }
-        if (empty) {
-            static s_xe_v6_texture_tables empty_tables;
-            out->tables = &empty_tables;
-            *linear_gamma_mask = 0;
-            return true;
-        }
-    }
-    if (xe_texture_set_once(draw, metas, count, out, linear_gamma_mask))
-        return true;
-    if (!g_xe_abi6)
-        return false;
-
-    s_query_entry *query = g_active_query && gpu_occlusion_active(g_gpu) ? query_entry(g_active_query, false) : 0;
-    if (query)
-        gpu_occlusion_end(g_gpu);
-    if (finish_frame_wait() != k_gpu_ok)
-        return false;
-    if (query) {
-        const uint32_t i = query->count - 1u;
-        uint64_t samples = 0;
-        if (!gpu_occlusion_result(g_gpu, query->serial[i], query->record[i], &samples))
-            return false;
-        query->completed_samples += samples;
-        query->count = i;
-    }
-    if (!begin_frame())
-        return false;
-    if (query) {
-        const uint32_t i = query->count;
-        if (!gpu_occlusion_begin(g_gpu, &query->serial[i], &query->record[i]))
-            return false;
-        ++query->count;
-    }
-    if (xe_texture_set_once(draw, metas, count, out, linear_gamma_mask))
-        return true;
-    report(0x626e646cu, "unable to allocate ABI 6 bindless descriptor slots");
-    return false;
+    return xe_texture_set_once(draw, metas, count, out, linear_gamma_mask);
 }
 
 // ---- system constants, binding ----
 
-void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
+void xe_system_fill(const s_port_gpu_draw *draw, xe_system *sys)
 {
     memset(sys, 0, sizeof(*sys));
     sys->ndc_scale[0] = sys->ndc_scale[1] = sys->ndc_scale[2] = sys->ndc_scale[3] = 1.0f;
@@ -18742,7 +16009,7 @@ void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
     // (set_viewport_scissor). Point sizes are divided by it (io.odin).
     sys->pixel_scale[0] = sys->pixel_scale[1] = 1.0f / (float)bound_res_scale();
     // the Xenos alpha test on oC0.a (fixed function: RB_COLORCONTROL), D3DCMP_* = the Xenos CompareFunction
-    const s_port_vk_render_state &rs = draw->state;
+    const s_port_gpu_render_state &rs = draw->state;
     sys->alpha_test[0] = rs.alpha_test_enable ? rs.alpha_func & 7u : 7u;
     const float reference = (float)(rs.alpha_ref & 0xffu) * (1.0f / 255.0f); // D3DRS_ALPHAREF is a BYTE
     memcpy(&sys->alpha_test[1], &reference, 4);
@@ -18755,7 +16022,7 @@ void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
     // the vertex shader point size clamp (PA_SU_POINT_MINMAX, guest pixel diameters; io.odin divides by pixel_scale)
     point_size_limits(draw, (float)bound_res_scale(), sys->point);
     // guest pixels to NDC, 2 / the guest viewport size, for a point geometry shader that expands points itself (the
-    // Direct3D 12 pack's: caps.point_sprites 0); the SPIR-V shaders leave it to the rasterizer (PointSize) and never
+    // caps.point_sprites 0 pack's); the SPIR-V shaders leave it to the rasterizer (PointSize) and never
     // read it. A draw without a viewport covers the rendering area (set_viewport_scissor).
     float viewport_width = draw->viewport[2], viewport_height = draw->viewport[3];
     if (viewport_width <= 0.0f || viewport_height <= 0.0f) {
@@ -18775,18 +16042,15 @@ void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
 
 // Fast cached path for xe_system when clip_plane_enable == 0 and no per-draw overrides (point sprites / base vertex):
 // returns pointer to g_xe_sys_cache.sys and its generation counter so xe_block(k_xe_block_system) hits in O(1).
-const xe_system *xe_system_fill_cached(const s_port_vk_draw *draw, uint32_t *out_gen)
+const xe_system *xe_system_fill_cached(const s_port_gpu_draw *draw, uint32_t *out_gen)
 {
     const uint32_t res_scale = bound_res_scale();
-    const s_port_vk_render_state &rs = draw->state;
+    const s_port_gpu_render_state &rs = draw->state;
     const uint32_t alpha_packed = (rs.alpha_test_enable ? (rs.alpha_func & 7u) : 7u) | ((rs.alpha_ref & 0xffu) << 8);
     float viewport_width = draw->viewport[2], viewport_height = draw->viewport[3];
     if (viewport_width <= 0.0f || viewport_height <= 0.0f) {
         uint32_t width = 0, height = 0;
-        if (g_vk)
-            gpu_fp_rendering_size(g_vk, &width, &height);
-        else
-            gpu_rendering(g_gpu, &width, &height);
+        gpu_rendering(g_gpu, &width, &height);
         viewport_width = (float)width / (float)res_scale;
         viewport_height = (float)height / (float)res_scale;
     }
@@ -18810,7 +16074,7 @@ const xe_system *xe_system_fill_cached(const s_port_vk_draw *draw, uint32_t *out
     return &c.sys;
 }
 
-uint32_t xe_prepare_fetch_block(const s_port_vk_draw *draw, const s_xe_rows &rows,
+uint32_t xe_prepare_fetch_block(const s_port_gpu_draw *draw, const s_xe_rows &rows,
                                 uint32_t samp_gen, uint32_t resolve_epoch, uint32_t linear_gamma_mask,
                                 uint32_t slots, bool scale_depth_edge)
 {
@@ -18860,191 +16124,25 @@ uint32_t xe_prepare_fetch_block(const s_port_vk_draw *draw, const s_xe_rows &row
     return fetch_gen;
 }
 
-xe_push_v6 xe_v6_fill_push(s_xe_v6_arena &arena, const s_port_vk_draw *draw, const s_shader_pack_xenos *vs,
-                           const s_shader_pack_xenos *ps, const s_xe_rows_memo &live, s_xe_v6_texture_tables &tables)
-{
-    auto &push = tables.push;
-    push.vs_chunk_table_off = xe_v6_chunk_table(arena, 0, *draw, live, vs);
-    push.ps_chunk_table_off = ps ? xe_v6_chunk_table(arena, 1, *draw, live, ps) : 0u;
-    const uint32_t dirty = tables.arena_epoch != arena.epoch ? 15u : tables.dirty_tables;
-    if (dirty) {
-        push.arena_bda = arena.address;
-        const s_shader_pack_xenos *metas[] = { vs, ps };
-        for (uint32_t s = 0; s < 2; ++s) {
-            const auto *meta = metas[s] ? metas[s]->module_meta : 0;
-            if (dirty & (1u << s)) {
-                auto &offset = s ? push.ps_tex_table_off : push.vs_tex_table_off;
-                offset = metas[s] ? xe_v6_write_table(arena, tables.images[s], meta ? meta->image_count : 0u) : 0u;
-            }
-            if (dirty & (4u << s)) {
-                auto &offset = s ? push.ps_samp_table_off : push.vs_samp_table_off;
-                offset = metas[s] ? xe_v6_write_table(arena, tables.samplers[s], meta ? meta->sampler_count : 0u) : 0u;
-            }
-        }
-        tables.arena_epoch = arena.epoch;
-        tables.dirty_tables = 0;
-    }
-    if (!ps) {
-        push.ps_chunk_table_off = 0u;
-        push.ps_tex_table_off = 0u;
-        push.ps_samp_table_off = 0u;
-    }
-    return push;
-}
-
-void xe_v6_bind(s_xe_v6_arena &arena, const s_gpu_pipeline *pipeline, const s_gpu_fp_dynamic_state *dynamic,
-                const s_port_vk_draw *draw, const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps,
-                const s_xe_rows_memo &live, s_xe_v6_texture_tables &tables, const uint32_t offsets[4])
-{
-    const xe_push_v6 push = xe_v6_fill_push(arena, draw, vs, ps, live, tables);
-    gpu_fp_bind_xenos_v6(g_vk, pipeline, dynamic, &push, g_xe_constant_set[gpu_fp_frame_index(g_vk)], offsets);
-}
-
-template <uint32_t block>
-inline bool xe_v6_block_hit(const s_xe_rows &rows, uint32_t gen, uint32_t &offset)
-{
-    if (!rows.chunk_mask) {
-        offset = 0;
-        return true;
-    }
-    auto &cache = g_xe_blocks[block];
-    if (!gen || cache.frame != g_frame_serial || cache.last_gen != gen)
-        return false;
-    if (cache.covered_rows != &rows) {
-        constexpr uint32_t words = (k_xe_block_size[block] / 16u + 31u) / 32u;
-        for (uint32_t i = 0; i < words; ++i)
-            if (rows.bits[i] & ~cache.valid.bits[i])
-                return false;
-        cache.covered_rows = &rows;
-    }
-    offset = cache.offset;
-    return true;
-}
-
-template <uint32_t block, class Fn>
-inline bool xe_v6_bind_small_block(const s_xe_rows &rows, uint32_t gen, Fn &&get_data, const s_xe_rows_memo &live,
-                                   s_xe_small_block_ring (&ring)[16], uint32_t &offset)
-{
-    static_assert(k_xe_block_size[block] <= 32u * 16u, "single bitmask word block");
-    if (xe_v6_block_hit<block>(rows, gen, offset))
-        return true;
-    if (gen != 0) {
-        s_xe_small_block_ring &e = ring[gen & 15u];
-        if (e.frame == g_frame_serial && e.gen == gen && (rows.bits[0] & ~e.bits) == 0) {
-            offset = e.offset;
-            return true;
-        }
-        if (!xe_block(block, get_data(), live, &offset, 0, gen))
-            return false;
-        e.frame = g_frame_serial;
-        e.gen = gen;
-        e.bits = g_xe_blocks[block].valid.bits[0];
-        e.offset = offset;
-        return true;
-    }
-    return xe_block(block, get_data(), live, &offset, 0, 0);
-}
-
-bool xe_v6_bind_blocks(const s_xe_rows_memo &live, const s_port_vk_draw *draw, const xe_system *sys,
-                       const xe_vertex_fetch *vertex_fetch, uint32_t sys_gen, uint32_t vf_gen,
-                       uint32_t linear_gamma_mask, bool scale_depth_edge, uint32_t offsets[4])
-{
-    static const xe_vertex_fetch zero_vf = {};
-    static uint32_t fetch_gamma, fetch_slots;
-    const auto &system_rows = live.rows[k_xe_block_system];
-    if (!xe_v6_bind_small_block<k_xe_block_system>(system_rows, sys_gen, [&] { return sys; }, live,
-                                                   g_xe_sys_ring, offsets[0]))
-        return false;
-
-    const auto &bool_rows = live.rows[k_xe_block_bool_loop];
-    const uint32_t bool_gen = draw->bool_loop_gen;
-    auto &flow = g_xe_blocks[k_xe_block_bool_loop];
-    const auto *changes = record_changes_for(draw);
-    if (bool_rows.chunk_mask && bool_gen && flow.last_gen && flow.last_gen != bool_gen &&
-        changes && flow.last_gen == changes->flow_gen && !(flow.valid.bits[0] & changes->flow_rows))
-        flow.last_gen = bool_gen;
-    if (!xe_v6_bind_small_block<k_xe_block_bool_loop>(bool_rows, bool_gen,
-                                                      [&] { return xe_bool_loop_data(draw, bool_gen); }, live,
-                                                      g_xe_bool_ring, offsets[1]))
-        return false;
-
-    const auto &fetch_rows = live.rows[k_xe_block_fetch];
-    offsets[2] = 0;
-    if (fetch_rows.chunk_mask) {
-        auto &cache = g_xe_blocks[k_xe_block_fetch];
-        const uint32_t gen = scale_depth_edge ? 0u : draw->samplers_any_gen;
-        const uint32_t derived = (fetch_rows.bits[1] >> 16) | (fetch_rows.bits[2] << 16);
-        const uint32_t cached_derived = (cache.valid.bits[1] >> 16) | (cache.valid.bits[2] << 16);
-        if (gen && cache.last_gen && cache.last_gen != gen && changes &&
-            cache.last_gen == changes->sampler_gen && !(fetch_slots & changes->sampler_slots))
-            cache.last_gen = gen;
-        // The gathered gamma mask is the only view-dependent input to xe_fetch_constants.
-        if (cache.last_gen == gen && ((fetch_gamma ^ linear_gamma_mask) & derived & cached_derived)) {
-            cache.last_gen = 0; // a fresh upload may only carry rows from the same fetch state
-            cache.data_valid = 0;
-        }
-        if (scale_depth_edge || !xe_v6_block_hit<k_xe_block_fetch>(fetch_rows, gen, offsets[2])) {
-            const bool carry = gen && cache.frame == g_frame_serial && cache.last_gen == gen;
-            xe_fetch_constants(draw, fetch_rows, linear_gamma_mask, live.fetch_slots, scale_depth_edge);
-            if (!xe_block(k_xe_block_fetch, &g_xe_fetch_shadow.data, live, &offsets[2], 0, gen))
-                return false;
-            fetch_slots = (carry ? fetch_slots : 0u) | live.fetch_slots;
-            fetch_gamma = (carry ? fetch_gamma & ~derived : 0u) | (linear_gamma_mask & derived);
-        }
-    }
-
-    const auto &vf_rows = live.rows[k_xe_block_vertex_fetch];
-    if (!vf_rows.chunk_mask) {
-        offsets[3] = 0;
-        return true;
-    }
-    auto *tpl = g_xe_last_vf_template;
-    if (vf_gen && tpl && vertex_fetch == &tpl->data && tpl->vf_gen == vf_gen) {
-        auto &ring = tpl->ring;
-        if (ring.frame == g_frame_serial && ring.gen == vf_gen) {
-            uint32_t missing = 0;
-            for (uint32_t i = 0; i < 4; ++i)
-                missing |= vf_rows.bits[i] & ~ring.rows[i];
-            if (!missing) {
-                offsets[3] = ring.offset;
-                return true;
-            }
-        }
-        if (!xe_block(k_xe_block_vertex_fetch, vertex_fetch, live, &offsets[3], 0, vf_gen))
-            return false;
-        ring.frame = g_frame_serial;
-        ring.gen = vf_gen;
-        ring.offset = offsets[3];
-        __builtin_memcpy(ring.rows, g_xe_blocks[k_xe_block_vertex_fetch].valid.bits, sizeof(ring.rows));
-        return true;
-    }
-    return xe_v6_block_hit<k_xe_block_vertex_fetch>(vf_rows, vf_gen, offsets[3]) ||
-           xe_block(k_xe_block_vertex_fetch, vertex_fetch ? vertex_fetch : &zero_vf, live, &offsets[3], 0, vf_gen);
-}
-
 // Set 0's blocks into the ring (the memexport table of a shader that exports first) and both sets bound (pipeline's
 // bind point). vs: the vertex, tessellation evaluation or compute shader; rows: what the pipeline reads of each block
 // (xe_pipeline_rows). stream_views: xe_vertex_fetch_fill's (with vertex_fetch), bound with the memexport destinations
 // when the shaders reach them through views rather than device addresses.
-bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const xe_system *sys,
+bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_gpu_draw *draw, const xe_system *sys,
              const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps, const xe_vertex_fetch *vertex_fetch,
              s_gpu_buffer *const *stream_views, const s_xe_draw_textures &textures, const s_xe_rows_memo &live,
              uint32_t vf_gen, uint32_t sys_gen, uint32_t linear_gamma_mask, const s_xe_pipeline_fast_cache *graphics,
              uint32_t (*export_targets)[4] = 0)
 {
-    if (!g_xe_abi6) {
-        if (graphics)
-            xe_bind_graphics_pipeline(*graphics);
-        else if (g_vk)
-            gpu_fp_bind_pipeline(g_vk, pipeline);
-        else
-            gpu_cmd_bind_pipeline(g_gpu, pipeline);
-    }
+    if (graphics)
+        xe_bind_graphics_pipeline(*graphics);
+    else
+        gpu_cmd_bind_pipeline(g_gpu, pipeline);
     static const float k_zero_floats[1024] = {};
     static const xe_vertex_fetch zero_fetch = {};
     [[clang::uninitialized]] s_gpu_buffer *export_views[XE_D3D12_MEMEXPORT_BUFFERS];
     [[clang::uninitialized]] xe_system memexport_sys;
-    const bool memory_views = !g_vk && !g_xe_device_addresses;
+    const bool memory_views = !g_xe_device_addresses;
     bool has_memexport = false;
     if (vs != 0 && (vs->flags & k_shader_pack_xenos_memexport) != 0) {
         if (memory_views)
@@ -19064,22 +16162,6 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const x
         has_memexport = true;
     }
     const bool scale_depth_edge = g_back_buffer_height > 640u && xe_is_depth_edge_shader(ps);
-    if (g_xe_abi6) {
-        uint32_t offsets[4];
-        if (!xe_v6_bind_blocks(live, draw, sys, vertex_fetch, sys_gen, vertex_fetch ? vf_gen : 0u,
-                               linear_gamma_mask, scale_depth_edge, offsets))
-            return false;
-        s_xe_v6_arena *arena = xe_v6_prepare_arena();
-        if (!arena) {
-            report(0x61626936u, "unable to allocate a new ABI 6 constant arena");
-            return false;
-        }
-        xe_v6_bind(*arena, pipeline, graphics ? &graphics->dynamic_state : nullptr, draw, vs, ps, live,
-                   *textures.tables, offsets);
-        if (export_targets && has_memexport)
-            memcpy(export_targets, sys->memexport, sizeof(sys->memexport));
-        return true;
-    }
     const uint32_t gens[k_xe_block_count] = {
         sys_gen, draw ? draw->vs_float_gen : 0u, draw ? draw->ps_float_gen : 0u,
         draw ? draw->bool_loop_gen : 0u,
@@ -19163,14 +16245,8 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const x
         memcpy(cached.offsets, offsets, sizeof(offsets));
     }
     const uint32_t *offsets = cached.offsets;
-    const gpu_bind_group cset = g_xe_constant_set[g_vk ? gpu_fp_frame_index(g_vk) : gpu_frame_index(g_gpu)];
-    if (g_vk) {
-        if (textures.set != GPU_NULL_HANDLE) {
-            gpu_fp_bind_group_pair(g_vk, pipeline, cset, k_xe_block_count, offsets, textures.set);
-        } else {
-            gpu_fp_bind_group(g_vk, pipeline, XE_SET_CONSTANTS, cset, k_xe_block_count, offsets);
-        }
-    } else if (textures.set != GPU_NULL_HANDLE) {
+    const gpu_bind_group cset = g_xe_constant_set[gpu_frame_index(g_gpu)];
+    if (textures.set != GPU_NULL_HANDLE) {
         gpu_cmd_bind_group_pair(g_gpu, pipeline, cset, k_xe_block_count, offsets, textures.set);
     } else {
         gpu_cmd_bind_group_dynamic(g_gpu, pipeline, XE_SET_CONSTANTS, cset, k_xe_block_count, offsets);
@@ -19194,14 +16270,14 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const x
 // compiled once, whatever state the pipelines that use it have; a new pipeline is only a link (fast, well under a
 // millisecond), optimized later on a worker and swapped in (HALO3_PIPELINE_OPTIMIZE=0: never).
 //
-// The expensive parts are compiled ahead of time: when the game creates a shader (port_vk_shader_register, as a map
+// The expensive parts are compiled ahead of time: when the game creates a shader (port_gpu_shader_register, as a map
 // loads), its part (and a memexport shader's whole compute pipeline, which needs no libraries) is queued for a pool of
 // worker threads (HALO3_PIPELINE_THREADS, 1 to 16; default half the processors, up to 12; HALO3_PIPELINE_PREWARM=0: no
 // pool, parts are compiled when a draw first needs them). A draw needing a part no worker has started compiles it at
 // once on the draw thread; one being compiled is waited for. HALO3_PIPELINE_ASYNC=1 skips such a draw instead (the
 // part goes to the front of the queue): no stall ever, but the first frames after a map loads miss what is not
 // compiled yet. Everything goes through the backend's pipeline cache, so pipeline_cache.bin keeps it all for the next
-// run. On Vulkan, workers replay the installed graphics keys followed by locally observed keys ahead of bulk
+// run. With the prewarm on, workers replay the installed graphics keys followed by locally observed keys ahead of bulk
 // shader registration. A draw that arrives early can move its exact key to the front of the replay queue.
 enum e_xe_part {
     k_xe_part_vertex_input,
@@ -19209,8 +16285,6 @@ enum e_xe_part {
     k_xe_part_fragment_shader,
     k_xe_part_fragment_output,
     k_xe_part_compute,          // not a library: a memexport shader's whole compute pipeline (xe_compute_pipeline)
-    k_performance_part_vertex,
-    k_performance_part_fragment,
 };
 enum e_xe_library_status {
     k_xe_library_new,      // made by xe_library, not queued
@@ -19226,7 +16300,6 @@ struct s_xe_library {
                                    // pre-rasterization: e_xe_pipeline_kind, vertex module, extra (GS module), polygon
                                    // mode; fragment shader: pixel module (SHADER_PACK_NOT_FOUND: none)
     s_gpu_graphics_state output; // fragment output: the attachment part of the state (else zero)
-    s_gpu_fp_pack_library reflected;
     uint32_t hash;
     uint32_t next;                 // hash collision chain, index + 1 (0: end)
     uint32_t status;               // e_xe_library_status (atomic; changed under g_prewarm.monitor)
@@ -19280,11 +16353,6 @@ void xe_key_cache_load(const char *pack);
 void xe_key_cache_write(s_xe_key_file_header *file);
 s_gpu_pipeline *xe_replay_build(const s_xe_replay &job);
 
-struct s_performance_shader {
-    s_gpu_fp_pack_library reflected;
-    bool prepared;
-};
-
 struct s_shader_replay_list {
     uint32_t head; // job index + 1
     bool registered;
@@ -19292,7 +16360,6 @@ struct s_shader_replay_list {
 
 struct s_prewarm {
     uint32_t replay_head, replay_limit, menu_count, replay_built, replay_used, replay_finished, compute_finished;
-    bool launcher;
     uint32_t seed_count, seed_pending;
     bool first_seeded_scene;
     s_xe_replay *replay_urgent;
@@ -19310,8 +16377,6 @@ struct s_prewarm {
     t_list<s_xe_library *> queue;
     t_list<s_xe_library *> urgent; // HALO3_PIPELINE_ASYNC: libraries a skipped draw needs, before the queue
     uint32_t queue_head;
-    s_performance_shader *performance_shaders[2]; // by pack shader index, owned by the draw thread
-    s_performance_shader depth_only;
     t_list<s_xe_optimize> optimize, optimized;
     uint32_t optimize_head;
     // statistics (under monitor)
@@ -19401,10 +16466,6 @@ gpu_pipeline_handle xe_library_build(const s_xe_library &library)
     }
     case k_xe_part_fragment_output:
         return gpu_pipeline_library_fragment_output(g_gpu, &library.output);
-    case k_performance_part_vertex:
-    case k_performance_part_fragment:
-        return gpu_fp_pack_library_build(g_vk, library.reflected, library.part == k_performance_part_fragment,
-                                         library.output);
     case k_xe_part_compute: {
         gpu_shader module = xe_module(library.key[0]);
         return module != GPU_NULL_HANDLE ? gpu_compute_pipeline_create_handle(g_gpu, module, 0, g_xe_layout)
@@ -19439,8 +16500,7 @@ void xe_library_finish(s_xe_library *library, gpu_pipeline_handle handle, bool w
 
 void prewarm_worker(void *)
 {
-    if (!g_prewarm.launcher)
-        port_gpu_thread_set_low_priority();
+    port_gpu_thread_set_low_priority();
     s_prewarm &p = g_prewarm;
     port_gpu_monitor_lock(p.monitor);
     for (;;) {
@@ -19470,27 +16530,15 @@ void prewarm_worker(void *)
             if (job.status != k_xe_replay_queued)
                 continue;
             job.status = k_xe_replay_building;
-            const uint32_t job_index = (uint32_t)(&job - g_xe_replay.items);
             port_gpu_monitor_unlock(p.monitor);
             s_gpu_pipeline *pipeline = xe_replay_build(job);
             const bool built = pipeline != nullptr;
-            if (!built && p.launcher && !shader_pack_is_xenos(g_replay_pack) && job_index < g_source_replay_keys.count) {
-                const auto &k = g_source_replay_keys.items[job_index];
-                char note[160];
-                snprintf(note, sizeof(note), "prewarm failed replay[%u]: vs=%u ps=%u topo=%u nrt=%u\n",
-                         job_index, k.vertex, k.pixel, k.state.topology, k.state.color_attachment_count);
-                device_log_text(note);
-            }
-            if (pipeline && p.launcher) {
-                gpu_pipeline_destroy(g_gpu, pipeline);
-                pipeline = nullptr;
-            }
             port_gpu_monitor_lock(p.monitor);
             job.pipeline = pipeline;
             job.status = k_xe_replay_done;
             p.replay_built += built ? 1u : 0u;
             p.replay_finished++;
-            if (!built && (!shader_pack_is_xenos(g_replay_pack) || p.launcher))
+            if (!built && !shader_pack_is_xenos(g_replay_pack))
                 p.failed++;
             if ((uint32_t)(&job - g_xe_replay.items) < p.seed_count)
                 p.seed_pending--;
@@ -19539,52 +16587,9 @@ void prewarm_worker(void *)
     port_gpu_monitor_unlock(p.monitor);
 }
 
-// Decompress and create VkShaderModule only for Performance pack modules referenced by [begin, end).
-// Single-owner before worker threads start; avoids inflating all ~3,192 modules on every Android chunk.
-static bool preload_source_replay_modules(uint32_t begin, uint32_t end)
-{
-    const uint32_t mod_count = shader_pack_module_count(g_primary_pack);
-    if (mod_count == 0 || begin >= end)
-        return true;
-    uint8_t *seen = (uint8_t *)calloc(mod_count, 1);
-    if (!seen)
-        return false;
-    bool ok = true;
-    auto load_shader = [&](uint32_t shader_index) {
-        if (!ok || shader_index == SHADER_PACK_NOT_FOUND)
-            return;
-        s_shader_pack_shader_info info;
-        if (!shader_pack_get_shader(g_primary_pack, shader_index, &info) || info.module_index >= mod_count)
-            return;
-        if (seen[info.module_index])
-            return;
-        seen[info.module_index] = 1;
-        ok = preload_source_module(g_primary_pack, info.module_index);
-    };
-    const uint32_t limit = end < g_source_replay_keys.count ? end : g_source_replay_keys.count;
-    for (uint32_t i = begin; ok && i < limit; ++i) {
-        const auto &key = g_source_replay_keys.items[i];
-        load_shader(key.vertex);
-        load_shader(key.pixel);
-        if (ok && key.state.sample_count != 0 && key.state.topology == k_gpu_topology_patch_list) {
-            s_shader_pack_shader_info vs_info;
-            uint32_t patch_shaders[3];
-            if (shader_pack_get_shader(g_primary_pack, key.vertex, &vs_info) &&
-                shader_pack_find_water_patch(g_primary_pack, &vs_info, patch_shaders)) {
-                load_shader(patch_shaders[0]);
-                load_shader(patch_shaders[1]);
-                load_shader(patch_shaders[2]);
-            }
-        }
-    }
-    free(seen);
-    return ok;
-}
-
 // Start the pool after the pack is attached and before the first scene registers its shaders.
-void prewarm_start(const char *launcher_pack, uint32_t launcher_begin, uint32_t launcher_end)
+void prewarm_start()
 {
-    g_prewarm.launcher = launcher_pack != nullptr;
     g_xe_libraries_on = g_xenos && g_gpu->caps.pipeline_library != 0;
     g_xe_fast_link = g_gpu->caps.pipeline_library_fast_link != 0;
     const char *optimize = getenv("HALO3_PIPELINE_OPTIMIZE");
@@ -19597,7 +16602,7 @@ void prewarm_start(const char *launcher_pack, uint32_t launcher_begin, uint32_t 
     const char *prewarm = getenv("HALO3_PIPELINE_PREWARM");
     if (prewarm != 0 && strcmp(prewarm, "0") == 0)
         return;
-    // The prewarm replays Vulkan pipeline keys on worker threads; Metal builds its pipelines on first use instead.
+    // The prewarm replays pipeline keys on worker threads; Metal builds its pipelines on first use instead.
     if (g_gpu->caps.kind == k_gpu_backend_metal) {
         log_text("pipeline prewarm is off on Metal (pipelines are built on first use)\n");
         return;
@@ -19609,22 +16614,7 @@ void prewarm_start(const char *launcher_pack, uint32_t launcher_begin, uint32_t 
         for (const char *c = setting; *c >= '0' && *c <= '9' && threads < 100u; c++)
             threads = threads * 10u + (uint32_t)(*c - '0');
     } else {
-#ifdef __ANDROID__
-        // Cold launcher compilation allocates compiler arenas per thread: use up to 4 threads on
-        // >=8-core devices (3 on >=6-core) for normal chunks, stepping down to 2 on OOM-retry
-        // chunks (<=192). In-game warm cache restoration only deserializes cached pipelines,
-        // so allow up to 4 threads to stay ahead of level shader registration.
-        if (launcher_pack) {
-            const uint32_t span = launcher_end > launcher_begin ? (launcher_end - launcher_begin) : 0u;
-            const uint32_t cap = span > 192u ? (cpus >= 8u ? 4u : cpus >= 6u ? 3u : 2u) : 2u;
-            threads = threads > cap ? cap : threads;
-        } else {
-            const uint32_t cap = g_pipeline_cache_stamp ? 4u : 2u;
-            threads = threads > cap ? cap : threads;
-        }
-#else
         threads = threads > 12u ? 12u : threads;
-#endif
     }
     threads = threads > 16u ? 16u : threads; // HALO3_PIPELINE_THREADS: up to 16
     if (threads == 0)
@@ -19635,44 +16625,13 @@ void prewarm_start(const char *launcher_pack, uint32_t launcher_begin, uint32_t 
     g_prewarm.monitor = port_gpu_monitor_create();
     if (g_prewarm.monitor == 0)
         return;
-    if (g_gpu->caps.kind == k_gpu_backend_vulkan) {
-        if (g_xenos)
-            g_xe_link_layout_monitor = port_gpu_monitor_create();
-        if (!g_xenos || g_xe_link_layout_monitor != 0)
-            xe_key_cache_load(shader_pack_path(g_replay_pack));
-    }
-    // VkPipeline handles belong to this VkDevice. Rehydrate the warm menu working
+    if (g_xenos)
+        g_xe_link_layout_monitor = port_gpu_monitor_create();
+    if (!g_xenos || g_xe_link_layout_monitor != 0)
+        xe_key_cache_load(shader_pack_path(g_replay_pack));
+    // Pipeline handles belong to this device. Rehydrate the warm menu working
     // set during the intro, then restore Performance handles as level shaders register.
     g_prewarm.replay_limit = g_xe_replay.count;
-    if (launcher_pack) {
-        g_prewarm.replay_head = launcher_begin < g_xe_replay.count ? launcher_begin : g_xe_replay.count;
-        g_prewarm.replay_limit = launcher_end < g_xe_replay.count ? launcher_end : g_xe_replay.count;
-        if (launcher_begin > 0)
-            g_prewarm.queue.count = 0;
-        if (!xenos && !preload_source_replay_modules(g_prewarm.replay_head, g_prewarm.replay_limit)) {
-            g_prewarm.replay_head = g_prewarm.replay_limit;
-            port_gpu_monitor_destroy(g_prewarm.monitor);
-            g_prewarm.monitor = 0;
-            return;
-        }
-    }
-    if (!launcher_pack && g_pipeline_cache_stamp) {
-        g_prewarm.replay_limit = g_prewarm.menu_count;
-        g_prewarm.seed_count = g_prewarm.seed_pending = 0;
-        if (!shader_pack_is_xenos(g_replay_pack)) {
-            g_prewarm.replay_by_shader = (s_shader_replay_list *)calloc(shader_pack_shader_count(g_replay_pack), sizeof(s_shader_replay_list));
-            for (uint32_t i = g_xe_replay.count; g_prewarm.replay_by_shader && i > g_prewarm.menu_count; --i) {
-                const auto &key = g_source_replay_keys.items[i - 1];
-                const uint32_t shader = key.pixel != SHADER_PACK_NOT_FOUND ? key.pixel : key.vertex;
-                g_xe_replay.items[i - 1].next_for_shader = g_prewarm.replay_by_shader[shader].head;
-                g_prewarm.replay_by_shader[shader].head = i;
-            }
-        }
-        char message[112];
-        snprintf(message, sizeof(message), "restoring %u menu handles from the launcher cache (%u total keys)\n",
-                 g_prewarm.menu_count, g_xe_replay.count);
-        device_log_text(message);
-    }
     for (uint32_t i = 0; i < threads; i++) {
         g_prewarm.threads[g_prewarm.thread_count] = port_gpu_thread_start(prewarm_worker, 0);
         if (g_prewarm.threads[g_prewarm.thread_count] != 0)
@@ -19716,8 +16675,6 @@ void prewarm_stop()
     g_xe_link_layout_monitor = 0;
     p.queue.release();
     p.urgent.release();
-    for (auto *shaders : p.performance_shaders)
-        free(shaders);
     p.optimize.release();
     p.optimized.release();
     for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
@@ -19766,41 +16723,31 @@ void prewarm_frame()
 
 // The library of a part with this key (made, not compiled, if new).
 s_xe_library *xe_library(uint32_t part, uint32_t k0, uint32_t k1, uint32_t k2, uint32_t k3,
-                         const s_gpu_graphics_state *output = 0, const s_gpu_fp_pack_library *reflected = nullptr)
+                         const s_gpu_graphics_state *output = 0)
 {
     s_xe_library probe;
     memset(&probe, 0, sizeof(probe));
     probe.part = part;
     probe.key[0] = k0, probe.key[1] = k1, probe.key[2] = k2, probe.key[3] = k3;
-    if (reflected) {
-        probe.reflected = *reflected;
-        if (output)
-            probe.output = *output;
-    } else if (output != 0) {
+    if (output != 0) {
         // the fragment output part of the state only (blend constants and, with EDS3, blend state are dynamic)
         const s_gpu_graphics_state &s = *output;
         probe.output.sample_count = s.sample_count;
         probe.output.alpha_to_coverage = s.alpha_to_coverage;
         probe.output.color_attachment_count = s.color_attachment_count;
         memcpy(probe.output.color_formats, s.color_formats, sizeof(s.color_formats));
-        if (!gpu_fp_dynamic_blend(g_vk))
-            memcpy(probe.output.blend, s.blend, sizeof(s.blend));
+        memcpy(probe.output.blend, s.blend, sizeof(s.blend));
         probe.output.depth_format = s.depth_format;
         probe.output.stencil_format = s.stencil_format;
     }
     uint32_t hash = gpu_hash_bytes(2166136261u, &probe.part, sizeof(probe.part) + sizeof(probe.key));
     hash = gpu_hash_bytes(hash, &probe.output, sizeof(probe.output));
-    if (reflected) {
-        hash = gpu_hash_bytes(hash, &reflected->module, sizeof(reflected->module));
-        hash = gpu_hash_bytes(hash, &reflected->layout, sizeof(reflected->layout));
-    }
     hash = hash != 0 ? hash : 1u;
     uint32_t head;
     if (map_find(&g_xe_library_index, hash, &head)) {
         for (uint32_t i = head; i != 0; i = g_xe_libraries.items[i - 1u]->next) {
             s_xe_library *l = g_xe_libraries.items[i - 1u];
             if (l->part == part && memcmp(l->key, probe.key, sizeof(probe.key)) == 0 &&
-                l->reflected.module == probe.reflected.module && l->reflected.layout == probe.reflected.layout &&
                 memcmp(&l->output, &probe.output, sizeof(probe.output)) == 0)
                 return l;
         }
@@ -19901,111 +16848,10 @@ bool xe_library_async_ready(s_xe_library *library)
     return status == k_xe_library_ready || status == k_xe_library_failed;
 }
 
-// A shader the game created (port_vk_shader_register): what a draw or dispatch with it will compile, queued for the
+// A shader the game created (port_gpu_shader_register): what a draw or dispatch with it will compile, queued for the
 // workers: a memexport shader's compute pipeline; with pipeline libraries, a pixel shader's fragment shader part
 // and a vertex shader's pre-rasterization part (as drawn with triangles, or for a shader behind the tessellator, the
 // water's, with the tessellation helpers; rectangle lists add a geometry shader, on first use).
-bool performance_libraries_enabled(s_shader_pack *pack)
-{
-    return g_vk && g_gpu->caps.pipeline_library_fast_link && shader_pack_version(pack) == 2;
-}
-
-s_xe_library *performance_library(s_shader_pack *pack, uint32_t shader, bool fragment,
-                                   const s_gpu_graphics_state *state = nullptr)
-{
-    auto *prepared = &g_prewarm.depth_only;
-    if (shader != SHADER_PACK_NOT_FOUND) {
-        shader = canonical_source_shader(pack, shader);
-        auto *&entries = g_prewarm.performance_shaders[pack == g_alt_pack];
-        const uint32_t count = shader_pack_shader_count(pack);
-        if (shader >= count)
-            return nullptr;
-        if (!entries)
-            entries = (s_performance_shader *)calloc(count, sizeof(*entries));
-        if (!entries)
-            return nullptr;
-        prepared = &entries[shader];
-    }
-    const auto &reflected = prepared->reflected;
-    if (!prepared->prepared) {
-        xe_layout_call(gpu_fp_pack_library_prepare, g_vk, pack, shader, fragment, &prepared->reflected);
-        prepared->prepared = true;
-    }
-    if (reflected.layout == GPU_NULL_HANDLE)
-        return nullptr;
-
-    s_gpu_graphics_state variant = {};
-    if (state && fragment) {
-        const uint8_t specs = reflected.specializations;
-        for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; i++)
-            if (specs & (1u << i))
-                variant.color_exp_bias[i] = state->color_exp_bias[i];
-        uint32_t offset_mask = specs & k_gpu_fp_spec_fragcoord_x ? 0xffffu : 0u;
-        if (specs & k_gpu_fp_spec_alpha_enable)
-            offset_mask |= 0x80u << 16;
-        if (specs & k_gpu_fp_spec_alpha_control)
-            offset_mask |= 0xff07u << 16;
-        variant.fragcoord_offset[0] = uint32_t(state->fragcoord_offset[0]) & offset_mask;
-        if (specs & k_gpu_fp_spec_fragcoord_y)
-            variant.fragcoord_offset[1] = state->fragcoord_offset[1];
-    } else if (state) {
-        variant.polygon_mode = state->polygon_mode;
-    }
-    const uint32_t part = fragment ? k_performance_part_fragment : k_performance_part_vertex;
-    return xe_library(part, 0, 0, 0, 0, &variant, &reflected);
-}
-
-void performance_prewarm_shader(s_shader_pack *pack, uint32_t shader, uint32_t stage)
-{
-    auto &p = g_prewarm;
-    const uint32_t canon = canonical_source_shader(pack, shader);
-    if (p.monitor && pack == g_replay_pack && p.replay_by_shader) {
-        auto drain_list = [&](uint32_t idx) {
-            auto &list = p.replay_by_shader[idx];
-            list.registered = true;
-            if (list.head) {
-                prewarm_lock();
-                while (list.head) {
-                    const uint32_t i = list.head - 1;
-                    auto &job = g_xe_replay.items[i];
-                    list.head = job.next_for_shader;
-                    if (job.status != k_xe_replay_queued) continue;
-                    const auto &key = g_source_replay_keys.items[i];
-                    if (!p.replay_by_shader[key.vertex].registered) {
-                        auto &vertex = p.replay_by_shader[key.vertex];
-                        job.next_for_shader = vertex.head;
-                        vertex.head = i + 1;
-                    } else if (auto *slot = p.scene_jobs.push()) {
-                        *slot = i;
-                    }
-                }
-                port_gpu_monitor_broadcast(p.monitor);
-                prewarm_unlock();
-            }
-        };
-        drain_list(canon);
-        if (canon != shader)
-            drain_list(shader);
-    }
-    if (p.monitor && performance_libraries_enabled(pack) &&
-        (stage == PORT_VK_STAGE_VERTEX || stage == PORT_VK_STAGE_PIXEL))
-        xe_library_prewarm(performance_library(pack, canon, stage == PORT_VK_STAGE_PIXEL));
-}
-
-bool performance_library_handles(s_shader_pack *pack, uint32_t vs, uint32_t ps,
-                                 const s_gpu_graphics_state &state, gpu_pipeline_handle handles[2])
-{
-    if (!performance_libraries_enabled(pack) || state.topology == k_gpu_topology_patch_list)
-        return false;
-    auto *vertex = performance_library(pack, vs, false, &state);
-    auto *fragment = performance_library(pack, ps, true, &state);
-    if (!vertex || !fragment)
-        return false;
-    handles[0] = xe_library_get(vertex);
-    handles[1] = xe_library_get(fragment);
-    return handles[0] != GPU_NULL_HANDLE && handles[1] != GPU_NULL_HANDLE;
-}
-
 void xe_prewarm_shader(uint32_t xenos)
 {
     s_shader_pack_xenos meta;
@@ -20123,7 +16969,7 @@ s_gpu_pipeline *xe_pipeline_monolithic(uint32_t kind, uint32_t vs, uint32_t ps, 
     return gpu_graphics_pipeline_create_stages(g_gpu, stages, n, g_xe_layout, &state, 3);
 }
 
-// All supported hosts are little-endian x86. Keep the disk layout explicit and reject other byte orders at build time.
+// The host (Apple Silicon) is little-endian. Keep the disk layout explicit and reject other byte orders at build time.
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "pipeline key byte order");
 
 // Key indices refer to the pack's shader table, not transient shader handles or the driver's cache UUID.
@@ -20132,7 +16978,7 @@ uint32_t xe_key_pack_signature()
     const uint32_t count = shader_pack_xenos_count(g_primary_pack);
     uint32_t hash = pipeline_pack_signature(shader_pack_version(g_primary_pack), shader_pack_xenos_abi_version(g_primary_pack),
         shader_pack_module_count(g_primary_pack), count, shader_pack_xenos_helper(g_primary_pack, 0),
-        shader_pack_xenos_helper(g_primary_pack, 1), shader_pack_table_crc(g_primary_pack));
+        shader_pack_xenos_helper(g_primary_pack, 1));
     for (uint32_t i = 0; i < count; i++) {
         s_shader_pack_xenos shader;
         if (shader_pack_get_xenos(g_primary_pack, i, &shader)) {
@@ -20269,7 +17115,6 @@ bool xe_key_cache_add(const s_xe_key_file_header &file, uint32_t size, bool seed
         size != sizeof(file) + file.count * file.key_size)
         return false;
     if (file.hash != pipeline_cache_hash((const uint8_t *)keys, size - sizeof(file))) {
-        if (g_prewarm.launcher && seed) ++g_prewarm.failed;
         return false;
     }
     if (!shader_pack_is_xenos(g_replay_pack)) {
@@ -20298,7 +17143,6 @@ bool xe_key_cache_add(const s_xe_key_file_header &file, uint32_t size, bool seed
             if (key.pixel != SHADER_PACK_NOT_FOUND)
                 key.pixel = canonical_source_shader(g_replay_pack, key.pixel);
             gpu_graphics_state_static_key(g_gpu, &key.state, &key.state);
-            normalize_source_state(g_replay_pack, key.pixel, &key.state);
             auto *job = source_replay_queue(key);
             if (!job) {
                 g_prewarm.failed++;
@@ -20369,7 +17213,7 @@ void xe_key_cache_load(const char *pack)
     port_host_executable_directory(exe, sizeof(exe));
     pipeline_seed_path(beside_pack, sizeof(beside_pack), pack, exe, g_xe_key_file, 0);
     pipeline_seed_path(beside_exe, sizeof(beside_exe), pack, exe, g_xe_key_file, 1);
-    const bool legacy = shader_pack_is_xenos(g_replay_pack) && !g_xe_abi6;
+    const bool legacy = shader_pack_is_xenos(g_replay_pack);
     const char *paths[] = { beside_pack, beside_exe, legacy ? "play/pipeline_keys.bin" : "",
                             legacy ? "shaders/pipeline_keys.bin" : "", legacy ? "port/data/pipeline_keys.bin" : "" };
     // Compute exports have no draw-dependent pipeline state. Queue every explicit compute entry on first boot.
@@ -20388,18 +17232,6 @@ void xe_key_cache_load(const char *pack)
     const uint32_t compute_count = g_xe_replay.count;
     char menu_file[80];
     snprintf(menu_file, sizeof(menu_file), "menu_%s", g_xe_key_file);
-#ifdef __ANDROID__
-    const uint32_t menu_size = port_android_read_asset(menu_file, file, capacity);
-    if (menu_size) xe_key_cache_add(*file, menu_size, true);
-#elif !defined(__APPLE__)
-    char menu_path[PORT_STORAGE_PATH];
-    for (unsigned i = 0; i < 2; ++i) {
-        uint32_t size = 0;
-        if (pipeline_seed_path(menu_path, sizeof(menu_path), pack, exe, menu_file, i) &&
-            !port_host_read_file(menu_path, file, capacity, &size) && xe_key_cache_add(*file, size, true))
-            break;
-    }
-#endif
     g_prewarm.menu_count = g_xe_replay.count;
     for (const char *path : paths) {
         uint32_t size = 0;
@@ -20408,13 +17240,6 @@ void xe_key_cache_load(const char *pack)
             g_xe_replay.count > g_prewarm.menu_count)
             break;
     }
-#ifdef __ANDROID__
-    if (!shader_pack_is_xenos(g_replay_pack) || g_xe_replay.count == g_prewarm.menu_count) {
-        const uint32_t size = port_android_read_asset(g_xe_key_file, file, capacity);
-        if (size != 0)
-            xe_key_cache_add(*file, size, true);
-    }
-#endif
     g_prewarm.seed_count = g_prewarm.seed_pending = g_xe_replay.count;
     if (g_prewarm.seed_count > compute_count) {
         char message[96];
@@ -20423,7 +17248,7 @@ void xe_key_cache_load(const char *pack)
         device_log_text(message);
     }
     // The first scene also dispatches memexports. Queue them alongside the graphics replay.
-    if (shader_pack_is_xenos(g_replay_pack) && (g_prewarm.launcher || (!g_pipeline_cache_stamp && g_prewarm.seed_count > compute_count))) {
+    if (shader_pack_is_xenos(g_replay_pack) && g_prewarm.seed_count > compute_count) {
         for (uint32_t i = 0; i < shader_pack_xenos_count(g_replay_pack); i++) {
             s_shader_pack_xenos shader;
             if (shader_pack_get_xenos(g_primary_pack, i, &shader) && shader.model == k_shader_pack_xenos_compute)
@@ -20501,8 +17326,6 @@ s_gpu_pipeline *xe_replay_build(const s_xe_replay &job)
             return gpu_pack_compute_pipeline(g_gpu, g_replay_pack, key.vertex);
         s_gpu_graphics_state state = key.state;
         xe_key_resolve_formats(state);
-        if (g_vk)
-            return gpu_fp_pack_graphics_pipeline(g_vk, g_replay_pack, key.vertex, key.pixel, &key.declaration, state, nullptr);
         return gpu_pack_graphics_pipeline(g_gpu, g_replay_pack, key.vertex, key.pixel, &key.declaration, &state);
     }
     return g_xe_libraries_on ? xe_link_parts(job.parts, job.key.state, true)
@@ -20566,7 +17389,6 @@ s_gpu_pipeline *xe_replay_take(s_xe_replay *job, bool allow_defer, bool *pending
             port_gpu_monitor_wait(g_prewarm.monitor);
             continue;
         }
-        // On Linux the drawing thread also owns the event pump.
         prewarm_unlock();
         xe_replay_pump();
         prewarm_lock();
@@ -20629,14 +17451,9 @@ s_gpu_pipeline *source_pipeline(uint32_t vs, uint32_t ps, const s_xenos_vertex_d
                 return pipeline;
         }
     }
-    gpu_pipeline_handle shaders[2];
     s_gpu_pipeline *pipeline;
     if (!state)
         pipeline = xe_layout_call(gpu_pack_compute_pipeline, g_gpu, g_pack, vs);
-    else if (performance_library_handles(g_pack, vs, ps, *state, shaders))
-        pipeline = xe_layout_call(gpu_fp_pack_graphics_pipeline, g_vk, g_pack, vs, ps, declaration, *state, shaders);
-    else if (g_vk)
-        pipeline = xe_layout_call(gpu_fp_pack_graphics_pipeline, g_vk, g_pack, vs, ps, declaration, *state, nullptr);
     else
         pipeline = xe_layout_call(gpu_pack_graphics_pipeline, g_gpu, g_pack, vs, ps, declaration, state);
     pipeline_stats_end(started);
@@ -20776,224 +17593,6 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     return pipeline;
 }
 
-// The full shader-facing bounds only limit *where* a kernel may access memory. Track its actual addressing
-// separately. Combine intersecting field spans of interleaved records, keeping disjoint arrays and strips apart.
-struct s_xe_memexport_sync {
-    s_gpu_fp_memexport_range ranges[64]; // at most 8 strip rows x 4 writes, or 11 writes + 2 reads per vfetch
-    uint32_t count;
-
-    void add(uint64_t base, uint64_t end, bool write)
-    {
-        if (base >= end)
-            return;
-        for (uint32_t i = 0; i < count;) {
-            const auto &r = ranges[i];
-            if (r.write != write || end < r.base || r.end < base) {
-                ++i;
-                continue;
-            }
-            if (r.base < base) base = r.base;
-            if (r.end > end) end = r.end;
-            ranges[i] = ranges[--count];
-        }
-        ranges[count++] = { base, end, write, nullptr };
-    }
-};
-
-struct s_xe_record_span { uint32_t first, last; }; // inclusive vertex indices
-
-bool xe_export_integer(uint32_t bits, uint32_t &out)
-{
-    const float f = __builtin_bit_cast(float, bits);
-    if (!(f >= 0 && f <= 0x7fffff) || (float)(uint32_t)f != f)
-        return false;
-    out = (uint32_t)f;
-    return true;
-}
-
-// Physical microcode identities. The effect shaders export eM0 with
-// mad eA, trunc(vertex * c[N+1].x + c[N+1].y), (0,1,0,0), c[N].
-// Spawns take the output index from a fetched queue. Beams and light volumes indirect through 8 strip rows.
-struct s_xe_export_layout {
-    uint32_t reg, fields, strip_reg, elements_per_record, written_elements;
-};
-constexpr uint64_t k_particle_update = 0x9b47717aa6a9df19ull, k_particle_spawn = 0xc9c5cf035d1f7f5bull;
-constexpr uint64_t k_contrail_update = 0x3f0ab54fbec0fde7ull, k_contrail_spawn = 0x453ed24449943f70ull;
-constexpr uint64_t k_ripple_update = 0x452e7dccb42eff4full, k_ripple_add = 0x50c621c196fee6e5ull;
-constexpr uint64_t k_water_factors = 0x18c3b2dc019d7b74ull;
-
-s_xe_export_layout xe_export_layout(uint64_t hash)
-{
-    switch (hash) {
-    case k_particle_update: return {160, 11, 0, 0, 1};
-    case k_particle_spawn:  return {152, 11, 0, 0, 1};
-    case k_contrail_update:
-    case k_contrail_spawn:  return {136, 8, 0, 0, 1};
-    case 0x97f75382522bf9f8ull: return {124, 4, 167, 0, 1}; // beam_update
-    case 0xb680d07a4be83b3full: return {124, 3, 156, 0, 1}; // light_volume_update
-    case k_ripple_update:   return {130, 1, 0, 8, 6}; // eA offsets 0,1,2,3,5
-    case k_ripple_add:      return {130, 1, 0, 8, 8};
-    case k_water_factors:   return {130, 1, 0, 3, 3};
-    default:                return {};
-    }
-}
-
-uint32_t xe_export_records(const s_shader_pack_xenos &cs, uint64_t hash, const s_xe_export_layout &layout,
-                           s_xe_record_span draw, s_xe_record_span (&records)[8])
-{
-    if (hash == k_particle_spawn || hash == k_contrail_spawn)
-        return 0; // use the stream constant's count
-    if (layout.strip_reg) {
-        if (draw.last >= 8 * 16)
-            return 0;
-        uint32_t n = 0;
-        for (uint32_t row = draw.first / 16; row <= draw.last / 16; ++row) {
-            uint32_t c[4], physical;
-            xe_float_register(g_shadows.vertex_float, cs, layout.strip_reg + row, c);
-            if (!xe_export_integer(c[0], physical) || physical > 0x7fffff / 16)
-                return 0;
-            records[n++] = {physical * 16 + (row == draw.first / 16 ? draw.first % 16 : 0),
-                            physical * 16 + (row == draw.last / 16 ? draw.last % 16 : 15)};
-        }
-        return n;
-    }
-    if (hash == k_ripple_add) {
-        uint32_t c[4], offset, limit;
-        xe_float_register(g_shadows.vertex_float, cs, 138, c);
-        if (!xe_export_integer(c[0], offset) || offset + draw.last > 0x7fffff)
-            return 0;
-        xe_float_register(g_shadows.vertex_float, cs, 139, c);
-        if (!xe_export_integer(c[0], limit) || !limit)
-            return 0;
-        draw.first += offset;
-        draw.last += offset;
-        if (draw.last >= limit) {
-            if (draw.first < limit) {
-                records[0] = {draw.first, limit - 1};
-                records[1] = {0, draw.last - limit};
-                return 2;
-            }
-            draw.first -= limit;
-            draw.last -= limit;
-        }
-    }
-    records[0] = draw;
-    return 1;
-}
-
-void xe_memexport_sync_ranges(const s_shader_pack_xenos &cs, uint64_t hash, const xe_system &sys,
-                              const xe_vertex_fetch &fetch, uint32_t read_slots, s_xe_memexport_sync &sync)
-{
-    const uint32_t start = sys.vertex[1], count = sys.vertex[2];
-    if (!count)
-        return;
-    const auto layout = xe_export_layout(hash);
-    s_xe_record_span draw = {start, start + count - 1};
-    // r0.x is a float. Only use integer slice arithmetic where the vertex indices and vfetch rounding are exact.
-    bool exact_indices = layout.fields && (uint64_t)start + count <= 0x800000;
-    if (exact_indices && hash == k_water_factors) {
-        uint32_t c[4], offset;
-        xe_float_register(g_shadows.vertex_float, cs, 131, c);
-        exact_indices = xe_export_integer(c[0], offset) && draw.last + offset <= 0x7fffff;
-        if (exact_indices) {
-            draw.first += offset;
-            draw.last += offset;
-        }
-    }
-    s_xe_record_span records[8];
-    const uint32_t n = exact_indices ? xe_export_records(cs, hash, layout, draw, records) : 0;
-    if (!layout.fields) {
-        // The pack records constant operands, but an unknown kernel can modify eA.x/z/w before a store.
-        for (const auto &m : sys.memexport) {
-            const uint64_t base = (uint64_t)m[3] << 32 | m[2];
-            sync.add(base, base + (uint64_t)m[1] * 4, true);
-        }
-    }
-    for (uint32_t f = 0; f < layout.fields; ++f) {
-        const uint32_t reg = layout.reg + 2 * f;
-        uint32_t ea[4];
-        xe_float_register(g_shadows.vertex_float, cs, reg, ea);
-        if (ea[0] >> 30 != 1 || ea[2] >> 20 != 0x4b0 || ea[3] >> 23 != 0x96)
-            continue;
-        const uint32_t format = (ea[2] >> 8) & 63;
-        uint32_t bytes;
-        switch (format) { // io.odin memexport_store_fn
-        case 38: bytes = 16; break;
-        case 37: case 32: case 26: bytes = 8; break;
-        case 36: case 31: case 25: case 7: case 6: bytes = 4; break;
-        default: continue;
-        }
-        for (const auto &m : sys.memexport) {
-            const uint32_t skip = (ea[0] & 0x3fffffff) - m[0];
-            if (skip >= m[1])
-                continue;
-            const uint64_t base = ((uint64_t)m[3] << 32 | m[2]) + (uint64_t)skip * 4;
-            uint32_t limit = (m[1] - skip) / (bytes / 4);
-            if (limit > (ea[3] & 0x7fffff)) limit = ea[3] & 0x7fffff;
-            uint32_t stride = layout.elements_per_record, offset = 0;
-            bool bounded = n && ea[1] >> 23 == 0x96;
-            if (bounded && !stride) {
-                uint32_t c[4];
-                xe_float_register(g_shadows.vertex_float, cs, reg + 1, c);
-                bounded = xe_export_integer(c[0], stride) && xe_export_integer(c[1], offset);
-            }
-            offset += ea[1] & 0x7fffff;
-            for (uint32_t i = 0; bounded && i < n; ++i) {
-                const uint64_t first = (uint64_t)records[i].first * stride + offset;
-                uint64_t end = (uint64_t)records[i].last * stride + offset + layout.written_elements;
-                bounded = end <= 0x800000; // eA.y's mantissa encodes the element index
-                if (end > limit) end = limit;
-                if (bounded && first < end)
-                    sync.add(base + first * bytes, base + end * bytes, true);
-            }
-            if (!bounded)
-                sync.add(base, base + (uint64_t)limit * bytes, true);
-            break; // memexport_store_fn selects the first table entry containing eA.x
-        }
-    }
-
-    auto xe_vertex_format_bytes = [](uint32_t format) -> uint32_t {
-        switch (format) {
-        case 6: case 7: case 16: case 17: case 25: case 31: case 33: case 36: return 4u;
-        case 26: case 32: case 34: case 37: return 8u;
-        case 57: return 12u;
-        case 35: case 38: return 16u;
-        default: return 0u;
-        }
-    };
-    // Only export-backed fetches can alias a pending write. Export-backed textures are copied at a transfer
-    // boundary. ABI 6 compute emit_vfetch loads only the exact element dwords without word-0 redirects.
-    while (read_slots) {
-        const uint32_t slot = (uint32_t)__builtin_ctz(read_slots);
-        read_slots &= read_slots - 1;
-        const auto &s = fetch.stream[slot];
-        const uint64_t base = (uint64_t)s.address_hi << 32 | s.address_lo;
-        const uint32_t stride = s.stride_endian & 0xffff;
-        bool direct = exact_indices && cs.element_count <= 31;
-        uint32_t lo = UINT32_MAX, hi_end = 0;
-        for (uint32_t k = 0; direct && k < cs.element_count; ++k) {
-            const auto &el = fetch.element[k];
-            if (el.stream != slot) continue;
-            direct = hash != k_water_factors || k < 3; // position vfetches use indices fetched from the mesh
-            const uint32_t elem_bytes = g_xe_abi6 ? xe_vertex_format_bytes(el.format) : 16u;
-            if (!elem_bytes) continue;
-            if (el.offset_bytes < lo) lo = el.offset_bytes;
-            if (el.offset_bytes + elem_bytes > hi_end) hi_end = el.offset_bytes + elem_bytes;
-        }
-        const uint64_t first = (uint64_t)draw.first * stride + lo;
-        uint64_t end = (uint64_t)draw.last * stride + hi_end;
-        if (!direct || lo == UINT32_MAX || end > UINT32_MAX) {
-            sync.add(base, base + (s.size_bytes < 4 ? 4 : s.size_bytes), false);
-        } else {
-            if (end > s.size_bytes) {
-                if (!g_xe_abi6) sync.add(base, base + 4, false);
-                end = s.size_bytes;
-            }
-            sync.add(base + (first & ~uint64_t(3)), base + ((end + 3u) & ~uint64_t(3)), false);
-        }
-    }
-}
-
 // A memexport vertex shader's compute pipeline (one per module: the same module makes the same pipeline). With the
 // pipeline prewarm, a worker compiled it when the shader was created (or is compiling it: waited for). Never deferred
 // (HALO3_PIPELINE_ASYNC): a skipped dispatch would lose the memory it exports.
@@ -21039,129 +17638,6 @@ void xe_report_unknown(s_shader_entry *bad, const char *what)
     device_log_text(text);
 }
 
-struct s_xe_compute_batch_item {
-    uint32_t chunk_table_off;
-    uint32_t start;
-    uint32_t count;
-    uint32_t bool_word0;
-};
-static_assert(sizeof(s_xe_compute_batch_item) == 16, "compute batch item must be 16 bytes");
-
-struct s_xe_compute_batch {
-    static constexpr uint32_t k_max_items = 256;
-    static constexpr uint32_t k_max_ranges = 4096;
-    bool active;
-    const s_gpu_pipeline *pipeline;
-    uint32_t frame_index;
-    uint64_t arena_epoch;
-    uint32_t slot_shift;
-    uint32_t ubo_offsets[4];
-    uint32_t bool_rows_mask;
-    uint32_t flow_row0_tail[3];
-    xe_push_v6 base_push;
-    uint32_t item_count;
-    uint32_t range_count;
-    bool has_write;
-    bool bloom_all_read;
-    bool bloom_all_write;
-    uint64_t read_bloom[16];
-    uint64_t write_bloom[16];
-    s_xe_compute_batch_item items[k_max_items];
-    s_gpu_fp_memexport_range ranges[k_max_ranges];
-
-    void reset_ranges()
-    {
-        range_count = 0;
-        has_write = false;
-        bloom_all_read = false;
-        bloom_all_write = false;
-        memset(read_bloom, 0, sizeof(read_bloom));
-        memset(write_bloom, 0, sizeof(write_bloom));
-    }
-
-    void record_range(const s_gpu_fp_memexport_range &r)
-    {
-        ranges[range_count++] = r;
-        if (r.write) has_write = true;
-        const uint64_t p0 = r.base >> 8;
-        const uint64_t p1 = (r.end > r.base ? r.end - 1u : r.base) >> 8;
-        if (p1 - p0 >= 64u) {
-            if (r.write) bloom_all_write = true;
-            else bloom_all_read = true;
-            return;
-        }
-        uint64_t *bloom = r.write ? write_bloom : read_bloom;
-        const uint64_t tag = r.buffer ? ((uint64_t)(uintptr_t)r.buffer >> 4) : 0u;
-        for (uint64_t p = p0; p <= p1; ++p) {
-            const uint32_t h = (uint32_t)((p ^ tag) & 1023u);
-            bloom[h >> 6] |= 1ull << (h & 63u);
-        }
-    }
-
-    bool has_hazard(const s_gpu_fp_memexport_range *in, uint32_t count) const
-    {
-        if (range_count + count > k_max_ranges)
-            return true;
-        if (!range_count)
-            return false;
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto &r = in[i];
-            if (!r.write && !has_write)
-                continue;
-            const uint64_t p0 = r.base >> 8;
-            const uint64_t p1 = (r.end > r.base ? r.end - 1u : r.base) >> 8;
-            const bool bloom_ok = (p1 - p0 < 64u) && !bloom_all_write && (!r.write || !bloom_all_read);
-            if (bloom_ok) {
-                const uint64_t tag = r.buffer ? ((uint64_t)(uintptr_t)r.buffer >> 4) : 0u;
-                uint64_t hit = 0;
-                for (uint64_t p = p0; p <= p1; ++p) {
-                    const uint32_t h = (uint32_t)((p ^ tag) & 1023u);
-                    const uint64_t mask = 1ull << (h & 63u);
-                    const uint64_t bits = r.write ? (write_bloom[h >> 6] | read_bloom[h >> 6]) : write_bloom[h >> 6];
-                    hit |= bits & mask;
-                }
-                if (!hit)
-                    continue;
-            }
-            for (uint32_t j = 0; j < range_count; ++j) {
-                const auto &p = ranges[j];
-                if (!r.write && !p.write) continue;
-                if (r.buffer && p.buffer && r.buffer != p.buffer) continue;
-                if (r.buffer != p.buffer || (r.base < p.end && p.base < r.end))
-                    return true;
-            }
-        }
-        return false;
-    }
-};
-s_xe_compute_batch g_xe_compute_batch;
-
-void xe_flush_compute_batch()
-{
-    auto &b = g_xe_compute_batch;
-    if (!b.active)
-        return;
-    b.active = false;
-    const uint32_t n = b.item_count;
-    b.item_count = 0;
-    if (!n || !g_vk || !g_frame_open) {
-        b.reset_ranges();
-        return;
-    }
-    auto &arena = g_xe_v6_arenas[b.frame_index];
-    const uint32_t bytes = ((n * (uint32_t)sizeof(s_xe_compute_batch_item)) + 63u) & ~63u;
-    const uint32_t batch_off = arena.tables;
-    memcpy(arena.mapped + batch_off, b.items, n * sizeof(s_xe_compute_batch_item));
-    arena.tables += bytes;
-    xe_push_v6 push = b.base_push;
-    push.ps_chunk_table_off = batch_off;
-    push.ps_tex_table_off = 0u;
-    push.ps_samp_table_off = n;
-    gpu_fp_bind_xenos_v6(g_vk, b.pipeline, nullptr, &push, g_xe_constant_set[b.frame_index], b.ubo_offsets);
-    gpu_fp_dispatch_memexport(g_vk, n, b.ranges, b.range_count);
-    b.reset_ranges();
-}
-
 // A memexport vertex shader (translated to a compute shader): guest vertex start + i is invocation i.
 void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_shader_pack_xenos &cs, uint32_t start, uint32_t count,
                           uint32_t indexed, s_shader_entry *cs_entry)
@@ -21175,8 +17651,6 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     const s_shader_pack_xenos *metas[1] = { &cs };
     s_xe_draw_textures textures = {};
     uint32_t linear_gamma_mask = 0;
-    if (g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))
-        return;
     s_gpu_pipeline *pipeline = xe_compute_pipeline(cs, cs_entry);
     if (pipeline == 0)
         return;
@@ -21200,99 +17674,27 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     static xe_vertex_fetch vertex_fetch;
     const xe_vertex_fetch *vf_ptr = &vertex_fetch;
     uint32_t vf_gen = 0;
-    uint32_t export_slots = 0;
     s_gpu_buffer *stream_views[XE_D3D12_VERTEX_STREAMS];
-    if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views,
-                              &vf_ptr, &vf_gen, g_vk ? &export_slots : 0))
+    if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, stream_views,
+                              &vf_ptr, &vf_gen, 0))
         return;
-    if (!g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))
+    if (!xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))
         return;
     if (gpu_rendering(g_gpu, 0, 0))
         end_pass();
-    if (g_vk && g_xe_abi6 && count > 0u && count <= 32u) {
-        if ((cs.flags & k_shader_pack_xenos_memexport) != 0)
-            xe_memexport_streams(cs, g_shadows.vertex_float, &sys, 0);
-        const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];
-        [[clang::uninitialized]] s_xe_memexport_sync sync;
-        sync.count = 0;
-        xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);
-        // Zero start/count in XeSystem so consecutive rows share one UBO slice and one batched dispatch.
-        sys.vertex[1] = 0u;
-        sys.vertex[2] = 0u;
-        uint32_t offsets[4];
-        if (!xe_v6_bind_blocks(*live, draw.packet, &sys, vf_ptr, 0u, vf_ptr ? vf_gen : 0u, linear_gamma_mask, false, offsets))
-            return;
-        s_xe_v6_arena *arena = xe_v6_prepare_arena();
-        if (!arena) {
-            report(0x61626936u, "unable to allocate a new ABI 6 constant arena");
-            return;
-        }
-        const uint32_t *flow = (const uint32_t *)xe_bool_loop_data(draw.packet, draw->bool_loop_gen);
-        const uint32_t bool_word0 = flow[0];
-        const uint32_t bool_rows_mask = live->rows[k_xe_block_bool_loop].bits[0];
-        const xe_push_v6 push = xe_v6_fill_push(*arena, draw.packet, &cs, nullptr, *live, *textures.tables);
-        const uint32_t frame_index = gpu_fp_frame_index(g_vk);
-        auto &b = g_xe_compute_batch;
-        const bool bool_compat =
-            (b.ubo_offsets[1] == offsets[1]) ||
-            (bool_rows_mask == 1u && b.bool_rows_mask == 1u &&
-             memcmp(b.flow_row0_tail, flow + 1, sizeof(b.flow_row0_tail)) == 0);
-        const bool can_merge =
-            b.active &&
-            b.pipeline == pipeline &&
-            b.frame_index == frame_index &&
-            b.arena_epoch == arena->epoch &&
-            b.base_push.arena_bda == push.arena_bda &&
-            b.base_push.vs_tex_table_off == push.vs_tex_table_off &&
-            b.base_push.vs_samp_table_off == push.vs_samp_table_off &&
-            b.ubo_offsets[0] == offsets[0] &&
-            bool_compat &&
-            b.ubo_offsets[2] == offsets[2] &&
-            b.ubo_offsets[3] == offsets[3] &&
-            b.item_count < s_xe_compute_batch::k_max_items &&
-            !b.has_hazard(sync.ranges, sync.count);
-        if (!can_merge) {
-            xe_flush_compute_batch();
-            b.active = true;
-            b.pipeline = pipeline;
-            b.frame_index = frame_index;
-            b.arena_epoch = arena->epoch;
-            b.slot_shift = 5u;
-            memcpy(b.ubo_offsets, offsets, sizeof(offsets));
-            b.bool_rows_mask = bool_rows_mask;
-            memcpy(b.flow_row0_tail, flow + 1, sizeof(b.flow_row0_tail));
-            b.base_push = push;
-            b.item_count = 0;
-            b.reset_ranges();
-        }
-        b.items[b.item_count++] = { push.vs_chunk_table_off, start, count, bool_word0 };
-        for (uint32_t i = 0; i < sync.count; ++i)
-            b.record_range(sync.ranges[i]);
+    gpu_cmd_memory_barrier(g_gpu);
+    if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, stream_views, textures, *live, vf_gen, 0,
+                 linear_gamma_mask, nullptr, 0))
         return;
-    }
-    xe_flush_compute_batch();
-    if (!g_vk)
-        gpu_cmd_memory_barrier(g_gpu);
-    if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, g_vk ? 0 : stream_views, textures, *live, vf_gen, 0,
-                 linear_gamma_mask, nullptr, g_vk ? sys.memexport : 0))
-        return;
-    const uint32_t wg_size = g_xe_abi6 ? 32u : 64u;
-    if (g_vk) {
-        const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];
-        [[clang::uninitialized]] s_xe_memexport_sync sync;
-        sync.count = 0;
-        xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);
-        gpu_fp_dispatch_memexport(g_vk, (count + wg_size - 1u) / wg_size, sync.ranges, sync.count);
-    } else {
-        gpu_cmd_dispatch(g_gpu, (count + wg_size - 1u) / wg_size, 1, 1);
-        gpu_cmd_memory_barrier(g_gpu);
-    }
+    const uint32_t wg_size = 64u;
+    gpu_cmd_dispatch(g_gpu, (count + wg_size - 1u) / wg_size, 1, 1);
+    gpu_cmd_memory_barrier(g_gpu);
 }
 
-// The fixed-function state of a draw for the translated shaders: as port_vk_draw's, the exponent biases and tile
+// The fixed-function state of a draw for the translated shaders: as port_gpu_draw's, the exponent biases and tile
 // origin moved to xe_system (pipelines do not depend on them), color writes off for targets the pixel shader does not
 // export (they keep their contents, as on the Xenos); `slots`: the color slots attached (attached_color_slots).
-void xe_state(const s_port_vk_draw *draw, uint32_t topology, bool restart, const s_shader_pack_xenos *ps,
+void xe_state(const s_port_gpu_draw *draw, uint32_t topology, bool restart, const s_shader_pack_xenos *ps,
               uint32_t slots, s_gpu_graphics_state *state)
 {
     build_state(draw->state, topology, restart, slots, state);
@@ -21307,15 +17709,13 @@ void xe_state(const s_port_vk_draw *draw, uint32_t topology, bool restart, const
             state->blend[i].write_mask = 0;
 }
 
-s_xe_static_state xe_static_state(const s_port_vk_render_state &rs, const s_shader_pack_xenos *ps, uint32_t slots)
+s_xe_static_state xe_static_state(const s_port_gpu_render_state &rs, const s_shader_pack_xenos *ps, uint32_t slots)
 {
     s_xe_static_state key = {};
     key.depth_format = g_pass_depth_format;
     const uint32_t fill = rs.fill_mode == 0x25 ? 1u : rs.fill_mode == 1 ? 2u : 0u;
     const uint32_t alpha_test = ps && rs.alpha_test_enable && (rs.alpha_func & 7u) != 7u;
     key.modes = fill | (alpha_test << 2);
-    const bool dyn_blend_const = g_vk && g_xe_libraries_on;
-    const bool dyn_blend = dyn_blend_const && gpu_fp_dynamic_blend(g_vk);
     for (uint32_t i = 0; i < 4; ++i) {
         const s_target_entry *target = g_bound_color[i];
         const bool bound = target && target->image;
@@ -21324,22 +17724,20 @@ s_xe_static_state xe_static_state(const s_port_vk_render_state &rs, const s_shad
             continue;
         }
         key.color_formats[i] = bound ? target->host_format : (uint32_t)k_gpu_format_undefined;
-        if (!dyn_blend) {
-            const uint32_t blend = rs.blend_control[i] & 0x1fff1fffu;
-            key.blend[i] = blend;
-            if (!dyn_blend_const && blend != 0x00010001u) {
-                const auto constant = [](uint32_t f) { return (f & 0x1cu) == 12u; };
-                if (constant(blend) || constant(blend >> 8) || constant(blend >> 16) || constant(blend >> 24))
-                    key.blend_factor = rs.blend_factor;
-            }
-            if (ps && (ps->color_outputs & (1u << i)))
-                key.modes |= (rs.color_write_enable[i] & 15u) << (4u + 4u * i);
+        const uint32_t blend = rs.blend_control[i] & 0x1fff1fffu;
+        key.blend[i] = blend;
+        if (blend != 0x00010001u) {
+            const auto constant = [](uint32_t f) { return (f & 0x1cu) == 12u; };
+            if (constant(blend) || constant(blend >> 8) || constant(blend >> 16) || constant(blend >> 24))
+                key.blend_factor = rs.blend_factor;
         }
+        if (ps && (ps->color_outputs & (1u << i)))
+            key.modes |= (rs.color_write_enable[i] & 15u) << (4u + 4u * i);
     }
     return key;
 }
 
-bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo &live, const s_port_vk_draw *draw,
+bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo &live, const s_port_gpu_draw *draw,
                            const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps,
                            uint32_t topology, bool restart, uint32_t slots)
 {
@@ -21354,30 +17752,19 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     const s_xe_static_state key = xe_static_state(draw->state, ps, slots);
     if (same_identity && cache.static_state == key) {
         if (!same_draw || cache.scale != scale) {
-            if (g_vk && g_xe_libraries_on) {
-                build_raster_depth_state(draw->state, scale, cache.state);
-                build_blend_state(draw->state, slots, cache.state);
-                for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; i++)
-                    if (ps == 0 || (ps->color_outputs & (1u << i)) == 0)
-                        cache.state.blend[i].write_mask = 0;
-                gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
-            } else {
-                const size_t first = offsetof(s_gpu_graphics_state, cull_mode);
-                const size_t bytes = offsetof(s_gpu_graphics_state, sample_count) - first;
-                [[clang::uninitialized]] s_gpu_graphics_state state;
-                state.stencil_format = cache.state.stencil_format;
-                build_raster_depth_state(draw->state, scale, state);
-                if (__builtin_memcmp((const uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes) != 0) {
-                    __builtin_memcpy((uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes);
-                    cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
-                }
+            const size_t first = offsetof(s_gpu_graphics_state, cull_mode);
+            const size_t bytes = offsetof(s_gpu_graphics_state, sample_count) - first;
+            [[clang::uninitialized]] s_gpu_graphics_state state;
+            state.stencil_format = cache.state.stencil_format;
+            build_raster_depth_state(draw->state, scale, state);
+            if (__builtin_memcmp((const uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes) != 0) {
+                __builtin_memcpy((uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes);
+                cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
             }
         }
     } else {
         xe_state(draw, topology, restart, ps, slots, &cache.state);
         cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
-        if (cache.pipeline && g_vk && gpu_fp_pipeline_is_dynamic(cache.pipeline))
-            gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
         cache.static_state = key;
         cache.live = &live;
         cache.topology = topology;
@@ -21390,118 +17777,13 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     return cache.pipeline != 0;
 }
 
-// These retail pairs all fetch Position0.xy unchanged and export one
-// color unconditionally. Only the exact DrawVerticesUP screen rectangle with
-// D3D integer pixel centers covers the right and bottom sample of odd extents.
-static bool bloom_shader_pair(const s_shader_entry &vs, const s_shader_entry &ps)
-{
-    const uint64_t v = uint64_t(vs.hash_hi) << 32 | vs.hash_lo;
-    const uint64_t p = uint64_t(ps.hash_hi) << 32 | ps.hash_lo;
-    switch (v) {
-    case 0x48cd19f5f347b868ull: return !g_xenos && p == 0x66affc16a1817493ull; // exposure
-    case 0xd38fdb6f409aa7d9ull: return p == 0x66ed286eb1e6201full; // kernel_5
-    case 0x1dcd51f22807adc2ull: return p == 0x59d9eb30815c4a5dull; // blur_11_horizontal
-    case 0x555a236921130f3bull: return p == 0x7b6cbec2c1734e5dull; // add
-    case 0x9d88cd14e49d2926ull: return p == 0x83ec0290ab022a49ull; // downsample_4x4_block_bloom
-    case 0xf65766a3a32882c2ull: return p == 0xa945c48bb5adbdebull; // LDR variant
-    case 0xd1f3fe5c30902d90ull: return p == 0x7172237315bd1e7dull; // bloom_add_alpha1
-    case 0x9fa07c779d717fe9ull: return p == 0x6e18e399ae6acb82ull; // downsample_4x4_gaussian
-    default: return false;
-    }
-}
-
-static s_target_entry *bloom_overwrite(s_draw_geometry draw, s_shader_entry *vs, s_shader_entry *ps,
-                                       uint32_t slots)
-{
-    static const bool enabled = [] {
-        const char *setting = getenv("HALO3_BLOOM_DISCARD");
-        return !setting || strcmp(setting, "0") != 0;
-    }();
-    auto *t = g_bound_color[0];
-    if (!enabled || !g_vk || !t || !t->snapshot_texture || slots != 1 || g_bound_depth ||
-        t->scale != 1 || t->msaa || t->host_format != k_gpu_format_r16g16b16a16_sfloat ||
-        t->pending_clear_flags || logical_needs_sync(t) || g_active_query || g_export.base ||
-        tracing() || resolve_dumping() || g_present_resolve >= 0)
-        return nullptr;
-    if (!ps || !bloom_shader_pair(*vs, *ps))
-        return nullptr;
-    const auto &rs = draw->state;
-    if (rs.color_write_enable[0] != 15 || rs.blend_control[0] != 0x10001 || rs.alpha_test_enable ||
-        rs.scissor_test_enable || rs.z_enable || rs.stencil_enable || rs.cull_mode || draw->clip_plane_enable ||
-        (rs.fill_mode != 0 && rs.fill_mode != 2) || draw->viewport[0] != 0 || draw->viewport[1] != 0 ||
-        draw->viewport[2] != float(t->host_width) || draw->viewport[3] != float(t->host_height) ||
-        draw->pixel_center_offset != 0.5f || draw->fragment_offset[0] || draw->fragment_offset[1])
-        return nullptr;
-    const auto &v = draw.stream(0);
-    const auto *e = static_cast<const s_xenos_d3d_vertex_element *>(draw.declaration());
-    if (!draw.override || !v.data || v.key || v.big_endian || v.stride != 20 || v.offset || v.size != 60 ||
-        !e || e[0].stream || e[0].offset || e[0].type != k_xenos_decltype_float2 ||
-        e[0].usage != k_xenos_declusage_position || e[0].usage_index || e[0].method)
-        return nullptr;
-    float pos[3][2];
-    for (unsigned i = 0; i < 3; ++i)
-        memcpy(pos[i], static_cast<const uint8_t *>(v.data) + v.stride * i, sizeof(pos[i]));
-    const float x = float(-1.0 / t->width), y = float(1.0 / t->height);
-    if (pos[0][0] != -1.f + x || pos[0][1] !=  1.f + y ||
-        pos[1][0] !=  1.f + x || pos[1][1] !=  1.f + y ||
-        pos[2][0] != -1.f + x || pos[2][1] != -1.f + y)
-        return nullptr;
-    // The source pack uses an expanded quad with the passthrough screen vertex module.
-    // These fragment modules write all of oC0 on every path. Match actual code so
-    // a replacement pack can change independent modules without changing this proof.
-    if (!g_xenos) {
-        auto module_hash = [](const s_shader_entry &shader) -> uint64_t {
-            s_shader_pack_shader_info info;
-            return shader_pack_get_shader(g_pack, shader.shader_index, &info)
-                ? shader_pack_module_hash(g_pack, info.module_index) : 0;
-        };
-        if (module_hash(*vs) != 0x9c849baf64d83b25ull)
-            return nullptr;
-        switch (module_hash(*ps)) {
-        case 0x4b54e981cb8de9dcull: // FP16 pack
-        case 0xdc7cd373a7704f2dull: // exposure
-        case 0x69a09772845ba8deull: // FP16 pack
-        case 0x676893b4ef6f1f49ull: // add
-        case 0xbdedd51a2658c517ull: // FP16 pack
-        case 0xde39018b2ed42e1bull: // bloom_add_alpha1
-        case 0x1dcf474f5208455eull: // FP16 pack
-        case 0x722772c7c25026f4ull: // blur_11_horizontal
-        case 0x52e539851f9af6a7ull: // FP16 pack
-        case 0xe717c3c0ce975e2bull: // downsample_4x4_block_bloom
-        case 0x7ec8957be95d4d77ull: // FP16 pack
-        case 0xffc3513242bb6881ull: // LDR
-        case 0x48a8ef679bafeaeeull: // FP16 pack
-        case 0xe4216f3e5221c2d9ull: // downsample_4x4_gaussian
-        case 0xd4b5cad84cf25553ull: // FP16 pack
-        case 0x44251bb6067cc5e1ull: // kernel_5
-            return t; // the resolve texture owns the sampled snapshot, separate from t->image
-        default:
-            return nullptr;
-        }
-    }
-    if (!g_pack)
-        return nullptr;
-    const s_shader_pack_xenos *programs[] = {xe_meta_ptr(vs), xe_meta_ptr(ps)};
-    for (const auto *program : programs) {
-        for (unsigned i = 0; i < program->texture_count; ++i) {
-            const unsigned fetch = program->textures[i].fetch;
-            if (fetch >= PORT_VK_SAMPLER_COUNT)
-                return nullptr;
-            const auto *sampled = slot_resolved(draw.packet, fetch);
-            if (sampled && sampled->image == t->image)
-                return nullptr;
-        }
-    }
-    return t;
-}
-
 // Rectangle lists on a backend without geometry shaders (Metal: caps.geometry 0). The Xenos shaders fetch their
 // vertices themselves, so the fourth corner of each rectangle is made from the vertex data as for the Performance pack
 // (expand_rectangles: every element a + b - corner, the diagonal the longest edge of POSITION 0) into host-order
 // copies of the declaration's streams, which the draw reads as quads (corner, a, fourth, b) from vertex 0. That is what
 // the Xenos draws when the vertex shader is affine in its inputs, as screen rectangles are. False (the draw is skipped,
 // with a report) for instanced streams, unreadable streams and vertices a memexport wrote on the GPU.
-bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, s_port_vk_stream *out_streams)
+bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, s_port_gpu_stream *out_streams)
 {
     static uint8_t *s_scratch;
     static size_t s_scratch_size;
@@ -21517,13 +17799,13 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
         report(0x72656331u, "an instanced rectangle list (skipped)");
         return false;
     }
-    size_t offsets[PORT_VK_MAX_STREAMS] = {};
+    size_t offsets[PORT_GPU_MAX_STREAMS] = {};
     size_t total = 0;
-    for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS; s++) {
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS; s++) {
         out_streams[s] = draw.stream(s);
         if ((declaration->stream_mask & (1u << s)) == 0)
             continue;
-        const s_port_vk_stream &stream = draw.stream(s);
+        const s_port_gpu_stream &stream = draw.stream(s);
         if ((draw.stream_mask() & (1u << s)) == 0 || stream.data == 0 || stream.stride == 0 ||
             stream.size < stream.offset || (stream.size - stream.offset) / stream.stride < (uint64_t)first + 3u * rects) {
             report(0x7374726du + s, "a draw whose vertex stream is not set or not readable (skipped)");
@@ -21563,7 +17845,7 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
         }
     }
     const uint32_t position_format = position != 0 ? position->type & 0x3fu : 0u;
-    const bool float_position = position != 0 && position->stream < PORT_VK_MAX_STREAMS &&
+    const bool float_position = position != 0 && position->stream < PORT_GPU_MAX_STREAMS &&
                                 (declaration->stream_mask & (1u << position->stream)) != 0 &&
                                 (position_format == k_xenos_vertex_format_32_32_float ||
                                  position_format == k_xenos_vertex_format_32_32_32_float ||
@@ -21573,7 +17855,7 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
         s_corners[r] = 0;
         if (!float_position)
             continue;
-        const s_port_vk_stream &stream = draw.stream(position->stream);
+        const s_port_gpu_stream &stream = draw.stream(position->stream);
         float xy[3][2];
         for (uint32_t v = 0; v < 3; v++) {
             uint8_t element[16];
@@ -21592,10 +17874,10 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
         }
         s_corners[r] = edge[0] > edge[1] && edge[0] > edge[2] ? 0u : edge[1] > edge[2] ? 1u : 2u;
     }
-    for (uint32_t s = 0; s < PORT_VK_MAX_STREAMS; s++) {
+    for (uint32_t s = 0; s < PORT_GPU_MAX_STREAMS; s++) {
         if ((declaration->stream_mask & (1u << s)) == 0)
             continue;
-        const s_port_vk_stream &stream = draw.stream(s);
+        const s_port_gpu_stream &stream = draw.stream(s);
         const uint32_t stride = stream.stride;
         uint8_t *dst = s_scratch + offsets[s];
         for (uint32_t r = 0; r < rects; r++) {
@@ -21627,7 +17909,7 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
             }
         }
         g_converted_bytes[k_converted_rectangles] += (uint64_t)3u * rects * stride;
-        s_port_vk_stream &out = out_streams[s];
+        s_port_gpu_stream &out = out_streams[s];
         out.key = 0;
         out.data = dst;
         out.size = 4u * rects * stride;
@@ -21640,7 +17922,7 @@ bool xe_expand_rectangles(s_draw_geometry draw, uint32_t first, uint32_t rects, 
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
                 uint32_t indexed, s_shader_entry *vs_entry)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
+    xe_apply_placements(); // placements since the last draw (port_gpu_memory_placed)
     if (draw->vertex_shader == 0) {
         report(0x6e6f7673u, "a draw without a vertex shader (skipped)");
         return;
@@ -21666,7 +17948,6 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
         xenos_memexport_draw(draw, dirty_mask, *vs, start, count, indexed, vs_entry);
         return;
     }
-    xe_flush_compute_batch();
     if (vs->model != k_shader_pack_xenos_vertex) {
         report(vs->index ^ 0x74657364u, "a draw of a tessellation vertex shader without tessellation (skipped)",
                vs->name);
@@ -21689,9 +17970,9 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
                "a pixel shader reading interpolators its vertex shader does not write (undefined)", ps->name);
     uint32_t topology, kind = k_xe_pipeline_vertex, extra = 0;
     bool quads = false, fan = false;
-    [[clang::uninitialized]] s_port_vk_stream rect_streams[PORT_VK_MAX_STREAMS];
+    [[clang::uninitialized]] s_port_gpu_stream rect_streams[PORT_GPU_MAX_STREAMS];
     switch (primitive_type) {
-    case PORT_VK_PT_POINTLIST:
+    case PORT_GPU_PT_POINTLIST:
         topology = k_gpu_topology_point_list;
         // the point size comes from the shader (the Xenos falls back on PA_SU_POINT_SIZE, which the translator does not
         // model): a vertex shader that writes none cannot draw points
@@ -21700,7 +17981,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
                    vs->name);
             return;
         }
-        // a backend whose rasterizer draws no sizable points (Direct3D 12) expands them in the pack's geometry shader
+        // a backend whose rasterizer draws no sizable points expands them in the pack's geometry shader
         if (!g_gpu->caps.point_sprites) {
             extra = shader_pack_xenos_point_gs(g_pack);
             if (!g_gpu->caps.geometry || extra == SHADER_PACK_NOT_FOUND) {
@@ -21710,20 +17991,20 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
             kind = k_xe_pipeline_points;
         }
         break;
-    case PORT_VK_PT_LINELIST: topology = k_gpu_topology_line_list; break;
-    case PORT_VK_PT_LINESTRIP: topology = k_gpu_topology_line_strip; break;
-    case PORT_VK_PT_TRIANGLELIST: topology = k_gpu_topology_triangle_list; break;
-    case PORT_VK_PT_TRIANGLEFAN:
-        // a backend without fans (Direct3D 12) draws the fan's triangles as a list (fan_indices)
+    case PORT_GPU_PT_LINELIST: topology = k_gpu_topology_line_list; break;
+    case PORT_GPU_PT_LINESTRIP: topology = k_gpu_topology_line_strip; break;
+    case PORT_GPU_PT_TRIANGLELIST: topology = k_gpu_topology_triangle_list; break;
+    case PORT_GPU_PT_TRIANGLEFAN:
+        // a backend without fans (Metal) draws the fan's triangles as a list (fan_indices)
         fan = !g_gpu->caps.triangle_fans;
         topology = fan ? k_gpu_topology_triangle_list : k_gpu_topology_triangle_fan;
         break;
-    case PORT_VK_PT_TRIANGLESTRIP: topology = k_gpu_topology_triangle_strip; break;
-    case PORT_VK_PT_QUADLIST:
+    case PORT_GPU_PT_TRIANGLESTRIP: topology = k_gpu_topology_triangle_strip; break;
+    case PORT_GPU_PT_QUADLIST:
         topology = k_gpu_topology_triangle_list;
         quads = true;
         break;
-    case PORT_VK_PT_RECTLIST:
+    case PORT_GPU_PT_RECTLIST:
         topology = k_gpu_topology_triangle_list;
         if (!g_gpu->caps.geometry && g_gpu->caps.kind == k_gpu_backend_metal) {
             // no geometry stage: the fourth corners made from the vertex data, the rectangles drawn as quads
@@ -21787,7 +18068,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     const xe_vertex_fetch *vf_ptr = &vertex_fetch;
     uint32_t vf_gen = 0;
     [[clang::uninitialized]] s_gpu_buffer *stream_views[XE_D3D12_VERTEX_STREAMS];
-    if (!xe_vertex_fetch_fill(draw, dirty_mask, *vs, &range, live.rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views, &vf_ptr,
+    if (!xe_vertex_fetch_fill(draw, dirty_mask, *vs, &range, live.rows[k_xe_block_vertex_fetch], &vertex_fetch, stream_views, &vf_ptr,
                               &vf_gen))
         return;
     s_data_binding index_binding = {};
@@ -21811,17 +18092,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
         }
         index_binding.buffer = ring_buffer();
     }
-    // Keep the snapshot authoritative until record_draw. A pipeline or binding
-    // failure must close the discarded pass so the next use restores the snapshot.
-    struct s_provisional_bloom {
-        s_target_entry *target = nullptr;
-        ~s_provisional_bloom() { if (target) end_pass(); }
-    } bloom;
-    if (primitive_type == PORT_VK_PT_RECTLIST && !indexed && !start && count == 3)
-        bloom.target = bloom_overwrite(draw, vs_entry, ps_entry, slots);
-    if (bloom.target)
-        end_pass();
-    if (!ensure_pass(touches_depth(draw->state), slots, written, &slots, bloom.target))
+    if (!ensure_pass(touches_depth(draw->state), slots, written, &slots))
         return;
     auto &graphics = xe_pipe_fast_slot(live, topology, slots, restart);
     if (!xe_graphics_pipeline(graphics, live, draw.packet, vs, ps, topology, restart, slots))
@@ -21832,16 +18103,16 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     [[clang::uninitialized]] xe_system sys_local;
     const xe_system *sys_ptr = 0;
     uint32_t sys_gen = 0;
-    if (draw->clip_plane_enable == 0 && primitive_type != PORT_VK_PT_POINTLIST &&
+    if (draw->clip_plane_enable == 0 && primitive_type != PORT_GPU_PT_POINTLIST &&
         !g_gpu->caps.vertex_id_excludes_base_vertex) {
         sys_ptr = xe_system_fill_cached(draw.packet, &sys_gen);
     } else {
         xe_system_fill(draw.packet, &sys_local);
         // the Xenos rasterizes a point list as sprites: the pixel shader's param gen register carries their coordinates
         // (PsParamGen zw, read as SPRITETEXCOORD: the loading screen's sparkles) and a negative y (io.odin)
-        if (primitive_type == PORT_VK_PT_POINTLIST)
+        if (primitive_type == PORT_GPU_PT_POINTLIST)
             sys_local.alpha_test[2] |= XE_SYS_FLAG_POINT_PRIMITIVE;
-        // gl_VertexIndex counts from the draw's vertex offset (indexed) or first vertex; Direct3D 12's SV_VertexID from 0
+        // gl_VertexIndex counts from the draw's vertex offset (indexed) or first vertex; an SV_VertexID from 0
         // (caps.vertex_id_excludes_base_vertex): the shaders add xe_system.vertex.x, so it carries them there (quads
         // and fans drawn from the ring's index lists hold absolute vertex numbers already)
         if (g_gpu->caps.vertex_id_excludes_base_vertex)
@@ -21849,7 +18120,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
         sys_ptr = &sys_local;
     }
     checkpoint_draw(draw, vs_entry, ps_entry, primitive_type, start, count, indexed);
-    if (!xe_bind(graphics.pipeline, draw.packet, sys_ptr, vs, ps, vf_ptr, g_vk ? 0 : stream_views, textures, live, vf_gen, sys_gen,
+    if (!xe_bind(graphics.pipeline, draw.packet, sys_ptr, vs, ps, vf_ptr, stream_views, textures, live, vf_gen, sys_gen,
                  linear_gamma_mask, &graphics))
         return;
     set_viewport_scissor(draw.packet);
@@ -21857,11 +18128,6 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
         draw_indexed_from(index_binding, index_count, indexed ? base_vertex : 0, 1, 0);
     } else {
         record_draw(count, 1, start, 0);
-        if (bloom.target) {
-            unlink_color_snapshot(bloom.target);
-            logical_written(bloom.target);
-            bloom.target = nullptr;
-        }
     }
 }
 
@@ -21870,8 +18136,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
 void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, int base_patch, uint32_t start_index,
                             uint32_t index_count, uint32_t mode, float minimum_level, float maximum_level)
 {
-    xe_flush_compute_batch();
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
+    xe_apply_placements(); // placements since the last draw (port_gpu_memory_placed)
     const bool depth_only = draw->pixel_shader == 0;
     s_shader_entry *vs_entry = shader_entry(draw->vertex_shader);
     s_shader_entry *ps_entry = depth_only ? 0 : shader_entry(draw->pixel_shader);
@@ -21929,7 +18194,7 @@ void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t 
     const xe_vertex_fetch *vf_ptr = &vertex_fetch;
     uint32_t vf_gen = 0;
     s_gpu_buffer *stream_views[XE_D3D12_VERTEX_STREAMS];
-    if (!xe_vertex_fetch_fill(draw, dirty_mask, *vs, &range, live.rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views, &vf_ptr,
+    if (!xe_vertex_fetch_fill(draw, dirty_mask, *vs, &range, live.rows[k_xe_block_vertex_fetch], &vertex_fetch, stream_views, &vf_ptr,
                               &vf_gen))
         return;
     if (!ensure_pass(touches_depth(draw->state), slots, written, &slots))
@@ -21947,7 +18212,7 @@ void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t 
     const uint32_t endian = factors_exported || draw.indices().big_endian ? 2u : 0u;
     memcpy(&sys.tessellation[2], &endian, 4);
     checkpoint_draw(draw, vs_entry, ps_entry, primitive_type, start_index, index_count, 1);
-    if (!xe_bind(graphics.pipeline, draw.packet, &sys, vs, ps, vf_ptr, g_vk ? 0 : stream_views, textures, live, vf_gen, 0,
+    if (!xe_bind(graphics.pipeline, draw.packet, &sys, vs, ps, vf_ptr, stream_views, textures, live, vf_gen, 0,
                  linear_gamma_mask, &graphics))
         return;
     set_viewport_scissor(draw.packet);
@@ -21956,7 +18221,7 @@ void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t 
 
 int xenos_export_read(const void *base, uint32_t record, uint32_t count, void *out, uint32_t *out_stride)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
+    xe_apply_placements(); // placements since the last draw (port_gpu_memory_placed)
     uint32_t offset = 0;
     const s_xe_export *e = xe_export_holding(base, &offset);
     // the guest bytes as the Xenos wrote them, in 16-byte records (the record size is the shader's business)
@@ -21972,365 +18237,17 @@ int xenos_export_read(const void *base, uint32_t record, uint32_t count, void *o
 }
 } // namespace
 
-#ifndef __APPLE__
-static char g_prewarm_error[384];
-static char g_prewarm_vk_log[256];
-static volatile int g_prewarm_log_lock;
-
-static void prewarm_vk_log(void *, const char *text)
-{
-    port_write_error(text);
-    if (!text || !*text) return;
-    while (__atomic_test_and_set(&g_prewarm_log_lock, __ATOMIC_ACQUIRE)) {}
-    size_t len = strlen(text);
-    while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r')) --len;
-    if (len >= sizeof(g_prewarm_vk_log)) len = sizeof(g_prewarm_vk_log) - 1;
-    memcpy(g_prewarm_vk_log, text, len);
-    g_prewarm_vk_log[len] = '\0';
-    __atomic_clear(&g_prewarm_log_lock, __ATOMIC_RELEASE);
-}
-
-static void prewarm_set_error(const char *stage)
-{
-    while (__atomic_test_and_set(&g_prewarm_log_lock, __ATOMIC_ACQUIRE)) {}
-    if (g_prewarm_vk_log[0])
-        snprintf(g_prewarm_error, sizeof(g_prewarm_error), "%s (%s)", stage, g_prewarm_vk_log);
-    else
-        snprintf(g_prewarm_error, sizeof(g_prewarm_error), "%s", stage);
-    __atomic_clear(&g_prewarm_log_lock, __ATOMIC_RELEASE);
-}
-
-extern "C" const char *port_gpu_prewarm_last_error(void)
-{
-    return g_prewarm_error;
-}
-
-extern "C" int port_gpu_prewarm_pack(const char *path, const char *cache_file, uint64_t stamp,
-                                     bool (*progress)(void *, unsigned, unsigned), void *context)
-{
-    g_prewarm_error[0] = '\0';
-    g_prewarm_vk_log[0] = '\0';
-    g_primary_pack = g_replay_pack = g_pack = shader_pack_open(path);
-    if (!g_pack) {
-        const char *why = shader_pack_last_error();
-        snprintf(g_prewarm_error, sizeof(g_prewarm_error), "Could not open shader pack%s%s.",
-                 why && *why ? ": " : "", why ? why : "");
-        return false;
-    }
-    g_xenos = shader_pack_is_xenos(g_pack);
-    const uint32_t abi = g_xenos ? shader_pack_xenos_abi_version(g_pack) : 0;
-    g_xe_abi6 = abi == XE_ABI_VERSION_BINDLESS;
-    char default_cache[64];
-    if (!cache_file) {
-        vulkan_cache_filename(default_cache, abi, shader_pack_table_crc(g_pack));
-        cache_file = default_cache;
-    }
-    bool ok = port_storage_data_file(cache_file, g_pipeline_cache_path);
-    if (!ok)
-        prewarm_set_error("Could not prepare shader cache storage.");
-    bool empty = false;
-    void *carried_cache = nullptr;
-    uint32_t carried_size = 0;
-#ifdef __ANDROID__
-    // Recycle VkDevice every 256 pipelines on Android so mobile Vulkan shader compilers
-    // (notably Qualcomm Adreno 740 qglc) release retained compiler arenas between batches.
-    const uint32_t chunk_size = 256u;
-#else
-    const uint32_t chunk_size = ~0u;
-#endif
-    uint32_t chunk_begin = 0;
-    uint32_t total_replay = 0;
-    uint32_t total_compute = 0;
-    uint32_t done_so_far = 0;
-    uint32_t total_built = 0;
-    uint32_t total_failures = 0;
-    for (;;) {
-        if (ok) {
-            s_gpu_backend_create_info create = {};
-            create.application_name = "halo3";
-            create.device_index = -1;
-            create.shader_abi = g_xenos ? abi : SHADER_PACK_VERSION;
-            create.compile_only = 1;
-            create.xenos_features = g_xenos;
-            create.log = prewarm_vk_log;
-            create.pipeline_cache_data = carried_cache;
-            create.pipeline_cache_size = carried_size;
-            if (gpu_backend_create(k_gpu_backend_vulkan, &create, &g_gpu) != k_gpu_ok) {
-                ok = false;
-                prewarm_set_error("Could not start Vulkan for shader compilation.");
-            }
-        }
-        if (ok) {
-            g_vk = gpu_fp_from_device(g_gpu);
-            if (g_xenos) {
-                s_gpu_xenos_layout layout = {};
-                ok = g_gpu->caps.clip_distance && gpu_xenos_layout(g_gpu, g_pack, &layout);
-                g_xe_layout = layout.layout;
-                if (!ok) prewarm_set_error("Could not create Original shader layout.");
-            }
-        }
-        bool more = false;
-        if (ok) {
-            const uint32_t chunk_end = chunk_size == ~0u ? ~0u : (chunk_begin + chunk_size);
-            prewarm_start(path, chunk_begin, chunk_end);
-            ok = g_prewarm.thread_count != 0;
-            if (!ok) prewarm_set_error("Could not start shader compiler workers.");
-            uint32_t compute = 0;
-            if (chunk_begin == 0) {
-                total_replay = g_xe_replay.count;
-                for (uint32_t i = 0; i < g_xe_libraries.count; ++i)
-                    compute += g_xe_libraries.items[i]->part == k_xe_part_compute;
-                total_compute = compute;
-            }
-            const uint32_t chunk_replay =
-                g_prewarm.replay_limit > chunk_begin ? (g_prewarm.replay_limit - chunk_begin) : 0u;
-            const uint32_t chunk_target = chunk_replay + compute;
-            const uint32_t total = total_replay + total_compute;
-            empty = total == 0;
-            while (ok) {
-                prewarm_lock();
-                const uint32_t chunk_done = g_prewarm.replay_finished + g_prewarm.compute_finished;
-                prewarm_unlock();
-                ok = progress(context, done_so_far + chunk_done, total);
-                if (chunk_done >= chunk_target || !ok) break;
-                Sleep(50);
-            }
-            uint32_t built = 0, failures = 0;
-            if (g_prewarm.monitor) {
-                prewarm_lock();
-                built = g_prewarm.replay_built + g_prewarm.built_by_workers;
-                failures = g_prewarm.failed;
-                prewarm_unlock();
-            }
-            total_built += built;
-            total_failures += failures;
-            done_so_far += chunk_target;
-            chunk_begin = g_prewarm.replay_limit;
-            more = ok && chunk_begin < total_replay;
-            prewarm_stop();
-            if (ok && total) {
-                if (more) {
-                    size_t sz = 0;
-                    if (s_pipeline_cache_header *fetched = pipeline_cache_fetch(&sz)) {
-                        void *next = malloc(sz);
-                        if (next) {
-                            memcpy(next, fetched + 1, sz);
-                            free(carried_cache);
-                            carried_cache = next;
-                            carried_size = (uint32_t)sz;
-                        }
-                        free(fetched);
-                    }
-                } else {
-                    if (total_failures) {
-                        char note[128];
-                        snprintf(note, sizeof(note), "prewarm completed with %u/%u pipeline failure(s)\n",
-                                 total_failures, total);
-                        device_log_text(note);
-                    }
-                    if (!total_built) {
-                        ok = false;
-                        char stage[96];
-                        snprintf(stage, sizeof(stage), "Could not compile shaders (0 of %u succeeded).", total);
-                        prewarm_set_error(stage);
-                    }
-                    if (ok) {
-                        uint32_t size = 0, hash = 0;
-                        g_pipeline_cache_stamp = stamp;
-                        ok = pipeline_cache_write(&size, &hash);
-                        if (!ok) prewarm_set_error("Could not save the compiled shader cache.");
-                    }
-                }
-            }
-        }
-        if (g_gpu) gpu_backend_destroy(g_gpu);
-        g_gpu = nullptr;
-        g_vk = nullptr;
-        g_xe_layout = GPU_NULL_HANDLE;
-        if (!more) break;
-    }
-    free(carried_cache);
-    canonical_shaders_release();
-    shader_pack_close(g_pack);
-    g_pack = g_primary_pack = g_replay_pack = nullptr;
-    g_xenos = g_xe_abi6 = false;
-    g_pipeline_cache_stamp = 0;
-    return ok ? (empty ? 2 : 1) : 0;
-}
-
-// Single-chunk prewarm for isolated-process execution on Android (reclaims driver compiler arenas
-// via process exit between chunks while carrying forward the on-disk VkPipelineCache).
-// Returns: 0 = error/canceled, 1 = finished, 2 = empty pack, 3 = chunk done & more chunks remain.
-extern "C" int port_gpu_prewarm_pack_chunk(
-    const char *path, const char *cache_file, uint64_t stamp,
-    uint32_t chunk_begin, uint32_t chunk_size, uint32_t prior_built, uint32_t prior_failures,
-    uint32_t *out_next, uint32_t *out_total, uint32_t *out_built, uint32_t *out_failures,
-    bool (*progress)(void *, unsigned, unsigned), void *context)
-{
-    g_prewarm_error[0] = '\0';
-    if (out_next) *out_next = chunk_begin;
-    if (out_total) *out_total = 0;
-    if (out_built) *out_built = 0;
-    if (out_failures) *out_failures = 0;
-    if (!path || !*path || !progress || chunk_size == 0) {
-        prewarm_set_error("Missing shader pack path.");
-        return 0;
-    }
-    g_pack = g_primary_pack = g_replay_pack = shader_pack_open(path);
-    if (!g_pack) {
-        prewarm_set_error("Could not open the shader pack.");
-        return 0;
-    }
-    g_xenos = shader_pack_is_xenos(g_pack);
-    const uint32_t abi = g_xenos ? shader_pack_xenos_abi_version(g_pack) : 0;
-    g_xe_abi6 = abi == XE_ABI_VERSION_BINDLESS;
-    char default_cache[64];
-    if (!cache_file) {
-        vulkan_cache_filename(default_cache, abi, shader_pack_table_crc(g_pack));
-        cache_file = default_cache;
-    }
-    void *carried_cache = nullptr;
-    uint32_t carried_size = 0;
-    if (chunk_begin > 0)
-        carried_cache = pipeline_cache_load(cache_file, &carried_size);
-    bool ok = port_storage_data_file(cache_file, g_pipeline_cache_path);
-    if (!ok)
-        prewarm_set_error("Could not prepare shader cache storage.");
-    bool empty = false;
-    bool more = false;
-    if (ok) {
-        s_gpu_backend_create_info create = {};
-        create.application_name = "halo3";
-        create.device_index = -1;
-        create.shader_abi = g_xenos ? abi : SHADER_PACK_VERSION;
-        create.compile_only = 1;
-        create.xenos_features = g_xenos;
-        create.log = prewarm_vk_log;
-        create.pipeline_cache_data = carried_cache;
-        create.pipeline_cache_size = carried_size;
-        if (gpu_backend_create(k_gpu_backend_vulkan, &create, &g_gpu) != k_gpu_ok) {
-            ok = false;
-            prewarm_set_error("Could not start Vulkan for shader compilation.");
-        }
-    }
-    free(carried_cache);
-    carried_cache = nullptr;
-    if (ok) {
-        g_vk = gpu_fp_from_device(g_gpu);
-        if (g_xenos) {
-            s_gpu_xenos_layout layout = {};
-            ok = g_gpu->caps.clip_distance && gpu_xenos_layout(g_gpu, g_pack, &layout);
-            g_xe_layout = layout.layout;
-            if (!ok) prewarm_set_error("Could not create Original shader layout.");
-        }
-    }
-    if (ok) {
-        const uint32_t chunk_end = chunk_size == ~0u ? ~0u : (chunk_begin + chunk_size);
-        prewarm_start(path, chunk_begin, chunk_end);
-        ok = g_prewarm.thread_count != 0;
-        if (!ok) prewarm_set_error("Could not start shader compiler workers.");
-        uint32_t total_compute = 0;
-        for (uint32_t i = 0; i < g_xe_libraries.count; ++i)
-            total_compute += g_xe_libraries.items[i]->part == k_xe_part_compute;
-        const uint32_t total_replay = g_xe_replay.count;
-        const uint32_t total = total_replay + total_compute;
-        const uint32_t chunk_compute = chunk_begin == 0 ? total_compute : 0u;
-        const uint32_t done_base = chunk_begin + (chunk_begin == 0 ? 0u : total_compute);
-        const uint32_t chunk_replay =
-            g_prewarm.replay_limit > chunk_begin ? (g_prewarm.replay_limit - chunk_begin) : 0u;
-        const uint32_t chunk_target = chunk_replay + chunk_compute;
-        empty = total == 0;
-        if (out_total) *out_total = total;
-        while (ok) {
-            prewarm_lock();
-            const uint32_t chunk_done = g_prewarm.replay_finished + g_prewarm.compute_finished;
-            prewarm_unlock();
-            ok = progress(context, done_base + chunk_done, total);
-            if (chunk_done >= chunk_target || !ok) break;
-            Sleep(16);
-        }
-        const uint32_t worker_threads = g_prewarm.thread_count;
-        uint32_t built = 0, failures = 0;
-        if (g_prewarm.monitor) {
-            prewarm_lock();
-            built = g_prewarm.replay_built + g_prewarm.built_by_workers;
-            failures = g_prewarm.failed;
-            prewarm_unlock();
-        }
-        const uint32_t next_begin = g_prewarm.replay_limit;
-        if (out_next) *out_next = next_begin;
-        if (out_built) *out_built = built;
-        if (out_failures) *out_failures = failures;
-        more = ok && next_begin < total_replay;
-        prewarm_stop();
-        if (ok && total) {
-            const uint32_t total_built = prior_built + built;
-            const uint32_t total_failures = prior_failures + failures;
-            if (more) {
-                if (total_built > 0) {
-                    uint32_t size = 0, hash = 0;
-                    g_pipeline_cache_stamp = 0;
-                    ok = pipeline_cache_write(&size, &hash);
-                    if (!ok) prewarm_set_error("Could not save intermediate shader cache.");
-                    else {
-                        char note[180];
-                        snprintf(note, sizeof(note), "prewarm chunk [%u..%u)/%u (%uT): built %u, failed %u, cache %u B\n",
-                                 chunk_begin, next_begin, total_replay, worker_threads, built, failures, size);
-                        device_log_text(note);
-                    }
-                }
-            } else {
-                if (total_failures) {
-                    char note[128];
-                    snprintf(note, sizeof(note), "prewarm completed with %u/%u pipeline failure(s)\n",
-                             total_failures, total);
-                    device_log_text(note);
-                }
-                if (!total_built) {
-                    ok = false;
-                    char stage[96];
-                    snprintf(stage, sizeof(stage), "Could not compile shaders (0 of %u succeeded).", total);
-                    prewarm_set_error(stage);
-                }
-                if (ok) {
-                    uint32_t size = 0, hash = 0;
-                    g_pipeline_cache_stamp = stamp;
-                    ok = pipeline_cache_write(&size, &hash);
-                    if (!ok) prewarm_set_error("Could not save the compiled shader cache.");
-                    else {
-                        char note[180];
-                        snprintf(note, sizeof(note), "prewarm final [%u..%u)/%u (%uT): built %u (total %u), failed %u, cache %u B\n",
-                                 chunk_begin, next_begin, total_replay, worker_threads, built, total_built, total_failures, size);
-                        device_log_text(note);
-                    }
-                }
-            }
-        }
-    }
-    if (g_gpu) gpu_backend_destroy(g_gpu);
-    g_gpu = nullptr;
-    g_vk = nullptr;
-    g_xe_layout = GPU_NULL_HANDLE;
-    canonical_shaders_release();
-    shader_pack_close(g_pack);
-    g_pack = g_primary_pack = g_replay_pack = nullptr;
-    g_xenos = g_xe_abi6 = false;
-    g_pipeline_cache_stamp = 0;
-    return ok ? (empty ? 2 : (more ? 3 : 1)) : 0;
-}
-#endif
-
 
 extern "C" {
 
-s_port_vk_storage * PORT_MS_ABI port_vulkan_storage_create(uint32_t size, const void *data)
+s_port_gpu_storage * PORT_MS_ABI port_gpu_storage_create(uint32_t size, const void *data)
 {
     if (record_remote()) {
-        return record_result([&] { return port_vulkan_storage_create(size, data); });
+        return record_result([&] { return port_gpu_storage_create(size, data); });
     }
     if (g_started <= 0 || size == 0)
         return 0;
-    s_port_vk_storage *storage = (s_port_vk_storage *)calloc(1, sizeof(s_port_vk_storage));
+    s_port_gpu_storage *storage = (s_port_gpu_storage *)calloc(1, sizeof(s_port_gpu_storage));
     if (storage == 0)
         return 0;
     storage->size = size;
@@ -22350,10 +18267,10 @@ s_port_vk_storage * PORT_MS_ABI port_vulkan_storage_create(uint32_t size, const 
     return storage;
 }
 
-void PORT_MS_ABI port_vulkan_storage_destroy(s_port_vk_storage *storage)
+void PORT_MS_ABI port_gpu_storage_destroy(s_port_gpu_storage *storage)
 {
     if (record_remote()) {
-        return record_dispatch([=] { port_vulkan_storage_destroy(storage); });
+        return record_dispatch([=] { port_gpu_storage_destroy(storage); });
     }
     if (storage == 0)
         return;
@@ -22361,10 +18278,10 @@ void PORT_MS_ABI port_vulkan_storage_destroy(s_port_vk_storage *storage)
     free(storage);
 }
 
-int PORT_MS_ABI port_vulkan_storage_read(s_port_vk_storage *storage, uint32_t offset, uint32_t size, void *out)
+int PORT_MS_ABI port_gpu_storage_read(s_port_gpu_storage *storage, uint32_t offset, uint32_t size, void *out)
 {
     if (record_remote()) {
-        return record_result([&] { return port_vulkan_storage_read(storage, offset, size, out); });
+        return record_result([&] { return port_gpu_storage_read(storage, offset, size, out); });
     }
     if (g_started <= 0 || storage == 0 || out == 0)
         return 0;
@@ -22372,13 +18289,13 @@ int PORT_MS_ABI port_vulkan_storage_read(s_port_vk_storage *storage, uint32_t of
     return gpu_buffer_download(g_gpu, storage->buffer, offset, out, size) == k_gpu_ok;
 }
 
-int PORT_MS_ABI port_vulkan_dispatch_explicit_compute(const s_port_vk_compute_dispatch *dispatch)
+int PORT_MS_ABI port_gpu_dispatch_explicit_compute(const s_port_gpu_compute_dispatch *dispatch)
 {
     if (record_remote())
         return record_result([&] {
             const auto saved = g_shadows;
             g_shadows = g_live_shadows;
-            const int ok = port_vulkan_dispatch_explicit_compute(dispatch);
+            const int ok = port_gpu_dispatch_explicit_compute(dispatch);
             g_shadows = saved;
             return ok;
         });
@@ -22394,11 +18311,11 @@ int PORT_MS_ABI port_vulkan_dispatch_explicit_compute(const s_port_vk_compute_di
                           dispatch) ? 1 : 0;
 }
 
-void PORT_MS_ABI port_vk_begin_export(uint32_t index, const void *base, uint32_t size, uint32_t xbox_stride)
+void PORT_MS_ABI port_gpu_begin_export(uint32_t index, const void *base, uint32_t size, uint32_t xbox_stride)
 {
     if (record_remote()) {
         return record_target_command({index == 0 ? base : nullptr, size}, nullptr, [=] {
-            port_vk_begin_export(index, base, size, xbox_stride);
+            port_gpu_begin_export(index, base, size, xbox_stride);
         });
     }
     if (index != 0) {
@@ -22433,7 +18350,7 @@ static void begin_texture_export(uint32_t index, const void *texture_header, con
     g_export.endian = xenos_d3dformat_endian(source.desc.d3d_format);
 }
 
-void PORT_MS_ABI port_vk_begin_texture_export(uint32_t index, const void *texture_header)
+void PORT_MS_ABI port_gpu_begin_texture_export(uint32_t index, const void *texture_header)
 {
     if (g_started <= 0 || !texture_header) return;
     s_port_d3d_texture_source source = {};
@@ -22445,18 +18362,14 @@ void PORT_MS_ABI port_vk_begin_texture_export(uint32_t index, const void *textur
     record_target_command(spans[0], nullptr, begin);
 }
 
-void PORT_MS_ABI port_vk_end_export(uint32_t index)
+void PORT_MS_ABI port_gpu_end_export(uint32_t index)
 {
     if (record_remote()) {
         if (!record_owner())
-            return record_sync([&] { port_vk_end_export(index); });
-        return record_post([=] { port_vk_end_export(index); });
+            return record_sync([&] { port_gpu_end_export(index); });
+        return record_post([=] { port_gpu_end_export(index); });
     }
     if (index == 0) {
-#ifdef HALO3_64BIT
-        if (g_frame_open && g_export.base && !g_export.texture && g_export.size <= k_xe_prefetch_bytes)
-            xe_readback_prefetch(g_export.base);
-#endif
         memset(&g_export, 0, sizeof(g_export));
         if (g_record_worker) {
             s_record_resource_guard guard;
@@ -22465,10 +18378,10 @@ void PORT_MS_ABI port_vk_end_export(uint32_t index)
     }
 }
 
-int PORT_MS_ABI port_vk_export_read(const void *base, uint32_t record, uint32_t count, void *out, uint32_t *out_stride)
+int PORT_MS_ABI port_gpu_export_read(const void *base, uint32_t record, uint32_t count, void *out, uint32_t *out_stride)
 {
     if (record_remote()) {
-        return record_result([&] { return port_vk_export_read(base, record, count, out, out_stride); });
+        return record_result([&] { return port_gpu_export_read(base, record, count, out, out_stride); });
     }
     if (g_xenos)
         return xenos_export_read(base, record, count, out, out_stride);
@@ -22477,10 +18390,10 @@ int PORT_MS_ABI port_vk_export_read(const void *base, uint32_t record, uint32_t 
         return 0;
     if (out_stride != 0)
         *out_stride = entry->stride;
-    return count == 0 || port_vulkan_storage_read(entry->storage, record * entry->stride, count * entry->stride, out);
+    return count == 0 || port_gpu_storage_read(entry->storage, record * entry->stride, count * entry->stride, out);
 }
 
-void PORT_MS_ABI port_vk_invalidate_draw_caches(void)
+void PORT_MS_ABI port_gpu_invalidate_draw_caches(void)
 {
     if (record_remote()) {
         __atomic_add_fetch(&g_record_revision, 1u, __ATOMIC_RELEASE);
@@ -22489,12 +18402,12 @@ void PORT_MS_ABI port_vk_invalidate_draw_caches(void)
     xe_invalidate_draw_caches();
 }
 
-void PORT_MS_ABI port_vk_texture_header_changed(void)
+void PORT_MS_ABI port_gpu_texture_header_changed(void)
 {
     resource_touch_changed();
 }
 
-void PORT_MS_ABI port_vk_draw_tessellated(const s_port_vk_draw *packet, uint64_t dirty_mask, uint32_t primitive_type,
+void PORT_MS_ABI port_gpu_draw_tessellated(const s_port_gpu_draw *packet, uint64_t dirty_mask, uint32_t primitive_type,
                                           int base_patch, uint32_t start_index, uint32_t index_count, uint32_t mode,
                                           float minimum_level, float maximum_level)
 {
@@ -22544,7 +18457,7 @@ void PORT_MS_ABI port_vk_draw_tessellated(const s_port_vk_draw *packet, uint64_t
     if (first < 0)
         return;
     uint32_t patch_shaders[3];
-    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && g_vk && g_gpu->caps.tessellation &&
+    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && g_gpu->caps.tessellation &&
                                   shader_pack_find_water_patch(g_pack, &vs_info, patch_shaders);
     water_draw_patches(draw, (uint32_t)first, patches, factors, factors != 0 ? minimum_level : 1.0f,
                        factors != 0 ? maximum_level : 1.0f, gpu_tessellation);

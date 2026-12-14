@@ -34,7 +34,7 @@ extern "C" int port_resource_swap_page(const s_port_resource_zone_view *view, un
 extern "C" int port_resource_page_is_host_order(const void *page_data, unsigned int page_size);
 // The renderer's records about memory the pager just rewrote (port/sdk/d3d/vulkan_device.h): the page holds Xenos-order
 // texels now, whatever the CPU or a Resolve left in that memory before.
-extern "C" void port_vk_memory_streamed(const void *base, unsigned int size);
+extern "C" void port_gpu_memory_streamed(const void *base, unsigned int size);
 
 // The header swap is its own inverse, so one call converts in either direction.
 static __forceinline void cache_file_header_to_host(s_cache_file_header *header)
@@ -62,13 +62,13 @@ static __forceinline void cache_file_resource_page_to_host(const s_cache_file_he
         port_resource_swap_page(&view, page->m_handle & 0xffff, (void *)page->m_page->buffer.m_address,
                                 page->m_datum_handler->get_page_size(page->m_handle), 1, 0);
     }
-    port_vk_memory_streamed(page->m_page->buffer.m_address, page->m_datum_handler->get_page_size(page->m_handle));
+    port_gpu_memory_streamed(page->m_page->buffer.m_address, page->m_datum_handler->get_page_size(page->m_handle));
 }
 
 // Compaction moved a ready page (lruv_move_tag_resource_page): its new memory holds the page's bytes now.
 static __forceinline void cache_file_resource_page_moved(const void *data, unsigned long size)
 {
-    port_vk_memory_streamed(data, (unsigned int)size);
+    port_gpu_memory_streamed(data, (unsigned int)size);
 }
 
 // The inverse of cache_file_resource_page_to_host: back to the order the page has on disc.

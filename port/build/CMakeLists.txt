@@ -184,12 +184,11 @@ add_library(halo3_data OBJECT ${halo3_data_sources})
 target_compile_definitions(halo3_data PRIVATE HALO3_64BIT=1)
 target_compile_options(halo3_data PRIVATE -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "${HALO3_PORT}/sdk/runtime/port_abi.h")
 
-# The PC renderer (port/sdk/d3d: the Xenos GPU frontend vulkan_device.cpp and xenos_*.cpp, the backend seam gpu_*.cpp,
-# the Metal backend metal_*.mm, and the Vulkan 1.3 backend vulkan_*.cpp) and the shader pack it draws with
-# (port/shaders): host C++ like port/data, never the Xbox SDK headers; the Vulkan loader is opened at run time
-# (port/sdk/runtime/vulkan_host_macos.c). The zlib interface (inflating the pack) is the game's own include/zlib/zlib.h,
+# The PC renderer (port/sdk/d3d: the Xenos GPU frontend gpu_device.cpp and xenos_*.cpp, the backend seam gpu_*.cpp,
+# and the native Metal backend metal_*.mm) and the shader pack it draws with (port/shaders): host C++ like port/data,
+# never the Xbox SDK headers. The zlib interface (inflating the pack) is the game's own include/zlib/zlib.h,
 # implemented by port/sdk/runtime/zlib_shim.cpp.
-file(GLOB halo3_gpu_sources CONFIGURE_DEPENDS "${HALO3_PORT}/shaders/*.cpp" "${HALO3_PORT}/sdk/d3d/vulkan_*.cpp"
+file(GLOB halo3_gpu_sources CONFIGURE_DEPENDS "${HALO3_PORT}/shaders/*.cpp"
      "${HALO3_PORT}/sdk/d3d/gpu_*.cpp" "${HALO3_PORT}/sdk/d3d/xenos_*.cpp")
 add_library(halo3_gpu OBJECT ${halo3_gpu_sources})
 set_target_properties(halo3_gpu PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -203,7 +202,7 @@ target_include_directories(halo3_gpu PRIVATE "${HALO3_REPO}/third_party")
 # SDK implementations that need the SDK's own layouts (port/sdk/*/*.cpp: the D3D device the game's inline D3D code
 # reads and writes): built like the game, against the SDK headers. The renderer is host code (halo3_gpu).
 file(GLOB halo3_sdk_sources CONFIGURE_DEPENDS "${HALO3_PORT}/sdk/*/*.cpp")
-list(FILTER halo3_sdk_sources EXCLUDE REGEX "/sdk/d3d/(vulkan|gpu|xenos)_[^/]*\\.cpp$")
+list(FILTER halo3_sdk_sources EXCLUDE REGEX "/sdk/d3d/(gpu|xenos)_[^/]*\\.cpp$")
 list(FILTER halo3_sdk_sources EXCLUDE REGEX "/sdk/navmesh/")
 add_library(halo3_sdk OBJECT ${halo3_sdk_sources})
 target_compile_definitions(halo3_sdk PRIVATE ${halo3_defines})

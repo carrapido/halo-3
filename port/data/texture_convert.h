@@ -2,11 +2,11 @@
 #define PORT_DATA_TEXTURE_CONVERT_H
 
 /*
- * Load-time conversion of Xbox 360 (Xenos) texture data to linear little-endian PC/Vulkan layouts.
+ * Load-time conversion of Xbox 360 (Xenos) texture data to linear little-endian PC GPU layouts.
  *
  * Input is one texture as Halo 3 stores it in a bitmap resource: an Xbox 360 D3DFORMAT, its dimensions, and the
  * texture memory under its base address (level 0) and mip address (levels 1..). Output is every level and every
- * face/slice in linear row-major order, D3D11/Vulkan subresource order (level-major, then array layer, then depth
+ * face/slice in linear row-major order, D3D11-style subresource order (level-major, then array layer, then depth
  * slice), in the PC format reported in s_pc_texture_info.
  *
  * Channel convention: the output stores the Xenos texture channels X, Y, Z, W as the PC format's R, G, B, A. The

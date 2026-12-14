@@ -461,8 +461,7 @@ void op_set_checkpoint_describe(s_gpu_backend *gpu, gpu_checkpoint_describe_func
 // ---- frames ----
 
 // Advances to the next slot, waits (frame_event) for its previous frame, destroys what was retired there, resets its
-// rings and opens its command buffer (the Vulkan backend's order: gpu_frame_index is the recording slot from begin
-// until the next begin). The frame runs inside one autorelease pool, popped by frame_end.
+// rings and opens its command buffer (gpu_frame_index is the recording slot from begin until the next begin). The frame runs inside one autorelease pool, popped by frame_end.
 gpu_result op_frame_begin(s_gpu_backend *gpu)
 {
     MetalBackend &b = state(gpu);
@@ -830,7 +829,7 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     caps.api_major = 3;
     caps.api_minor = 0;
     snprintf(caps.device_name, sizeof(caps.device_name), "%s", b.device.name.UTF8String);
-    // The frontend refuses a pack whose module format differs (vulkan_device.cpp): Metal takes the ABI 5 Xenos SPIR-V
+    // The frontend refuses a pack whose module format differs (gpu_device.cpp): Metal takes the ABI 5 Xenos SPIR-V
     // pack and resolves each module to its h3_module_<hash64> function (metal_shader_function).
     caps.shader_module_format = SHADER_PACK_MODULE_FORMAT_SPIRV;
     caps.pipeline_cache_file = gpu_backend_pipeline_cache_file(k_gpu_backend_metal); // metal3-pipelines.bin

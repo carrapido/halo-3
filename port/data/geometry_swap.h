@@ -9,8 +9,8 @@
  * element's GPUENDIAN (d3d9gpu.h): 8in16 for 16-bit components (SHORT*, USHORT*, FLOAT16_*), 8in32 for everything
  * else (FLOAT*, D3DCOLOR, UBYTE4*, BYTE4N, DEC3N, DHEN3N and the other packed 32-bit formats). Converting a buffer
  * here performs that same swap once in memory, so the result is what the GPU reads after its fetch swap: every
- * element in host order, exactly like the vertices the game writes at run time with the CPU. The Vulkan layer
- * (port/sdk/d3d/xenos_vertex.h) reads such host-order data directly; formats Vulkan lacks are converted there.
+ * element in host order, exactly like the vertices the game writes at run time with the CPU. The renderer
+ * (port/sdk/d3d/xenos_vertex.h) reads such host-order data directly; formats the host lacks are converted there.
  *
  * Every swap is an involution (swapping again restores the original), so the same calls convert back.
  *

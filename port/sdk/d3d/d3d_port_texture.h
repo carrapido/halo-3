@@ -3,7 +3,7 @@
 
 /*
  * The port's texture-header contract between the Xbox D3D/XGraphics layer (port/sdk/d3d/xgraphics.cpp, built against
- * the XDK headers) and the PC renderer (port/sdk/d3d/vulkan_*, host code that never sees the XDK's D3DBaseTexture).
+ * the XDK headers) and the PC renderer (port/sdk/d3d/gpu_device.cpp, host code that never sees the XDK's D3DBaseTexture).
  *
  * Texture headers are the game's own D3DBaseTexture structures (in tag data or the game's globals), built by the
  * XGSet*TextureHeader* calls and pointed at their data by XGOffset*Address, exactly as on the Xbox: the fetch

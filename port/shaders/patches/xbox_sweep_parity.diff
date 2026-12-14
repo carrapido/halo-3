@@ -155,7 +155,7 @@
  #ifdef pc
 -	float prt_c0= prt_c0_c3;
 +	// port: the Xbox branch scales the fetched coefficient by 3.545 (below); the port feeds the same retail data, one
-+	// value per vertex (vulkan_vertex_expand_packed_prt)
++	// value per vertex (the vertex fetch's packed PRT expansion)
 +	float prt_c0= prt_c0_c3 * 3.545f;
  #else
  

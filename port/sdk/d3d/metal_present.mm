@@ -9,14 +9,14 @@
 // so the float arithmetic (7e3 / 20e4 rounding, PWL truncation) is the HLSL's IEEE arithmetic.
 //
 // Differences from the HLSL that do not change results: out-of-range source reads return 0 (HLSL Load semantics) and
-// out-of-range destination writes are dropped (Vulkan robust storage writes) by explicit checks, since Metal leaves
+// out-of-range destination writes are dropped (robust storage writes) by explicit checks, since Metal leaves
 // both undefined; one texel per thread everywhere (display_gamma's SPIR-V build does two per thread for occupancy).
 //
 // Presentation (S9): CAMetalLayer with 3 drawables, displaySyncEnabled from the vsync setting, framebufferOnly, opaque,
-// BGRA8Unorm (the display image already holds display-gamma values: no sRGB encode, as the Vulkan UNORM swapchain),
+// BGRA8Unorm (the display image already holds display-gamma values: no sRGB encode: a UNORM drawable),
 // drawableSize the window's backing pixels (not the render resolution: the blit scales). cmd_blit_to_swapchain draws
-// the final image into the drawable with a full-screen triangle (linear filter, the Vulkan path's vkCmdBlitImage
-// LINEAR) inside a viewport letterboxed / pillarboxed to the image's aspect (9:5 shown as 16:9), black bars from the
+// the final image into the drawable with a full-screen triangle (linear filter, as a LINEAR
+// blit) inside a viewport letterboxed / pillarboxed to the image's aspect (9:5 shown as 16:9), black bars from the
 // pass's clear (free on a tile GPU). The drawable is taken by swapchain_acquire, which the frontend calls right before
 // the blit, after the frame's rendering is recorded.
 //
@@ -480,7 +480,7 @@ void encode_kernel(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineSt
     [encoder dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:kernel_group(kernel)];
 }
 
-// The destination's letterboxed rectangle for a tw x th image (vulkan_cmd_blit_to_swapchain's rule): 1:1 when the
+// The destination's letterboxed rectangle for a tw x th image (the presentation rule): 1:1 when the
 // sizes match, else centered at the image's aspect (a 9:5 image - Halo 3's 1152x640 - as 16:9).
 void present_rect(uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th, uint32_t out[4])
 {
@@ -697,7 +697,7 @@ void op_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_i
                d->desc.height);
 }
 
-// The formats vulkan_cmd_scale_image_rect takes (resolve_scale.hlsl's float16 build and its any-format build).
+// The formats the scaled resolve takes (resolve_scale.hlsl's float16 build and its any-format build).
 uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                  s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
 {

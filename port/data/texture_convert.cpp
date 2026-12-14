@@ -876,7 +876,7 @@ extern "C" int xenos_texture_get_pc_info(const s_xenos_texture_desc *desc, s_pc_
     info->gamma_mask = conv.linear;
     // A fetch of a format with fewer than four components returns its last component in the missing ones (one
     // component: RRRR, two: RGGG, three: RGBB; xenia's host format swizzles), and the fetch constant's swizzle
-    // selects from those four. Vulkan fills them with 0 / 1 instead, so the swizzle names the replicated component:
+    // selects from those four. The host GPU fills them with 0 / 1 instead, so the swizzle names the replicated component:
     // a DXT5A detail map whose constant asks for XYZW reads (r, r, r, r), not (r, 0, 0, 1).
     const uint32_t last = native_component_count(xenos_d3dformat_texture_format(desc->d3d_format)) - 1u;
     for (uint32_t c = 0; c < 4; ++c) {

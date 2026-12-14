@@ -11,14 +11,11 @@
 // under their exact value; with it the encode inverts the decode on all 256 codes (without it 64 come back one
 // lower through R16 UNORM).
 //
-// Built into pwl_convert_spirv.h (do not edit that file by hand), once per direction:
+// Built into halo3.metallib by port/tools/metal/shaders.py (SPIR-V, then MSL through SPIRV-Cross), once per direction:
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 -D PWL_ENCODE=0 port/sdk/d3d/pwl_convert.hlsl -Fo <decode>.spv
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 -D PWL_ENCODE=1 port/sdk/d3d/pwl_convert.hlsl -Fo <encode>.spv
 //   spirv-opt --target-env=vulkan1.3 -O <out>.spv -o <optimized>.spv
 //   spirv-val --target-env vulkan1.3 <optimized>.spv
-//   od -An -tx4 -v <optimized>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/pwl_convert.hlsl -Fo <out>.dxil
 // The destination's format is the image's own (R16G16B16A16_UNORM, R8G8B8A8_UNORM or B8G8R8A8_UNORM): the storage
 // write is untyped (shaderStorageImageWriteWithoutFormat).
 

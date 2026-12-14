@@ -4,7 +4,7 @@
 /*
  * Halo 3 PC shader pack: SPIR-V for the retail explicit shaders (rasterizer_globals 'rasg') and the render-method
  * template permutations ('rmt2'), built offline by port/tools/shaderpack from Bungie's DX11 HLSL path (DXC), with the
- * reflection the Vulkan backend needs to bind them.
+ * reflection the renderer needs to bind them.
  *
  * Conventions shared with the builder (port/tools/shaderpack/main.odin):
  *   - Register spaces shift as in local/shaders-pc/pgen.sh: b# -> binding #, t# -> 100 + #, s# -> 200 + #,
@@ -265,8 +265,8 @@ struct s_shader_pack_parameter {
     uint32_t    size;             /* bytes (16 x array length) */
 };
 
-/* A version 2 binding's descriptor type: the pack records the SPIR-V reflection's Vulkan VkDescriptorType numbers (the
- * pack format's own encoding; the device maps them to the backend's binding types). */
+/* A version 2 binding's descriptor type: the pack records the SPIR-V reflection's descriptor type numbers (the
+ * pack format's own encoding, VkDescriptorType values; the device maps them to the backend's binding types). */
 enum e_shader_pack_descriptor_type {
     k_shader_pack_descriptor_sampler        = 0,
     k_shader_pack_descriptor_sampled_image  = 2,
@@ -648,7 +648,7 @@ uint32_t shader_pack_xenos_rect_gs(const s_shader_pack *pack, uint32_t vs_output
  * rectangle-list GS, the point-sprite GS and the root signature alone (rootsig_1_1, for CreateRootSignature).
  * shader_pack_open reads version 3 and 4 alike (shader_pack_is_xenos, the version 3 API); which code its modules hold
  * is shader_pack_module_format, and a renderer backend takes only its own (port/sdk/d3d/gpu_backend.h
- * s_gpu_caps::shader_module_format), so a Vulkan device never takes DXIL for SPIR-V. */
+ * s_gpu_caps::shader_module_format), so the Metal backend never takes DXIL for SPIR-V. */
 
 #define SHADER_PACK_VERSION_XENOS_DXIL 4u
 #define SHADER_PACK_MODULE_FORMAT_DXIL 0x4c495844u  /* "DXIL": DXBC containers (version 4) */
