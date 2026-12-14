@@ -1,17 +1,14 @@
 // port/sdk/d3d/depth_pack.hlsl: a depth resolve as the Xenos resolve leaves it in memory, for a fetch of it through a
-// 32-bit color header (vulkan_device.cpp packed_depth_view): each texel is the 24_8 word (depth << 8) | stencil, its
+// 32-bit color header (gpu_device.cpp packed_depth_view): each texel is the 24_8 word (depth << 8) | stencil, its
 // bytes from the low one in R, G, B, A (the k_8_8_8_8 components X, Y, Z, W, after the 8in32 swap). The depth is 20e4
 // float on a 24_8_FLOAT (D24FS8) surface, unorm24 on a 24_8 (D24S8) one.
 //
-// Two builds of this file, both in depth_pack_spirv.h (do not edit it by hand):
-//   k_depth_pack_20e4_spirv: 20e4 depth (24_8_FLOAT);
+// Two builds of this file, both in halo3.metallib (port/tools/metal/shaders.py):
+//   20e4 depth (24_8_FLOAT);
 //     dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/depth_pack.hlsl -Fo <out>.spv
-//   k_depth_pack_unorm24_spirv (-D DEPTH_PACK_UNORM24): unorm24 depth (24_8);
+//   (-D DEPTH_PACK_UNORM24) unorm24 depth (24_8);
 //     dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 -D DEPTH_PACK_UNORM24 \
 //         port/sdk/d3d/depth_pack.hlsl -Fo <out>.spv
-//   od -An -tx4 -v <out>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/depth_pack.hlsl -Fo <out>.dxil
 
 #include "helper_binding.hlsli"
 

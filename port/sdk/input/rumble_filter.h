@@ -58,7 +58,7 @@ static inline int port_rumble_abs_diff(unsigned short a, unsigned short b)
 // Returns 1 to send immediately.
 // Returns 0 to wait; sets `*wait_ms_out` to the positive milliseconds until the next scheduled send (rate-limit
 // deferral, retry backoff, or steady-state keepalive), or -1 if no timed wakeup is needed.
-// `restart_ms`: > 0 to periodically re-send steady non-zero rumble (e.g. Linux Bluetooth HID duration keepalive),
+// `restart_ms`: > 0 to periodically re-send steady non-zero rumble (e.g. a Bluetooth HID duration keepalive),
 //               0 to disable keepalive restarts.
 static inline int port_rumble_next_action(const port_rumble_slot *s, long long now_ms, long long restart_ms,
     long long *wait_ms_out)

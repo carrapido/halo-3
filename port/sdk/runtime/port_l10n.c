@@ -596,17 +596,17 @@ static const char *const k_l10n[PORT_L10N_STR_COUNT][PORT_L10N_LANG_COUNT] = {
         "請同時安裝原始與效能著色器套件以在遊玩時切換。",
         "Instale os pacotes de shaders Original e Desempenho para alternar durante o jogo."
     },
-    [PORT_L10N_SET_SHADER_PACK_NEED_VULKAN] = {
-        "Live shader-pack switching requires the Vulkan renderer.",
-        "シェーダーパックのリアルタイム切り替えにはVulkanレンダラーが必要です。",
-        "Der Live-Wechsel des Shader-Pakets erfordert den Vulkan-Renderer.",
-        "Le changement de pack de shaders en direct nécessite le moteur Vulkan.",
-        "El cambio de paquete de shaders al instante requiere el renderizador Vulkan.",
-        "El cambio de paquete de shaders al instante requiere el renderizador Vulkan.",
-        "Il cambio dal vivo del pacchetto shader richiede il renderer Vulkan.",
-        "실시간 셰이더 팩 전환에는 Vulkan 렌더러가 필요합니다.",
-        "即時切換著色器套件需要 Vulkan 算圖引擎。",
-        "A troca ao vivo de pacote de shaders requer o renderizador Vulkan."
+    [PORT_L10N_SET_SHADER_PACK_UNAVAILABLE] = {
+        "Live shader-pack switching is not available with the Metal renderer.",
+        "Metalレンダラーではシェーダーパックのリアルタイム切り替えは利用できません。",
+        "Der Live-Wechsel des Shader-Pakets ist mit dem Metal-Renderer nicht verfügbar.",
+        "Le changement de pack de shaders en direct n'est pas disponible avec le moteur Metal.",
+        "El cambio de paquete de shaders al instante no está disponible con el renderizador Metal.",
+        "El cambio de paquete de shaders al instante no está disponible con el renderizador Metal.",
+        "Il cambio dal vivo del pacchetto shader non è disponibile con il renderer Metal.",
+        "Metal 렌더러에서는 실시간 셰이더 팩 전환을 사용할 수 없습니다.",
+        "Metal 算圖引擎不支援即時切換著色器套件。",
+        "A troca ao vivo de pacote de shaders não está disponível no renderizador Metal."
     },
 
     // ---- General settings ----

@@ -19,7 +19,7 @@
 #include "text/draw_string_types.h"
 #include "text/font_cache_types.h"
 
-#include "d3d/vulkan_device.h"
+#include "d3d/gpu_device.h"
 #include "input/pointer_viewport.h"
 #include "port_start_menu_settings.h"
 #include "input/input_abstraction_keyboard.h"
@@ -37,7 +37,7 @@ bool locate_pointer(const port_ui_mouse_event &event, e_window_index window, poi
 {
     const int width = c_rasterizer::render_globals.width, height = c_rasterizer::render_globals.height;
     int target_w = width, target_h = height;
-    port_vk_presented_extent(&target_w, &target_h);
+    port_gpu_presented_extent(&target_w, &target_h);
     float u, v;
     if (!port_pointer_in_frame(event.x, event.y, event.width, event.height, target_w, target_h, &u, &v))
         return false;

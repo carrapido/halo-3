@@ -1,12 +1,12 @@
-// port/sdk/input (both hosts): player input for the Xbox controller API (XamInputGetState / XInputGetState) and for the
+// port/sdk/input: player input for the Xbox controller API (XamInputGetState / XInputGetState) and for the
 // game's input abstraction (its game actions).
 //
 // Two kinds of device feed controller 0:
-//   - a hardware gamepad (controllers 0..3): /dev/input/js<n> on Linux (port/sdk/runtime/input_linux.c), the host's
-//     XInput on Windows (port/sdk/runtime/input_windows.c), merged by XamInputGetState (port/sdk/xam/xam.c). Halo 3
+//   - a hardware gamepad (controllers 0..3): the GameController framework (port/sdk/runtime/input_macos.mm), merged by
+//     XamInputGetState (port/sdk/xam/xam.c). Halo 3
 //     maps its buttons onto its game actions through the profile's button preset (Default, Bumper Jumper, ...) and
 //     its sticks through the joystick preset, as on the console;
-//   - the keyboard and mouse of the game window (HALO3_WINDOW=1): window_linux.c / window_windows.c report key, button
+//   - the keyboard and mouse of the game window (HALO3_WINDOW=1): window_macos.mm reports key, button
 //     and wheel changes and pointer motion here (keyboard_mouse.c). In play they drive Halo 3's game actions directly,
 //     through their own bindings (kbm_bindings.h: halo3.ini's [bindings], the Start Menu's Settings > Keyboard & Mouse),
 //     never through a preset: the game's input abstraction (tu/blamlibxbox/input_abstraction.cpp) reads them
@@ -34,9 +34,8 @@
 // turns the mouse's up and down over (the profile's inversion is the controller's). Without raw mouse look the mouse
 // moves a right stick: HALO3_MOUSE_SENSITIVITY (stick units per pixel of motion per poll, default 900) times
 // mouse_sensitivity; HALO3_MOUSE_CAPTURE=1 keeps the pointer in the window (re-centred after each motion).
-// On X11 (and XWayland) the counts are XInput2 raw motion, on Windows Raw Input's (WM_INPUT) (unaccelerated, unclamped
-// by the window or screen edge), with the pointer hidden and confined to the window while it has focus; without them
-// the counts are the pointer's own motion with the pointer re-centred. Gamepad sticks are unchanged in every frame the
+// The counts are the AppKit window's mouse deltas (NSEvent deltaX / deltaY, unclamped by the window or screen edge);
+// HALO3_MOUSE_CAPTURE detaches the cursor from the mouse (CGAssociateMouseAndMouseCursorPosition). Gamepad sticks are unchanged in every frame the
 // mouse did not move (in a frame it moved, the mouse's turn replaces the stick's); while the mouse aims
 // (port_input_mouse_aiming) the game leaves out its aim-assist magnetism. crouch_hold (default 1) makes Crouch a hold;
 // 0 a toggle (a press crouches, the next stands; a jump or a new life stands too).
@@ -126,10 +125,10 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, float *right_radians, f
 PORT_MS_ABI int port_input_mouse_aiming(unsigned int user);
 // Taps between two polls. The game polls a controller once a main-loop pass (60 times a second at HALO3_FPS=30);
 // a key, button or scripted press that goes down and up again between two polls would never be seen. The keyboard,
-// mouse buttons, input script and Linux gamepads report the events that change their state, so a "poll" (the title's
+// mouse buttons and input script report the events that change their state, so a "poll" (the title's
 // own XamInputGetState) reports a press that went down since the previous poll as down even when it is up again by
-// now: once, as a press of one poll (no added latency: a held press and a release are reported as they are). Hosts'
-// XInput gamepads (Windows) report state only; a press shorter than the poll interval cannot be seen there.
+// now: once, as a press of one poll (no added latency: a held press and a release are reported as they are).
+// GameController gamepads report state only; a press shorter than the poll interval cannot be seen there.
 // Only taps of a running game are kept: when the previous poll is more than PORT_INPUT_TAP_WINDOW_MS ago (a load or a
 // stall, which input_update clamps to 100 ms too) the presses since are dropped, as the console drops them, instead of
 // arriving late.
@@ -198,15 +197,15 @@ PORT_MS_ABI const char *port_input_kbm_control_label(unsigned control);
 PORT_MS_ABI unsigned port_input_take_editor_presses(long controller);
 PORT_MS_ABI unsigned port_input_keyboard_context(void);
 
-// ---- hardware gamepads (port/sdk/runtime/input_<host>.c) ----
+// ---- hardware gamepads (port/sdk/runtime/input_macos.mm) ----
 
 // The state of controller `user`; 0 when none is connected. `poll`: the game's poll, which also reports the buttons and
-// trigger pulls that went down since the previous poll and are up again (taps above; Linux); otherwise (0) the state
-// now, the taps kept for the next poll.
+// trigger pulls that went down since the previous poll and are up again (taps above, where the host reports them);
+// otherwise (0) the state now, the taps kept for the next poll.
 int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int poll);
 // Rumble of controller `user`: the speeds of its left (low-frequency, strong) and right (high-frequency, weak) motors,
-// 0..65535 each, kept until changed (0, 0 stops it); evdev force feedback on Linux, the host's XInputSetState on
-// Windows. Returns 0 when no controller is connected (a connected one without motors, or whose rumble device cannot be
+// 0..65535 each, kept until changed (0, 0 stops it); Core Haptics on the controller's handles (input_macos.mm).
+// Returns 0 when no controller is connected (a connected one without motors, or whose rumble device cannot be
 // written, returns 1 and stays still).
 int port_input_hardware_vibration(unsigned long user, unsigned short left, unsigned short right);
 // Stops every motor (process exit, port_exit).

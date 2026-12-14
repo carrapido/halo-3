@@ -1,4 +1,4 @@
-// Map a client pixel through the centered present rectangle used by Vulkan and D3D12.
+// Map a client pixel through the centered present rectangle the Metal presentation uses (metal_present.mm).
 // The native 9:5 image represents a 16:9 display except on an exact pixel-for-pixel blit.
 #ifndef PORT_INPUT_POINTER_VIEWPORT_H
 #define PORT_INPUT_POINTER_VIEWPORT_H

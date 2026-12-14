@@ -162,7 +162,6 @@ uintptr_t port_window_native_window(void)
 {
     __block uintptr_t result; on_main(^{result = (uintptr_t)(__bridge void *)layer;}); return result;
 }
-int port_window_has_viewporter(void) { return 0; }
 int port_window_pump(void) { return !__atomic_load_n(&closed, __ATOMIC_ACQUIRE); }
 int port_window_is_focused(void) { return __atomic_load_n(&focused, __ATOMIC_ACQUIRE); }
 void port_window_close(void) { on_main(^{ [window close]; window = nil; layer = nil; }); }

@@ -52,7 +52,7 @@ struct MetalShaderModule {
     uint32_t locations = ~0u;
     uint32_t writes_point_size = 0;     // vertex functions: [[point_size]] is written
     // vertex functions: variants that also write the user(locnN) of `mask` (zero) for a fragment function reading
-    // more than the vertex function writes (Metal refuses such a pipeline; Vulkan reads undefined values)
+    // more than the vertex function writes (Metal refuses such a pipeline)
     struct Variant {
         uint32_t mask;
         uint32_t point_size;

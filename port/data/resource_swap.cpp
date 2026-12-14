@@ -4,10 +4,6 @@
 #include "data_crt.h"
 #include "geometry_swap.h"
 
-#ifndef PORT_DATA_HAVE_LIBC_HEADERS
-extern "C" void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
-#endif
-
 using namespace port_cache_swap;
 
 namespace {
@@ -137,7 +133,7 @@ void sort_fixups(s_fixup *f, uint32_t n)
     bool sorted = true;
     for (uint32_t i = 1; i < n && sorted; i++) sorted = f[i - 1].offset <= f[i].offset;
     if (sorted) return;
-    // Shell sort (Ciura gaps): no C library qsort on the Windows build (data_crt.h).
+    // Shell sort (Ciura gaps): in place, no allocation.
     static const uint32_t k_gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
     for (uint32_t g = 0; g < sizeof(k_gaps) / sizeof(k_gaps[0]); g++) {
         const uint32_t gap = k_gaps[g];

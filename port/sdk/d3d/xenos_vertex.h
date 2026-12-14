@@ -4,8 +4,7 @@
 /*
  * Halo 3's vertex declarations, and the mapping from Xbox 360 vertex element types (D3DDECLTYPE) to host vertex
  * formats (e_gpu_format, gpu_backend.h): the version 2 (DX11) shader pack's fixed-function vertex input, which a
- * backend turns into its own (vulkan_pack.cpp: a VkPipelineVertexInputStateCreateInfo), and the declaration lookups the
- * version 3 / 4 vertex fetch shares. Backend-neutral: no API types.
+ * backend turns into its own vertex input state, and the declaration lookups the version 3 vertex fetch shares. Backend-neutral: no API types.
  *
  * Sources:
  *   - The declarations are the game's own: c_vertex_declaration_table::base_vertex_decls[22], lighting_vertex_decls[4]
@@ -30,12 +29,12 @@
  * 16-bit pairs swapped as one 32-bit word would come out in YXWZ order. Vertices the game writes at run time are
  * already in host order. The swap unit of an element is s_xenos_vertex_format::endian.
  *
- * Formats with no exact Vulkan equivalent are mapped to the closest 32-bit-in-place format, so strides and offsets
+ * Formats with no exact host equivalent are mapped to the closest 32-bit-in-place format, so strides and offsets
  * stay the game's, and flagged in s_xenos_vertex_format::conversion for the load-time conversion pass (which runs
  * after the byte swap). In Halo 3's tables that is only DHEN3N (normals, tangents, binormals) and DEC3N (PRT
  * quadratic coefficients); see e_xenos_vertex_conversion.
  *
- * Signed normalized components: Vulkan's SNORM maps -2^(n-1) and -(2^(n-1)-1) both to -1.0 and otherwise
+ * Signed normalized components: the host SNORM formats map -2^(n-1) and -(2^(n-1)-1) both to -1.0 and otherwise
  * x / (2^(n-1)-1), which is the Xenos fetch's "clamp to -1" signed mode and Bungie's x/511, x/1023 unpacking.
  *
  * Host C/C++ with C linkage; every structure here has only 1-, 2- and 4-byte members, so its layout is the same for
@@ -176,8 +175,8 @@ struct s_xenos_d3d_vertex_element {
 };
 
 #define XENOS_VERTEX_MAX_ELEMENTS 32
-#define XENOS_VERTEX_MAX_STREAMS  16 /* D3D streams 0..15 = vertex input bindings 0..15 (Vulkan's maxVertexInputBindings,
-                                        D3D12's input slots: at least 16) */
+#define XENOS_VERTEX_MAX_STREAMS  16 /* D3D streams 0..15 = vertex input bindings 0..15 (Metal's vertex buffer
+                                        table holds at least 16) */
 
 /* A whole declaration, as the backend uses it. */
 struct s_xenos_vertex_declaration {
@@ -192,7 +191,7 @@ struct s_xenos_vertex_declaration {
  * values the Xenos fetch would. */
 enum e_xenos_vertex_conversion {
     k_xenos_vertex_convert_none = 0,
-    /* 2_10_10_10 read as 3 components (DEC3N, UDEC3, ...): the Vulkan A2B10G10R10 formats expose the 2-bit W the
+    /* 2_10_10_10 read as 3 components (DEC3N, UDEC3, ...): the host A2B10G10R10 formats expose the 2-bit W the
      * Xenos swizzle replaces with 1. Set bits 30..31 to 1's encoding (01 signed or scaled, 11 unsigned normalized);
      * X, Y, Z are bit-exact. */
     k_xenos_vertex_convert_2_10_10_10_w_one = 1,
@@ -204,7 +203,7 @@ enum e_xenos_vertex_conversion {
     k_xenos_vertex_convert_11_11_10_to_10_10_10_2 = 2,
     /* 10_11_11 (HEND3N, ...: X 11, Y 11, Z 10) to 10_10_10_2: X and Y requantized as above, Z kept, W = 1. */
     k_xenos_vertex_convert_10_11_11_to_10_10_10_2 = 3,
-    /* 32-bit integer elements read as floats (INT*, UINT*, INT*N, UINT*N with a float shader input): Vulkan has no
+    /* 32-bit integer elements read as floats (INT*, UINT*, INT*N, UINT*N with a float shader input): the host has no
      * 32-bit scaled or normalized formats. Convert each component to the float the fetch would produce
      * (normalized: x / (2^31-1) clamped to -1, or x / (2^32-1)), read as R32*_SFLOAT. */
     k_xenos_vertex_convert_int32_to_float = 4,

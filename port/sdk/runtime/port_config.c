@@ -49,7 +49,7 @@ static const char *const k_sections[k_section_count] = { "display", "audio", "ne
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_aspect_ratios[] = { "auto", "16:9", "16:10", "21:9", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
-static const char *const k_renderers[] = { "auto", "vulkan", "metal", 0 };
+static const char *const k_renderers[] = { "auto", "metal", 0 };
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_antialiasings[] = { "off", "fxaa", "smaa", 0 };
@@ -82,7 +82,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
       "vertical sync: auto (on at 30 frames a second, off above), 1 (on) or 0 (off)" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
-      "the graphics API: auto, metal, or vulkan" },
+      "the graphics API: auto or metal (native Metal is the only renderer)" },
     { k_section_display, "hd_text", "HALO3_HD_TEXT", k_kind_flag, 1, 0, 0, 0, "1",
       "1: use high-resolution fonts, menu logos, and map icons where available; 0: use the original assets" },
     { k_section_display, "draw_distance", "HALO3_DRAW_DISTANCE", k_kind_choice, 1, 0, 0, k_draw_distances, "2",
@@ -867,7 +867,7 @@ static void render(config_out *out, const char *old, config_size old_size, int h
     }
 }
 
-// Writes halo3.ini with `values` (under g_save_busy). Returns 0 or a Win32 error.
+// Writes halo3.ini with `values` (under g_save_busy). Returns 0 or an XDK ERROR_* code.
 static unsigned long write_file(const char values[][PORT_CONFIG_VALUE], int create_only)
 {
     unsigned int size = 0;
@@ -1015,8 +1015,7 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
 {
     static const char *const k_names[] = { "halo3_shaders_xenos.pack", "halo3_shaders_all.pack", "halo3_shaders.pack",
                                            "halo3_shaders_performance.pack" };
-    // The renderer handles shaders/ in the effective data directory. Keep the Vulkan path automatic here
-    // so it can try halo3_shaders.abi6.pack before falling back to the managed ABI 5 pack.
+    // The renderer finds shaders/ in the effective data directory itself (the launcher's managed ABI 5 pack).
     const char *data_override = port_config_host_getenv("HALO3_DATA");
     const char *managed_root = data_override && data_override[0] ? data_override : data_directory;
     char managed_pack[PORT_STORAGE_PATH];
@@ -1114,11 +1113,11 @@ void port_config_init(void)
         if (v != 0 && !normalize_string(i, v, g_config.launch[i]))
             copy_string(g_config.launch[i], PORT_CONFIG_VALUE, v); // as given: its subsystem says what it makes of it
     }
-    // a player's launch: a desktop, and a launch that left the window to the game (scripts, test harnesses, gdb and
-    // Xvfb runs set HALO3_WINDOW, to 0 or 1: they start as they always have, whatever the player's halo3.ini says)
+    // a player's launch: a desktop, and a launch that left the window to the game (scripts, test harnesses and
+    // debugger runs set HALO3_WINDOW, to 0 or 1: they start as they always have, whatever the player's halo3.ini says)
     const char *headless = port_config_host_getenv("HALO3_HEADLESS");
     g_config.interactive = !(headless && same(headless, "1")) && port_config_host_display() &&
-                           port_config_host_getenv("HALO3_WINDOW") == 0 && !set_other_than_1("HALO3_VULKAN");
+                           port_config_host_getenv("HALO3_WINDOW") == 0 && !set_other_than_1("HALO3_GPU");
     // 2. where things are
     char exe_directory[PORT_STORAGE_PATH] = "", current[PORT_STORAGE_PATH] = "", data_directory[PORT_STORAGE_PATH] = "";
     if (!port_host_executable_directory(exe_directory, sizeof(exe_directory)))
@@ -1196,7 +1195,7 @@ void port_config_init(void)
     int window = 0;
     if (g_config.interactive) {
         window = default_variable("HALO3_WINDOW", "1");
-        window |= default_variable("HALO3_VULKAN", "1");
+        window |= default_variable("HALO3_GPU", "1");
     }
     if (g_config.active) {
         char userdata[PORT_STORAGE_PATH];

@@ -1054,7 +1054,7 @@ void op_cmd_copy_depth(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t s
     id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
     if (blit == nil)
         return;
-    // depth and stencil (Depth32Float_Stencil8 copies both, as the Vulkan backend does where both images have them)
+    // depth and stencil (Depth32Float_Stencil8 copies both where both images have them)
     [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0)
                sourceSize:MTLSizeMake(width, height, 1) toTexture:destination->texture destinationSlice:0
          destinationLevel:0 destinationOrigin:MTLOriginMake(dx, dy, 0)];

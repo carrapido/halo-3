@@ -4,7 +4,7 @@
 // an already-extracted disc directory into the Halo 3 port's DLC folder
 // (<data>/dlc/odst_mythic/).
 //
-// Zero external dependencies; builds with any C99 compiler on Linux or Windows:
+// Zero external dependencies; builds with the macOS command-line tools:
 //   cc -O2 -Wall -Wextra extract_odst_dlc.c -o extract_odst_dlc
 //
 // Usage:
@@ -17,16 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <direct.h>
-#include <sys/stat.h>
-#define PATH_SEP '\\'
-#define fseek64 _fseeki64
-#define stat64_t struct __stat64
-#define stat64_fn _stat64
-#define mkdir_one(p) _mkdir(p)
-static int str_ieq(const char *a, const char *b) { return _stricmp(a, b) == 0; }
-#else
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -46,7 +36,6 @@ static int str_ieq(const char *a, const char *b)
     }
     return *a == *b;
 }
-#endif
 
 // ---- Halo 3 DLC map table (all 13 maps present on ODST Disc 2) ----
 
@@ -122,17 +111,11 @@ static int mkdir_p(const char *path)
         return -1;
     memcpy(buf, path, len + 1);
     for (size_t i = 1; i < len; i++) {
-        if (buf[i] == '/' || buf[i] == '\\') {
-            char saved = buf[i];
+        if (buf[i] == '/') {
             buf[i] = '\0';
-#ifdef _WIN32
-            if (!(i == 2 && buf[1] == ':'))
-#endif
-            {
-                if (mkdir_one(buf) != 0 && errno != EEXIST)
-                    return -1;
-            }
-            buf[i] = saved;
+            if (mkdir_one(buf) != 0 && errno != EEXIST)
+                return -1;
+            buf[i] = '/';
         }
     }
     if (mkdir_one(buf) != 0 && errno != EEXIST)
@@ -163,23 +146,17 @@ static int default_dlc_dir(char *out, size_t cap)
         int n = snprintf(out, cap, "%s%codst_mythic", env_dlc, PATH_SEP);
         return (n > 0 && (size_t)n < cap) ? 0 : -1;
     }
-#ifdef _WIN32
-    const char *base = getenv("LOCALAPPDATA");
-    if (!base || !base[0]) base = getenv("USERPROFILE");
-    if (!base || !base[0]) return -1;
-    int n = snprintf(out, cap, "%s\\halo3\\dlc\\odst_mythic", base);
-    return (n > 0 && (size_t)n < cap) ? 0 : -1;
-#else
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && xdg[0]) {
-        int n = snprintf(out, cap, "%s/halo3/dlc/odst_mythic", xdg);
+    // The game's drop-in directory (port/sdk/kernel/content.c): <data>/dlc, the data folder HALO3_DATA or
+    // ~/Library/Application Support/Halo3.
+    const char *data = getenv("HALO3_DATA");
+    if (data && data[0]) {
+        int n = snprintf(out, cap, "%s/dlc/odst_mythic", data);
         return (n > 0 && (size_t)n < cap) ? 0 : -1;
     }
     const char *home = getenv("HOME");
     if (!home || !home[0]) return -1;
-    int n = snprintf(out, cap, "%s/.local/share/halo3/dlc/odst_mythic", home);
+    int n = snprintf(out, cap, "%s/Library/Application Support/Halo3/dlc/odst_mythic", home);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
-#endif
 }
 
 // ---- XDVDFS (Xbox 360 ISO / XISO) reader ----
@@ -791,8 +768,8 @@ int main(int argc, char **argv)
                 "  %s <odst_disc2.iso | extracted_disc_dir> [output_dlc_dir]\n\n"
                 "If [output_dlc_dir] is omitted, extracts to:\n"
                 "  $HALO3_DLC/odst_mythic  (if HALO3_DLC is set)\n"
-                "  ~/.local/share/halo3/dlc/odst_mythic  (Linux)\n"
-                "  %%LOCALAPPDATA%%\\halo3\\dlc\\odst_mythic  (Windows)\n",
+                "  $HALO3_DATA/dlc/odst_mythic  (if HALO3_DATA is set)\n"
+                "  ~/Library/Application Support/Halo3/dlc/odst_mythic\n",
                 argv[0]);
         return (argc >= 2) ? 0 : 1;
     }

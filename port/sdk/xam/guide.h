@@ -289,7 +289,7 @@ typedef char guide_view_layout[
     && sizeof(guide_view) == 63476 ? 1 : -1];
 
 // The view counter and key code points cross between the game and host.
-#if defined(HALO3_64BIT) || (defined(__x86_64__) && !defined(_WIN32))
+#if defined(HALO3_64BIT)
 typedef unsigned int guide_view_word;
 #else
 typedef unsigned long guide_view_word;

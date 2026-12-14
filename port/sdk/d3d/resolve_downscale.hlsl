@@ -1,15 +1,12 @@
 // port/sdk/d3d/resolve_downscale.hlsl: HALO3_RES_SCALE's guest-resolution copy of a resolved image. A resolve of a
 // scaled render target holds N x N host texels per guest texel; a guest-resolution post-process pass (a reduced
-// render target, vulkan_device.cpp target_res_scale) samples it with taps placed for guest texels (downsample_4x4_block
+// render target, gpu_device.cpp target_res_scale) samples it with taps placed for guest texels (downsample_4x4_block
 // +-1 texel, the bloom downsamples), so it would read only a few of each guest texel's host texels. This writes the
 // N x N box average of the source's host texels into each destination texel, N = source width / destination width:
 // the guest-size image the console's own resolve would hold, supersampled.
 //
-// Built into resolve_downscale_spirv.h (do not edit that file by hand):
+// Built into halo3.metallib by port/tools/metal/shaders.py (SPIR-V, then MSL through SPIRV-Cross):
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/resolve_downscale.hlsl -Fo <out>.spv
-//   od -An -tx4 -v <out>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/resolve_downscale.hlsl -Fo <out>.dxil
 // The destination's format is the source image's own (any color format with storage use): the storage write is
 // untyped (shaderStorageImageWriteWithoutFormat).
 

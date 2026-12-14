@@ -1,6 +1,6 @@
 package xenos
 
-// The ABI 5 Vulkan layout between translated Xenos shaders and port/sdk/d3d/vulkan_device.cpp.
+// The ABI 5 SPIR-V layout between translated Xenos shaders and port/sdk/d3d/gpu_device.cpp (Metal runs it as MSL).
 //
 // set 0 — per-draw constants (UNIFORM_BUFFER, all stages; ring slices, ideally UNIFORM_BUFFER_DYNAMIC):
 //   binding 0  XeSystem       system constants (struct below, SYS_SIZE bytes)
@@ -11,7 +11,7 @@ package xenos
 //   binding 4  XeFetch        uvec4 f[48]  the 32 Xenos texture fetch constants (6 dwords each, GPUTEXTURE_FETCH_
 //                             CONSTANT as the D3D runtime keeps them; the shader reads sizes and exp_adjust)
 //   binding 5  XeVertexFetch  the vertex declaration the D3D runtime would patch into the vfetch instructions:
-//                             uvec4 stream[16] {address lo, address hi (VkDeviceAddress of vertex 0 of the stream),
+//                             uvec4 stream[16] {address lo, address hi (device address of vertex 0 of the stream),
 //                             size in bytes, stride in bytes | endian << 16 (Xenos Endian: 0 none, 1 8in16, 2 8in32,
 //                             3 16in32)}, uvec4 element[32] {stream, offset in bytes, Xenos VertexFormat,
 //                             flags: bit 0 signed, bit 1 integer (unnormalized), bit 2 signed RF "no zero", bit 3
@@ -24,7 +24,7 @@ package xenos
 //   binding 96 + n   texture2DArray  tfetch3D when the fetch constant is stacked 2D
 //   binding 128 + 32 v + n  sampler  variant v (Sampler_Variant: fetch constant, point, point+mip point, linear,
 //                            linear+mip linear, no aniso); mipLodBias = the fetch constant LOD bias
-// No set 2: vertex streams and memexport destinations are reached by buffer device address (Vulkan 1.3 core).
+// No set 2: vertex streams and memexport destinations are reached by buffer device address.
 // No push constants. Specialization constants: none required.
 //
 // Interface locations (VS outputs / PS inputs) come from the container semantics, not from o# / r# numbers, so any
@@ -181,25 +181,25 @@ Entry_Overlay :: struct {
 
 // ---- Direct3D 12 (the HLSL backend, hlsl.odin; shader pack version 4, shaderpack --dxil) ----
 //
-// The same contract, register = Vulkan binding and space = Vulkan set, so the D3D12 device fills the same blocks and
-// tables as vulkan_device.cpp. One root signature (D3D12_ROOT_SIGNATURE, version 1.1, every stage, compute included)
+// The same contract, register = SPIR-V binding and space = SPIR-V set, so the D3D12 device fills the same blocks and
+// tables as gpu_device.cpp. One root signature (D3D12_ROOT_SIGNATURE, version 1.1, every stage, compute included)
 // serves every module; each DXIL module embeds it (RTS0, which DXC checks the module's bindings against), and the pack
 // carries it alone (rootsig_1_1) for CreateRootSignature:
 //   root parameter 0-5  root CBV b0-b5 space0: XeSystem, XeFloatVS, XeFloatPS, XeBoolLoop, XeFetch, XeVertexFetch
-//                       (the Vulkan set 0 bindings 0-5, same std140 = HLSL cbuffer layouts; ring slices by GPU VA)
+//                       (the SPIR-V set 0 bindings 0-5, same std140 = HLSL cbuffer layouts; ring slices by GPU VA)
 //   root parameter 6    table SRV t0-t127 space1: Texture2D t(0 + n), Texture3D t(32 + n), TextureCube t(64 + n),
-//                       Texture2DArray t(96 + n) of fetch constant n (Vulkan set 1 bindings 0-127)
+//                       Texture2DArray t(96 + n) of fetch constant n (SPIR-V set 1 bindings 0-127)
 //   root parameter 7    table Sampler s128-s319 space1: s(128 + 32 v + n), variant v of fetch constant n (set 1
-//                       bindings 128-319; MipLODBias = the fetch constant LOD bias as Vulkan's mipLodBias)
+//                       bindings 128-319; MipLODBias = the fetch constant LOD bias as the SPIR-V sampler's mipLodBias)
 //   root parameter 8    table SRV t0-t15 space2: ByteAddressBuffer per vertex stream (XeVertexFetch.stream[s]: x =
-//                       the byte offset of vertex 0 in that view, y unused; z / w as Vulkan) — Vulkan's buffer device
+//                       the byte offset of vertex 0 in that view, y unused; z / w as with device addresses) — the buffer device
 //                       addresses, which D3D12 lacks
 //   root parameter 9    table UAV u0-u3 space2: RWByteAddressBuffer per XeSystem.memexport entry (entry e writes u{e}
 //                       at byte offset entry.z + dwords * 4; w unused)
 // 16 DWORDs of the 64. Tables are DESCRIPTORS_VOLATILE (a shader reads only the descriptors it names: the device
 // may leave the others unwritten); resource binding tier 2 (192 samplers in a table). No input layout: every vertex
-// is fetched by the shader (SV_VertexID, which excludes BaseVertexLocation / StartVertexLocation where Vulkan's
-// gl_VertexIndex includes them: the device adds them to XeSystem.vertex.x).
+// is fetched by the shader (SV_VertexID, which excludes BaseVertexLocation / StartVertexLocation where SPIR-V's
+// VertexIndex includes them: the device adds them to XeSystem.vertex.x).
 //
 // Stage interface: D3D12 links stages by signature register, so every VS / DS output and PS input is one fixed
 // struct (XeInterface, HLSL_INTERFACE, 32 registers): ABI locations 0-27 as float4 slots l0-l27 with their semantics
@@ -208,17 +208,17 @@ Entry_Overlay :: struct {
 // (the six user clip planes). Locations 28-31 (BLENDWEIGHT, BLENDINDICES, FOG, other) have no slot: no retail shader
 // uses them, and the translator refuses one that would. D3D12 has no point sprites: a point list draws through the
 // point GS helper (XeSystem.point.zw = the guest pixel -> NDC scale, 2 / the guest viewport size, which the D3D12
-// device fills), which expands XEPSIZE into a quad with XESPRITETEXCOORD; points are front-facing as in Vulkan.
+// device fills), which expands XEPSIZE into a quad with XESPRITETEXCOORD; points are front-facing as in the SPIR-V path.
 // Execution models: vertex vs_6_0, fragment ps_6_0, memexport-only vertex shaders cs_6_0 [numthreads(64, 1, 1)],
 // the tessellated water ds_6_0 (domain tri; helpers: tess VS vs_6_0, tess HS hs_6_0 fractional_even / triangle_cw).
 // Memexport UAVs u0-u3 are used by cs_6_0 modules and pixel shaders only: no vs_6_0 module declares one.
 //
 // For the D3D12 device (not checked by the pack build):
-//   tessellated draws: the DS adds XeSystem.vertex.x to SV_PrimitiveID (the patch index, as the Vulkan TES adds it to
+//   tessellated draws: the DS adds XeSystem.vertex.x to SV_PrimitiveID (the patch index, as the SPIR-V TES adds it to
 //     gl_PrimitiveID): it is the draw's patch offset there, never BaseVertexLocation;
-//   front face: vulkan_backend.cpp's negative-height viewport gives Vulkan D3D's framebuffer orientation, so
-//     FrontCounterClockwise = (front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE) keeps SV_IsFrontFace = gl_FrontFacing;
-//   sampler LOD bias: Vulkan's mipLodBias also biases explicit LODs (SampleLevel / OpImageSampleExplicitLod: vertex
+//   front face: the SPIR-V path draws in D3D's framebuffer orientation, so
+//     FrontCounterClockwise = (front_face == k_gpu_front_face_counter_clockwise) keeps SV_IsFrontFace = gl_FrontFacing;
+//   sampler LOD bias: the SPIR-V sampler's mipLodBias also biases explicit LODs (SampleLevel / OpImageSampleExplicitLod: vertex
 //     fetches, fetches without computed LOD); D3D12's MipLODBias on SampleLevel is unverified (Xenia's D3D12 backend
 //     sets MipLODBias = 0 and biases in the shader). If it differs, the fetch constant bias moves into the shader
 //     (from XeFetch, both backends, an ABI bump);
@@ -227,7 +227,7 @@ Entry_Overlay :: struct {
 //   fp32 denormals: shader model 6.0 leaves them to the driver (-denorm needs 6.2), as the SPIR-V does without
 //     float-controls execution modes.
 // HLSL min / max / clamp / saturate are IEEE minNum / maxNum (GLSL NMin / NMax / NClamp); where the SPIR-V uses
-// FMin / FMax / FClamp (NaN undefined), the DXIL result is one of the results Vulkan allows.
+// FMin / FMax / FClamp (NaN undefined), the DXIL result is one of the results SPIR-V allows.
 D3D12_ROOT_SIGNATURE ::
 	"RootFlags(0), " +
 	"CBV(b0, space = 0), CBV(b1, space = 0), CBV(b2, space = 0), CBV(b3, space = 0), CBV(b4, space = 0), CBV(b5, space = 0), " +

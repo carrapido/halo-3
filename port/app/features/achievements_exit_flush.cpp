@@ -7,7 +7,7 @@
 // achievements are granted as its closing scene starts (Sierra 117: 010_jungle_mission_won runs
 // game_award_level_complete_achievements, then the outro, game_won, the next mission's load and its opening
 // cinematic), so they stay in memory for minutes. On the console the title is not ended there; on a PC the player
-// closes the window, and the port ends the process from the present (vulkan_device.cpp, port_exit): those
+// closes the window, and the port ends the process from the present (gpu_device.cpp, port_exit): those
 // achievements were lost, while the profile's progress (written as soon as it changes) was kept.
 // port_exit_flush (port/sdk/runtime/port_runtime.h) calls this writer on every orderly way out (the window closed,
 // XLaunchNewImage, main returning); never on a fault. It writes what the write task would have written, the same way

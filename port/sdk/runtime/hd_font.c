@@ -1,6 +1,6 @@
 #include "hd_font.h"
 
-// The game can be launched directly, including from network shares on Windows.
+// The fonts are embedded: the game can be launched from any folder (or a read-only DMG) without them beside it.
 static const uint8_t conduit[] = {
 #embed "../../data/fonts/halo3.otf"
 };

@@ -2,51 +2,48 @@
 #define PORT_D3D_GPU_BACKEND_H
 
 /*
- * The GPU backend seam: the one interface between the PC renderer's Xenos GPU frontend (vulkan_device.cpp: the D3D
+ * The GPU backend seam: the one interface between the PC renderer's Xenos GPU frontend (gpu_device.cpp: the D3D
  * device's render targets, EDRAM aliasing, resolves, texture cache, constant blocks, vertex fetch, memexport, shader
  * pack lookup, presentation pacing; every Xenos semantic) and a host graphics API. The frontend includes this header
- * and nothing of an API: no Vulkan or Direct3D 12 types, enums or calls. A backend is a table of operations
+ * and nothing of an API: no Metal types, enums or calls. A backend is a table of operations
  * (s_gpu_backend_ops) and a description of what it can do (s_gpu_caps); gpu_backend.cpp picks one at start-up
  * (HALO3_RENDERER, halo3.ini [display] renderer: gpu_renderer_requested).
  *
- * Backends:
- *   vulkan_gpu.cpp    Vulkan 1.3 (Linux, Windows, Android): the operations over vulkan_backend.h
- *   metal_backend.mm  Metal 3 (macOS): Apple Silicon bring-up backend
+ * Backend:
+ *   metal_backend.mm  Metal 3 (macOS, Apple Silicon) with metal_resources.mm, metal_pipeline.mm,
+ *                     metal_commands.mm and metal_present.mm
  *
  * Model. The operations are those of a modern explicit API, in neutral terms: buffers, images and their views,
  * samplers, shader modules from the shader pack, pipelines (whole, or linked from library parts where the backend has
- * them), bind groups (Vulkan descriptor sets; D3D12 descriptor table allocations and root descriptors) of bind layouts
- * (descriptor set layouts; root signature ranges), a ring of frames recorded on one thread, dynamic rendering into
+ * them), bind groups (argument buffer encodings) of bind layouts, a ring of frames recorded on one thread, dynamic rendering into
  * images, the port's compute helper passes (edram_7e3, pwl_convert, depth_pack, display_gamma, resolve_scale,
  * resolve_downscale: helper_binding.hlsli) behind one operation each, occlusion queries and a swapchain.
  *
- * The translated Xenos shaders (shader pack version 3: SPIR-V, version 4: DXIL; port/shaders/xenos_spirv_abi.h) share
- * one binding contract on every backend, "register = binding, space = set":
+ * The translated Xenos shaders (shader pack version 3: SPIR-V translated to MSL; port/shaders/xenos_spirv_abi.h) share
+ * one binding contract, "register = binding, space = set":
  *   bind group 0  XE_BLOCK count dynamic uniform buffers (the six constant blocks, ring offsets per draw)
  *   bind group 1  128 sampled images + 192 samplers (the fetch constants' textures and sampler variants)
- *   and either device addresses in the blocks (caps.buffer_device_address: Vulkan) or the vertex-stream and memexport
- *   views of gpu_cmd_xenos_bind_memory (D3D12: t0-t15 / u0-u3 space2), whose offsets the blocks hold instead.
- * gpu_xenos_layout makes that layout (Vulkan: the two set layouts and their pipeline layout; D3D12: the pack's root
- * signature, s_shader_pack_file_header_v4.root_signature_module).
+ *   and either device addresses in the blocks (caps.buffer_device_address) or the vertex-stream and memexport
+ *   views of gpu_cmd_xenos_bind_memory (t0-t15 / u0-u3 space2), whose offsets the blocks hold instead.
+ * gpu_xenos_layout makes that layout (the two bind layouts and their pipeline layout).
  *
  * Capabilities a backend states (s_gpu_caps) and the frontend honours:
  *   buffer_device_address            vertex fetch and memexport by 64-bit device address, else by view + byte offset;
- *   vertex_id_excludes_base_vertex   SV_VertexID excludes BaseVertexLocation / StartVertexLocation (D3D12), so the
+ *   vertex_id_excludes_base_vertex   SV_VertexID excludes BaseVertexLocation / StartVertexLocation, so the
  *                                    frontend folds them into XeSystem.vertex.x (not for tessellated draws);
- *   point_sprites                    the rasterizer draws point sprites from PointSize (Vulkan); else point lists go
+ *   point_sprites                    the rasterizer draws point sprites from PointSize; else point lists go
  *                                    through the pack's point geometry shader with XeSystem.point.zw;
- *   triangle_fans                    the API draws triangle fans (Vulkan); else the frontend draws a fan as the list
- *                                    of its triangles (Direct3D 12 has no fans);
- *   pipeline_library                 graphics pipelines may be linked from parts (VK_EXT_graphics_pipeline_library);
- *   shader_module_format             the pack module format the backend takes (SPIR-V or DXIL; a pack of the other
- *                                    format is refused at start-up).
+ *   triangle_fans                    the API draws triangle fans; else the frontend draws a fan as the list
+ *                                    of its triangles (Metal has no fans);
+ *   pipeline_library                 graphics pipelines may be linked from library parts;
+ *   shader_module_format             the pack module format the backend takes (a pack of another format is refused
+ *                                    at start-up).
  *
  * Handles. Objects with state of their own on the frontend's side are opaque pointers (s_gpu_buffer, s_gpu_image,
  * s_gpu_render_target, s_gpu_pipeline): each backend allocates its own and casts. Plain API objects are 64-bit
- * handles (GPU_DEFINE_HANDLE, as Vulkan's non-dispatchable handles: typed pointers on 64-bit hosts, uint64_t on the
- * port's 32-bit targets), GPU_NULL_HANDLE when none.
+ * handles (GPU_DEFINE_HANDLE: typed pointers on 64-bit hosts), GPU_NULL_HANDLE when none.
  *
- * Host C++ only (halo3_gpu): not for the game's MS-ABI code, which talks to the frontend (vulkan_device.h). Threading:
+ * Host C++ only (halo3_gpu): not for the game's MS-ABI code, which talks to the frontend (gpu_device.h). Threading:
  * one thread records and submits; object creation that the pipeline prewarm runs on worker threads (pipeline and
  * library parts, compute pipeline handles, pack modules under the frontend's lock) is thread-safe. Lifetimes: objects
  * are destroyed at once (the caller makes sure the GPU is done with them) unless retired (destroyed once the frames
@@ -66,20 +63,20 @@ struct s_xenos_vertex_declaration;
 
 /* ---- handles ---- */
 
-#if defined(__LP64__) || defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
+#if defined(__LP64__) || defined(__aarch64__)
 #define GPU_DEFINE_HANDLE(name) typedef struct name##_T *name;
 #else
 #define GPU_DEFINE_HANDLE(name) typedef uint64_t name;
 #endif
 #define GPU_NULL_HANDLE 0
 
-GPU_DEFINE_HANDLE(gpu_view)            /* a view of an image shaders read (VkImageView; a D3D12 SRV) */
-GPU_DEFINE_HANDLE(gpu_sampler)         /* VkSampler; a D3D12 sampler descriptor */
-GPU_DEFINE_HANDLE(gpu_shader)          /* a shader module (a SPIR-V module; a DXIL container) */
-GPU_DEFINE_HANDLE(gpu_bind_layout)     /* VkDescriptorSetLayout; root signature ranges */
-GPU_DEFINE_HANDLE(gpu_pipeline_layout) /* VkPipelineLayout; a root signature */
-GPU_DEFINE_HANDLE(gpu_bind_group)      /* VkDescriptorSet; descriptor table allocations */
-GPU_DEFINE_HANDLE(gpu_pipeline_handle) /* a bare pipeline object or library part (VkPipeline; ID3D12PipelineState) */
+GPU_DEFINE_HANDLE(gpu_view)            /* a view of an image shaders read (MTLTexture view) */
+GPU_DEFINE_HANDLE(gpu_sampler)         /* MTLSamplerState */
+GPU_DEFINE_HANDLE(gpu_shader)          /* a shader module (a pack module resolved to an MTLFunction) */
+GPU_DEFINE_HANDLE(gpu_bind_layout)     /* the bindings of one bind group */
+GPU_DEFINE_HANDLE(gpu_pipeline_layout) /* the bind layouts of a pipeline */
+GPU_DEFINE_HANDLE(gpu_bind_group)      /* the resources of one bind group */
+GPU_DEFINE_HANDLE(gpu_pipeline_handle) /* a bare pipeline object or library part */
 
 typedef struct s_gpu_backend s_gpu_backend;
 typedef struct s_gpu_buffer s_gpu_buffer;
@@ -102,7 +99,7 @@ enum e_gpu_result {
     k_gpu_surface_lost = -5,
     k_gpu_unsupported = -6,     /* the backend, device or platform cannot do it */
 };
-/* "VK_SUCCESS"-style text for logs (the backend's own name for the result where it has one). */
+/* Short text for logs (the backend's own name for the result where it has one). */
 const char *gpu_result_string(gpu_result result);
 
 /* ---- formats ---- */
@@ -242,7 +239,7 @@ enum e_gpu_cull_mode {
 };
 
 /* Which winding faces the viewer, in D3D's framebuffer orientation (top-left origin, y down): every backend presents
- * the same orientation (Vulkan: a negative-height viewport), so the D3D winding holds as it is. */
+ * the same orientation, so the D3D winding holds as it is. */
 enum e_gpu_front_face {
     k_gpu_front_face_clockwise = 0,         /* D3D's default */
     k_gpu_front_face_counter_clockwise = 1,
@@ -256,8 +253,8 @@ enum e_gpu_index_type {
 /* Shader stages (bits). */
 enum e_gpu_stage {
     k_gpu_stage_vertex = 1u,
-    k_gpu_stage_tess_control = 2u,    /* Vulkan tessellation control; D3D12 hull shader */
-    k_gpu_stage_tess_eval = 4u,       /* Vulkan tessellation evaluation; D3D12 domain shader */
+    k_gpu_stage_tess_control = 2u,    /* tessellation control (hull) */
+    k_gpu_stage_tess_eval = 4u,       /* tessellation evaluation (domain) */
     k_gpu_stage_geometry = 8u,
     k_gpu_stage_fragment = 16u,
     k_gpu_stage_compute = 32u,
@@ -279,7 +276,6 @@ typedef void (*gpu_checkpoint_describe_function)(void *context, const void *mark
 
 enum e_gpu_backend_kind {
     k_gpu_backend_none = 0,
-    k_gpu_backend_vulkan = 1,
     k_gpu_backend_metal = 2,
 };
 
@@ -287,13 +283,8 @@ enum e_gpu_backend_kind {
  * are port_window_system()'s (port/sdk/runtime/port_window.h). */
 enum e_gpu_window_system {
     k_gpu_window_system_none = 0,     /* headless: offscreen rendering only */
-    k_gpu_window_system_win32 = 1,
-    k_gpu_window_system_xlib = 2,
-    k_gpu_window_system_xcb = 3,
     k_gpu_window_system_headless = 4, /* a swapchain with no window (testing) */
-    k_gpu_window_system_wayland = 5,
-    k_gpu_window_system_android = 6,
-    k_gpu_window_system_metal = 7,
+    k_gpu_window_system_metal = 7,    /* an AppKit window's CAMetalLayer */
 };
 
 struct s_gpu_backend_create_info {
@@ -317,8 +308,8 @@ struct s_gpu_backend_create_info {
 #define GPU_FRAMES_MAX 4u
 struct s_gpu_caps {
     uint32_t kind;                    /* e_gpu_backend_kind */
-    const char *name;                 /* the backend's log name: "vulkan", "metal" */
-    const char *api_name;             /* "Vulkan", "Metal" */
+    const char *name;                 /* the backend's log name: "metal" */
+    const char *api_name;             /* "Metal" */
     uint32_t api_major, api_minor;    /* the device's API version */
     char device_name[256];
     uint32_t shader_module_format;    /* SHADER_PACK_MODULE_FORMAT_SPIRV / _DXIL (port/shaders/shader_pack.h) */
@@ -344,7 +335,7 @@ struct s_gpu_caps {
     /* the universal Xenos layout's bind counts must fit (gpu_xenos_layout checks them too) */
     uint32_t max_stage_samplers, max_stage_sampled_images, max_stage_uniform_buffers, max_dynamic_uniform_buffers;
     uint32_t max_bind_groups;
-    uint32_t pipeline_cache_loaded;   /* compatible initial Vulkan cache accepted by the driver */
+    uint32_t pipeline_cache_loaded;   /* compatible initial pipeline cache accepted by the backend */
     uint8_t filter_to_half[k_gpu_format_count]; /* sampled formats that need float16 for linear filtering */
     uint32_t pwl_float16;             /* gamma targets use float16 when RGBA16 UNORM cannot be filtered */
     uint32_t vertex_snorm10_unpack;   /* 1 when 10/11-bit SNORM vertex attributes must unpack to R8G8B8A8_SNORM */
@@ -380,7 +371,7 @@ enum e_gpu_buffer_usage {
     k_gpu_buffer_transfer_src = 1u,
     k_gpu_buffer_transfer_dst = 2u,   /* added for k_gpu_memory_gpu */
     k_gpu_buffer_uniform = 4u,
-    k_gpu_buffer_storage = 8u,        /* storage buffers; raw views (D3D12); device addresses (Vulkan) */
+    k_gpu_buffer_storage = 8u,        /* storage buffers; raw views; device addresses */
     k_gpu_buffer_index = 16u,
     k_gpu_buffer_vertex = 32u,
 };
@@ -482,7 +473,7 @@ struct s_gpu_sampler_desc {
 
 enum e_gpu_binding_type {
     k_gpu_binding_uniform_buffer = 0,
-    k_gpu_binding_uniform_buffer_dynamic,  /* its offset given when the group is bound (D3D12: a root CBV) */
+    k_gpu_binding_uniform_buffer_dynamic,  /* its offset given when the group is bound */
     k_gpu_binding_storage_buffer,
     k_gpu_binding_sampled_image,
     k_gpu_binding_storage_image,
@@ -815,41 +806,30 @@ struct s_gpu_backend {
 /* ---- selection (gpu_backend.cpp) ---- */
 
 enum e_gpu_renderer {
-    k_gpu_renderer_auto = 0,   /* the platform's default: Vulkan (Linux, Windows, Android), Metal (macOS) */
-    k_gpu_renderer_vulkan = 1,
+    k_gpu_renderer_auto = 0,   /* the default: Metal */
     k_gpu_renderer_metal = 2,
 };
 
-/* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan, plus metal on macOS; port_config fills it from
+/* The renderer the launch asks for: HALO3_RENDERER (auto | metal; port_config fills it from
  * halo3.ini's [display] renderer when the launch did not set it), auto when unset. A value it cannot take is reported
  * and taken as auto. */
 uint32_t gpu_renderer_requested(void);
 /* Whether a renderer that cannot start may fall back to the other: HALO3_RENDERER_FALLBACK=0 says no (the renderer
  * then stays off with the reason logged, as when no backend can start); anything else, or unset, yes. */
 int gpu_renderer_fallback_allowed(void);
-/* The backends to try for a request, best first, in out_kinds (e_gpu_backend_kind; at most 2). A request for a backend
- * this build or platform does not have logs why and is replaced by the default unless fallback is off (then nothing).
+/* The backends to try for a request, best first, in out_kinds (e_gpu_backend_kind; at most 2; Metal is the only one).
  * Returns the count. */
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds);
-/* The pipeline cache data file of a backend kind ("pipeline_cache.bin" for Vulkan: its blob is the driver's). */
+/* The pipeline cache data file of a backend kind ("metal3-pipelines.bin" for Metal). */
 const char *gpu_backend_pipeline_cache_file(uint32_t kind);
-/* The log name of a backend kind ("vulkan", "metal"). */
+/* The log name of a backend kind ("metal"). */
 const char *gpu_backend_name(uint32_t kind);
 /* Makes a backend of `kind`. k_gpu_unsupported when this build or platform has none of that kind. */
 gpu_result gpu_backend_create(uint32_t kind, const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 
-/* The backends' own creators (gpu_backend.cpp's registry). */
-#ifdef __APPLE__
+/* The backend's own creator (gpu_backend.cpp's registry). */
 gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 int port_metal_smoke(const char *metallib, const char *pack);
-#endif
-
-gpu_result vulkan_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
-#ifdef HALO3_64BIT
-/* Fast path for a 4x EDRAM depth view. Returns 0 when the caller should use rectangle copies. */
-uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                             s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
-#endif
 
 #ifdef __cplusplus
 }
@@ -1128,7 +1108,7 @@ GPU_INLINE void gpu_cmd_bind_vertex_buffer(s_gpu_backend *gpu, uint32_t binding,
 GPU_INLINE void gpu_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t offset,
                                           uint32_t index_type)
 { gpu->ops->cmd_bind_index_buffer(gpu, buffer, offset, index_type); }
-/* Without caps.buffer_device_address (D3D12): the vertex-stream views t0-t15 space2 (streams[s]: the buffer behind
+/* Without caps.buffer_device_address: the vertex-stream views t0-t15 space2 (streams[s]: the buffer behind
  * xe_vertex_fetch.stream[s], whose address_lo is the byte offset of vertex 0 in it) and the memexport views u0-u3
  * space2 (exports[e]: the buffer of xe_system.memexport[e], z its byte offset) of the next draws or dispatch with this
  * pipeline; NULL entries are null views. Whole buffers, raw (byte-addressed). Never called with device addresses. */

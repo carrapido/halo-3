@@ -3,7 +3,7 @@
 
 /*
  * Byte order of vertex and index buffers, between the Xbox D3D/XGraphics layer (port/sdk/d3d/xgraphics.cpp,
- * null_device.cpp) and the PC renderer (port/sdk/d3d/vulkan_*).
+ * null_device.cpp) and the PC renderer (port/sdk/d3d/gpu_device.cpp).
  *
  * Buffers the game creates with D3DDevice_CreateVertexBuffer / CreateIndexBuffer and fills through Lock are written by
  * the CPU: host order. Headers the game builds itself with XGSetVertexBufferHeader / XGSetIndexBufferHeader point at

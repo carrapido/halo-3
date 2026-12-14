@@ -6,11 +6,8 @@
 // The encoding is DirectXTex's / xenia's (PreClampedFloat32To7e3): clamp to [0, 31.875]; below 0.25 the denormal
 // form; round to nearest even.
 //
-// Built into edram_7e3_spirv.h (do not edit that file by hand):
+// Built into halo3.metallib by port/tools/metal/shaders.py (SPIR-V, then MSL through SPIRV-Cross):
 //   dxc -spirv -T cs_6_0 -E main -fspv-target-env=vulkan1.3 -O3 port/sdk/d3d/edram_7e3.hlsl -Fo <out>.spv
-//   od -An -tx4 -v <out>.spv  (one 0x...u word per entry)
-// DXIL for Direct3D 12 (registers and root signature: helper_binding.hlsli), each build with its -D as above:
-//   dxc -T cs_6_0 -E main -HV 2021 -O3 -WX port/sdk/d3d/edram_7e3.hlsl -Fo <out>.dxil
 
 #include "helper_binding.hlsli"
 
