@@ -140,6 +140,12 @@ static bool fullscreen_entered; // the window has been fullscreen once (main thr
     default: break;
     }
     port_window_input_unlock();
+    // The game owns the keyboard: keys without Command go only to it. Passed on, AppKit turns Esc into
+    // cancelOperation: (which leaves fullscreen) and beeps for every other key nothing handles. Command shortcuts
+    // (Cmd-Q, Cmd-Ctrl-F, Cmd-H) still reach AppKit; NSApp matches key equivalents before this method runs.
+    if ((e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp) &&
+        !(e.modifierFlags & NSEventModifierFlagCommand))
+        return;
     [super sendEvent:e];
 }
 @end
