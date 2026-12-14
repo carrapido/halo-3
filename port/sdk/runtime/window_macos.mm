@@ -1,6 +1,8 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <CoreVideo/CoreVideo.h>
 #include <pthread.h>
+#include <time.h>
 #include "../d3d/gpu_backend.h"
 extern "C" {
 #include "port_window.h"
@@ -58,6 +60,7 @@ static unsigned long revision;
 static bool focused = true;
 static bool closed;
 static bool modifiers[128];
+static bool fullscreen_entered; // the window has been fullscreen once (main thread)
 
 @implementation H3Window
 - (void)windowDidResize:(NSNotification *)note
@@ -72,7 +75,28 @@ static bool modifiers[128];
     pthread_mutex_unlock(&geometry_mutex);
 }
 - (void)windowDidChangeBackingProperties:(NSNotification *)note { [self windowDidResize:note]; }
-- (void)windowDidBecomeKey:(NSNotification *)note { __atomic_store_n(&focused, true, __ATOMIC_RELEASE); }
+- (void)windowDidBecomeKey:(NSNotification *)note
+{
+    __atomic_store_n(&focused, true, __ATOMIC_RELEASE);
+    // A launch in the background (from a terminal or a script, the display asleep) may not enter fullscreen at open:
+    // the first time the window becomes key, a second later (an accepted request at open has begun by then), enter
+    // it if it never did.
+    if (fullscreen_entered || port_config_window_mode() != PORT_WINDOW_MODE_FULLSCREEN)
+        return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (fullscreen_entered || window != self || !self.keyWindow || (self.styleMask & NSWindowStyleMaskFullScreen))
+            return;
+        fullscreen_entered = true;
+        port_write_error("port: window: entering fullscreen now that the window is key\n");
+        [self toggleFullScreen:nil];
+    });
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)note { fullscreen_entered = true; }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w
+{
+    fullscreen_entered = false; // asked again the next time the window becomes key
+    port_write_error("port: window: fullscreen request failed\n");
+}
 - (void)windowWillClose:(NSNotification *)note { __atomic_store_n(&closed, true, __ATOMIC_RELEASE); }
 - (void)windowDidResignKey:(NSNotification *)note
 {
@@ -120,6 +144,139 @@ static bool modifiers[128];
 }
 @end
 
+// ---- the display's refresh clock (S10) ----
+// A CVDisplayLink on the window's display (the main display before a window opens) counts the panel's refreshes; the
+// D3D device's vertical blank thread (port/sdk/d3d/null_device.cpp) waits on it, so the game's frame clock, Metal's
+// presents and the panel share one clock instead of a software timer that drifts against the panel. The link runs on
+// its own CoreVideo thread; it is started on first use and never stopped. CVDisplayLink is deprecated from macOS 15
+// (CADisplayLink / CAMetalDisplayLink replace it there, but the former needs a run loop and the latter owns the
+// layer's drawables, which the Metal backend acquires itself); it still runs on every macOS this port supports.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static pthread_mutex_t refresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t refresh_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t refresh_once = PTHREAD_ONCE_INIT;
+static unsigned long long refresh_count;
+static CVDisplayLinkRef refresh_link;
+static unsigned refresh_hz; // the nominal refresh rate, 0: no display link
+
+static CVReturn refresh_tick(CVDisplayLinkRef, const CVTimeStamp *, const CVTimeStamp *, CVOptionFlags, CVOptionFlags *,
+                             void *)
+{
+    pthread_mutex_lock(&refresh_mutex);
+    ++refresh_count;
+    pthread_cond_broadcast(&refresh_cond);
+    pthread_mutex_unlock(&refresh_mutex);
+    return kCVReturnSuccess;
+}
+
+static unsigned refresh_hz_of(CVDisplayLinkRef link, CGDirectDisplayID display)
+{
+    const CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
+    if (!(period.flags & kCVTimeIsIndefinite) && period.timeValue > 0 && period.timeScale > 0)
+        return (unsigned)((double)period.timeScale / (double)period.timeValue + 0.5);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    unsigned hz = 0;
+    if (mode) {
+        hz = (unsigned)(CGDisplayModeGetRefreshRate(mode) + .5);
+        CGDisplayModeRelease(mode);
+    }
+    return hz != 0 ? hz : 60u; // built-in panels report 0: the MacBook Air's is 60 Hz
+}
+
+static void refresh_start(void)
+{
+    const CGDirectDisplayID display = CGMainDisplayID();
+    CVDisplayLinkRef link = nullptr;
+    if (CVDisplayLinkCreateWithCGDisplay(display, &link) != kCVReturnSuccess || !link) {
+        port_write_error("port: display clock: no display link; the vertical blank keeps its software clock\n");
+        return;
+    }
+    CVDisplayLinkSetOutputCallback(link, refresh_tick, nullptr);
+    if (CVDisplayLinkStart(link) != kCVReturnSuccess) {
+        CVDisplayLinkRelease(link);
+        port_write_error("port: display clock: the display link did not start; the vertical blank keeps its software clock\n");
+        return;
+    }
+    const unsigned hz = refresh_hz_of(link, display);
+    pthread_mutex_lock(&refresh_mutex);
+    refresh_link = link;
+    refresh_hz = hz;
+    pthread_mutex_unlock(&refresh_mutex);
+    char line[96];
+    snprintf(line, sizeof(line), "port: display clock: display link on display %u, %u Hz\n", (unsigned)display, hz);
+    port_write_error(line);
+}
+
+// The window moved to another display: follow its refresh.
+static void refresh_follow(CGDirectDisplayID display)
+{
+    pthread_mutex_lock(&refresh_mutex);
+    CVDisplayLinkRef link = refresh_link;
+    pthread_mutex_unlock(&refresh_mutex);
+    if (!link || display == 0 || CVDisplayLinkGetCurrentCGDisplay(link) == display)
+        return;
+    if (CVDisplayLinkSetCurrentCGDisplay(link, display) != kCVReturnSuccess)
+        return;
+    const unsigned hz = refresh_hz_of(link, display);
+    pthread_mutex_lock(&refresh_mutex);
+    refresh_hz = hz;
+    pthread_mutex_unlock(&refresh_mutex);
+    char line[96];
+    snprintf(line, sizeof(line), "port: display clock: now display %u, %u Hz\n", (unsigned)display, hz);
+    port_write_error(line);
+}
+#pragma clang diagnostic pop
+
+// The nominal refresh rate of the display the clock follows; 0 when there is no display link (HALO3_DISPLAY_CLOCK=0
+// asks for none). Starts the link on first call. Any thread.
+extern "C" unsigned int PORT_MS_ABI port_display_refresh_hz(void)
+{
+    static int off = -1;
+    if (off < 0) {
+        const char *text = getenv("HALO3_DISPLAY_CLOCK");
+        off = text != nullptr && text[0] == '0' && text[1] == 0 ? 1 : 0;
+    }
+    if (off)
+        return 0;
+    pthread_once(&refresh_once, refresh_start);
+    pthread_mutex_lock(&refresh_mutex);
+    const unsigned hz = refresh_hz;
+    pthread_mutex_unlock(&refresh_mutex);
+    return hz;
+}
+
+// Waits for the refresh `refreshes` after *seen (the refresh count the caller last returned on) and stores the count
+// it returns on. Already past it (the caller was late): returns at once on the latest refresh, so missed refreshes
+// never come as a burst and the next wait stays on the display's grid. 1 on a refresh; 0 when none came within
+// timeout_ms (the display slept, the link stopped) or there is no link: *seen is then the latest count.
+extern "C" int PORT_MS_ABI port_display_refresh_wait(unsigned long long *seen, unsigned int refreshes,
+                                                     unsigned int timeout_ms)
+{
+    if (port_display_refresh_hz() == 0)
+        return 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000u;
+    deadline.tv_nsec += (long)(timeout_ms % 1000u) * 1000000l;
+    if (deadline.tv_nsec >= 1000000000l) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000l;
+    }
+    pthread_mutex_lock(&refresh_mutex);
+    const unsigned long long target = *seen + (refreshes != 0 ? refreshes : 1u);
+    int ticked = 1;
+    while (refresh_count < target) {
+        if (pthread_cond_timedwait(&refresh_cond, &refresh_mutex, &deadline) != 0 && refresh_count < target) {
+            ticked = 0;
+            break;
+        }
+    }
+    *seen = refresh_count;
+    pthread_mutex_unlock(&refresh_mutex);
+    return ticked;
+}
+
 int port_window_open(const char *title, unsigned width, unsigned height)
 {
     __block int ok = 0;
@@ -156,6 +313,13 @@ void port_window_extent(unsigned *w, unsigned *h, unsigned long *rev)
     if (rev) *rev = revision;
     pthread_mutex_unlock(&geometry_mutex);
 }
+@implementation H3Window (DisplayClock)
+- (void)windowDidChangeScreen:(NSNotification *)note
+{
+    NSNumber *number = self.screen.deviceDescription[@"NSScreenNumber"];
+    if (number) refresh_follow((CGDirectDisplayID)number.unsignedIntValue);
+}
+@end
 int port_window_system(void) { return PORT_WINDOW_SYSTEM_METAL; }
 void *port_window_native_display(void) { return NULL; }
 uintptr_t port_window_native_window(void)

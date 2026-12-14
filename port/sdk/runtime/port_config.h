@@ -39,7 +39,7 @@ enum port_setting {
     PORT_SETTING_ASPECT_RATIO,  // [display] aspect_ratio   HALO3_ASPECT_RATIO   auto | 16:9 | 16:10 | 21:9          (live)
     PORT_SETTING_RESOLUTION,    // [display] resolution     HALO3_RESOLUTION     native | WxH (1920x1080, 3440x1440, ...)
     PORT_SETTING_RES_SCALE,     // [display] res_scale      HALO3_RES_SCALE      1 | 2 | 3
-    PORT_SETTING_FPS_CAP,       // [display] fps_cap        HALO3_FPS            0 (uncapped) | 30..1000          (live)
+    PORT_SETTING_FPS_CAP,       // [display] fps_cap        HALO3_FPS            0 (unlocked, default) | 30..1000 (live)
     PORT_SETTING_VSYNC,         // [display] vsync          HALO3_VSYNC          auto | 1 | 0                     (live)
     PORT_SETTING_RENDERER,      // [display] renderer       HALO3_RENDERER       auto | metal
     PORT_SETTING_HD_TEXT,       // [display] hd_text        HALO3_HD_TEXT        0 | 1                            (live)
@@ -127,8 +127,8 @@ PORT_MS_ABI int port_config_resolution(unsigned int *width, unsigned int *height
 unsigned long port_config_revision(void);
 // The live settings as they are now.
 int port_config_window_mode(void);  // port_window_mode
-unsigned long port_config_fps_cap(void); // 0 uncapped, 30..1000
-int port_config_vsync(void);        // -1 auto (on at 30 FPS, off above), 0 off, 1 on
+unsigned long port_config_fps_cap(void); // 0 unlocked (the default; the display paces it), 30 (locked, 2 refreshes of 60 Hz)..1000
+int port_config_vsync(void);        // 1 on (also auto while fps_cap is 0), 0 off, -1 auto at a cap (renderer: on at 30, off above)
 PORT_MS_ABI int port_config_hd_text(void);     // 0 original fonts, 1 HD fonts
 PORT_MS_ABI float port_config_draw_distance(void); // 1 original, 2 high, 4 ultra
 PORT_MS_ABI unsigned int port_config_anisotropy(void); // 0 original, 4, 8, 16

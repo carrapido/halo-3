@@ -8,8 +8,8 @@ No proprietary game assets or Microsoft XDK files are included. Supply your own 
 
 - **Platform:** macOS 13+ on Apple Silicon (arm64), delivered as `Halo 3.app` inside a `.dmg`.
 - **Graphics:** Native Metal renderer (no Vulkan, no MoltenVK). Xenos shader microcode from your retail disc is translated ahead of time (`port/tools/xenos_spirv`, SPIR-V ABI 5) and compiled to Metal at first-run setup.
-- **Performance goal:** sustained 60 fps at native resolution on a MacBook Air M1 (2560x1600). This is a target under active work, not yet achieved.
-- **High frame rate:** 30, 60, 120, 144, 240 FPS, or uncapped rendering with bit-exact 30 Hz simulation and 240 Hz Saved Film determinism.
+- **Performance goal:** a perfectly paced 30 fps lock at native resolution on a MacBook Air M1 (2560x1600), with GPU headroom in menus and gameplay. This is a target under active work, not yet achieved in gameplay.
+- **Frame rate:** unlocked by default (the display paces it, up to its refresh rate; variable-refresh displays included), or a cap of 30 (locked to every 2nd refresh of a 60 Hz display, the console's cadence), 60, 120, 144, 240, always with bit-exact 30 Hz simulation and 240 Hz Saved Film determinism.
 - **Controls and split-screen:** Raw mouse input, MCC Modern and Classic presets, full keyboard/mouse rebinding across gameplay, vehicles, Forge, Theater, and menus, plus 1-4 player local split-screen and controllers.
 - **Multiplayer and media:** System Link over UDP, SlopBox Live, voice chat, Theater films/clips/screenshots, Bink video, and XMA2 audio.
 
@@ -21,6 +21,8 @@ Open `Halo3-macOS-arm64.dmg` and drag **Halo 3.app** to Applications (macOS 13+,
 
 Settings save automatically to `halo3.ini` under `~/Library/Application Support/Halo3/`. Open **Start Menu > Settings** in-game with `F1` in menus, `Esc` in play, or `Home` / `` ` `` for the Guide.
 
+Frame rate (`[display] fps_cap` in `halo3.ini`, **Start Menu > Settings > FPS Cap**, `HALO3_FPS`, `--fps`): the default `0` leaves it unlocked, with vsync `auto` on, so frames come as fast as the GPU and the display allow. `30` locks it: the game's frame clock follows the display's refresh (a display link) and every frame is shown for exactly two refreshes of a 60 Hz panel (33.3 ms), with no judder as long as the GPU keeps each frame under 33.3 ms. A cap that divides the refresh (60 on 60 Hz, 60 or 120 on 120 Hz) is paced the same way. `HALO3_DISPLAY_CLOCK=0` goes back to the software frame clock.
+
 Common CLI flags (pass `--help` for all options):
 
 | Flag | Description |
@@ -29,7 +31,7 @@ Common CLI flags (pass `--help` for all options):
 | `--data PATH` | Saves, profiles, `dlc/`, and caches |
 | `--res WxH` | Render resolution |
 | `--window-mode MODE` | `windowed`, `borderless`, or `fullscreen` |
-| `--fps N` | Frame rate cap |
+| `--fps N` | Frame rate cap: `0` unlocked (default), `30` locked, `60`, `120`, ... |
 | `--players 1..4` / `--coop-4p` | Local split-screen and 4-player Campaign co-op |
 | `--live URL` / `--lan` | Online server URL or System Link LAN |
 
