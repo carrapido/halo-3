@@ -4216,6 +4216,20 @@ void WINAPI D3DDevice_UnsetAll(D3DDevice *pDevice)
 // ---- predicated tiling ----
 
 #ifdef HALO3_64BIT
+// Whether the UI shell keeps the console's forced tiling configuration 2 (rasterizer_xenon_main.cpp,
+// update_tiling_configuration: 4 tiles of 1152x160, whose 4x multisampling only fits the 360's 10 MB EDRAM). The host
+// keeps one sample per pixel and has no EDRAM limit, so by default the shell takes the gameplay configuration (one
+// full-frame tile, the direct_single_tile path below) instead of replaying the bracket once per tile.
+// HALO3_UI_SHELL_TILES=4 restores the console's 4 tiles (A/B comparisons).
+int port_d3d_ui_shell_tiled()
+{
+    static const bool tiled = [] {
+        const char *v = getenv("HALO3_UI_SHELL_TILES");
+        return v && v[0] == '4' && v[1] == '\0';
+    }();
+    return tiled;
+}
+
 int port_d3d_tag_shell_bracket()
 {
     static const bool enabled = [] {

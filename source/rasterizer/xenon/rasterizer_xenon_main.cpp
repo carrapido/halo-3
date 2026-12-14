@@ -1030,6 +1030,10 @@ extern "C"
     unsigned char g_rasterizer_in_ui_shell;
 }
 
+#ifdef HALO3_64BIT
+extern "C" int port_d3d_ui_shell_tiled();
+#endif
+
 void c_rasterizer::update_tiling_configuration()
 {
     bool configuration_changed = g_rasterizer_current_buffer_2_frames != g_rasterizer_requested_buffer_2_frames;
@@ -1040,7 +1044,12 @@ void c_rasterizer::update_tiling_configuration()
         configuration_changed = true;
     }
     long configuration = c_rasterizer::g_tiling_configuration_debug;
+#ifdef HALO3_64BIT
+    // PC: no 10 MB EDRAM, so the UI shell renders as one full-frame tile like gameplay (port_d3d_ui_shell_tiled)
+    if (g_rasterizer_in_ui_shell && port_d3d_ui_shell_tiled())
+#else
     if (g_rasterizer_in_ui_shell)
+#endif
         configuration = 2;
     if (c_rasterizer::g_tiling_configuration != configuration)
     {
