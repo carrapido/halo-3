@@ -8,7 +8,7 @@
 //   <data>/default.pe                     xex2pe <disc>/default.xex
 //   <data>/shaders/halo3_shaders.pack     shaderpack --xenos --xenos-abi 5 --all
 //   <data>/shaders/halo3_xenos.msl.pack   H3MS archive: MSL per Xenos module (bundled spirv-cross; see below)
-//   <data>/shaders/msl-cache/msl2/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py
+//   <data>/shaders/msl-cache/msl3/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py
 //   <data>/setup.ready                    "1\n<disc path>\n" (first line is SETUP_VERSION)
 //   <data>/launcher.plist                 { DiscPath, Source, SetupVersion }
 //   <data>/setup.log                      tool output
@@ -311,7 +311,9 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 //       uint32_t source_pack_crc;       // H3SP header word 21 (table CRC) of the pack it was built from
 //       uint32_t entry_table_crc;       // zlib crc32 of the entry table
 //       uint32_t msl_version;           // 30000 (spirv-cross --msl-version)
-//       uint32_t reserved[3];           // 0
+//       uint32_t content_revision;      // kMslArchiveRevision (3: tessellation evaluation modules included;
+//                                       // 0 in older archives, which the launcher re-translates before launching)
+//       uint32_t reserved[2];           // 0
 //   };
 //   struct h3_msl_archive_entry {       // 32 bytes, sorted by ascending hash (binary search)
 //       uint64_t hash;                  // (hash_hi << 32) | hash_lo of the H3SP module record
@@ -319,14 +321,16 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 //       uint32_t compressed_size;       // zlib stream (with zlib header, as compress2)
 //       uint32_t size;                  // UTF-8 MSL text size
 //       uint32_t crc;                   // zlib crc32 of the MSL text
-//       uint32_t stage;                 // SPIR-V execution model: 0 vertex, 4 fragment, 5 kernel
+//       uint32_t stage;                 // SPIR-V execution model: 0 vertex, 2 tessellation evaluation
+//                                       // (a post-tessellation vertex function), 4 fragment, 5 kernel
 //       uint32_t reserved;              // 0
 //   };
-// Each text defines exactly one entry function named h3_module_<016llx hash>. Geometry, tessellation
-// control and tessellation evaluation modules are absent (no Metal stage); modules spirv-cross could not
-// translate are absent and listed in <archive>.failures.txt.
+// Each text defines exactly one entry function named h3_module_<016llx hash>. Geometry and tessellation
+// control modules are absent (no Metal stage; the game's factor kernel does the tessellation helpers' work);
+// modules spirv-cross could not translate are absent and listed in <archive>.failures.txt.
 
-static NSString *const kMslCacheTag = @"msl2";   // shaders.py CACHE_TAG (bump when flags or post-processing change)
+static NSString *const kMslCacheTag = @"msl3";   // shaders.py CACHE_TAG (bump when flags or post-processing change)
+static const uint32_t kMslArchiveRevision = 3;   // shaders.py MSL_CONTENT_REVISION (header content_revision)
 // Keep identical to SPIRV_CROSS_FLAGS in port/tools/metal/shaders.py.
 static NSArray<NSString *> *SpirvCrossFlags(void) {
     return @[ @"--msl", @"--msl-version", @"30000", @"--msl-argument-buffers", @"--msl-argument-buffer-tier", @"1",
@@ -420,11 +424,11 @@ static NSArray<MslModule *> *ReadXenosPack(NSString *path, uint32_t *packCrc, NS
         uint32_t model = 0;
         NSString *entry = nil;
         if (!SpirvEntryPoint(spv, &model, &entry)) return *why = [NSString stringWithFormat:@"Module %u has no entry point.", i], nil;
-        if (model == 1 || model == 2 || model == 3) {   // tessellation control/evaluation, geometry: no Metal stage
+        if (model == 1 || model == 3) {   // tessellation control, geometry: no Metal stage
             ++*skipped;
             continue;
         }
-        if (model != 0 && model != 4 && model != 5)
+        if (model != 0 && model != 2 && model != 4 && model != 5)
             return *why = [NSString stringWithFormat:@"Module %u has unsupported execution model %u.", i, model], nil;
         uint64_t key = ((uint64_t)r[5] << 32) | r[4];
         if ([seen containsObject:@(key)]) continue;
@@ -437,7 +441,9 @@ static NSArray<MslModule *> *ReadXenosPack(NSString *path, uint32_t *packCrc, NS
     return mods;
 }
 
-static const char *SpirvStageName(uint32_t model) { return model == 0 ? "vert" : model == 4 ? "frag" : "comp"; }
+static const char *SpirvStageName(uint32_t model) {
+    return model == 0 ? "vert" : model == 2 ? "tese" : model == 4 ? "frag" : "comp";
+}
 
 // Text fix-ups of spirv-cross output; keep identical to postprocess() in port/tools/metal/shaders.py (the archives
 // both write must match byte for byte). SPIRV-Cross emits its NoContraction helpers (spvFMul/spvFAdd/spvFSub, ...)
@@ -527,7 +533,7 @@ static BOOL WriteMslArchive(NSString *path, NSArray<MslModule *> *mods, NSString
     PutU32(file, 64), PutU32(file, 32), PutU32(file, blobOffset), PutU32(file, (uint32_t)kXenosAbi.intValue);
     PutU64(file, (uint64_t)blobOffset + blob.length);
     PutU32(file, packCrc), PutU32(file, Crc(entries.bytes, entries.length)), PutU32(file, 30000);
-    PutU32(file, 0), PutU32(file, 0), PutU32(file, 0);
+    PutU32(file, kMslArchiveRevision), PutU32(file, 0), PutU32(file, 0);
     [file appendData:entries];
     [file appendData:blob];
     NSString *tmp = [path stringByAppendingString:@".tmp"];
@@ -605,7 +611,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
     [[NSString stringWithFormat:@"# %lu failures of %lu unique modules\n%@", (unsigned long)failed, (unsigned long)total, report]
         writeToFile:reportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     NSString *summary = [NSString stringWithFormat:@"Metal shaders: %lu modules, %lu translated, %lu failed, %lu skipped "
-                                                   @"(geometry/tessellation), %.1fs\n",
+                                                   @"(geometry/tessellation control), %.1fs\n",
                                                    (unsigned long)total, (unsigned long)ok.count, (unsigned long)failed,
                                                    (unsigned long)skipped, -[start timeIntervalSinceNow]];
     LogText(summary);
@@ -622,6 +628,29 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
         return NO;
     }
     return YES;
+}
+
+// The MSL archive's content_revision (0: an archive written before the field existed, or none).
+static uint32_t MslArchiveRevision(void) {
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:MslArchivePath()];
+    NSData *head = [file readDataOfLength:64];
+    [file closeFile];
+    uint32_t magic = 0, revision = 0;
+    if (head.length < 64) return 0;
+    memcpy(&magic, head.bytes, 4);
+    memcpy(&revision, (const uint8_t *)head.bytes + 52, 4);
+    return magic == 0x534D3348 ? revision : 0;
+}
+
+// An archive from an older setup lacks modules the game now draws (revision 3: the water's tessellation evaluation
+// shaders): it is translated again from the installed SPIR-V pack before launching (seconds, no disc access). On
+// failure the old archive stays and the game runs without those modules.
+static void RefreshMslArchive(void) {
+    if (MslArchiveRevision() >= kMslArchiveRevision || FileSize(PackPath()) == 0) return;
+    NSError *error = nil;
+    if (!runMetalShaderStep(nil, nil, PackPath(), nil, NO, &error))
+        fprintf(stderr, "Halo3Launcher: could not update the Metal shaders: %s\n",
+                error.localizedRecoverySuggestion.UTF8String ?: error.localizedDescription.UTF8String ?: "?");
 }
 
 // Returns the disc path recorded in setup.ready, or nil with *error set.
@@ -1088,6 +1117,7 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
     NSString *disc = ReadyDiscPath();
     if (!disc) return;
     [self.window orderOut:nil];
+    RefreshMslArchive();
     NSString *failure = ExecGame(PrepareLaunch(disc, self.gameArgs));
     [self.window makeKeyAndOrderFront:nil];
     [self showError:SetupError(@"Could Not Start Halo 3", failure)];
