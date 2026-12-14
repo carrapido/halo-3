@@ -105,8 +105,7 @@ static int host_audio_allowed(void)
     const char *backend = xhv_host_getenv("HALO3_AUDIO_BACKEND");
     if (backend == 0 || *backend == 0)
         return 1;
-    return text_equals(backend, "pulse") || text_equals(backend, "alsa") || text_equals(backend, "pipe") ||
-           text_equals(backend, "wasapi") || text_equals(backend, "winmm") || text_equals(backend, "auto");
+    return text_equals(backend, "coreaudio") || text_equals(backend, "auto");
 }
 
 // ---- the test voice: a glottal pulse train through three formant resonators, syllables and pauses ------------------
