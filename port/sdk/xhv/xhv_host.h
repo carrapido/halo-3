@@ -36,7 +36,7 @@ unsigned xhv_host_mic_device(char *out, unsigned capacity);
 unsigned xhv_host_capture_devices(xhv_capture_device *out, unsigned capacity);
 
 // Opens the requested microphone (`device_id` NULL, "" or "default" = system default), 16 kHz mono 16-bit.
-// Returns 1 and the backend's name ("pulse", "alsa", "winmm") when it opened; 0 when none opened (logged).
+// Returns 1 and the backend's name ("coreaudio") when it opened; 0 when none opened (logged).
 int xhv_host_capture_open(const char *device_id, const char **backend);
 // Blocks until `samples` samples were read (the device paces the capture thread), or about 100 ms passed with none
 // (returns 0: the caller checks whether to stop and calls again). Returns -1 when the device failed.
