@@ -3448,22 +3448,15 @@ s_target_entry *target_for(const s_port_gpu_surface *surface)
     desc.array_layers = 1;
     // a depth surface is also a copy destination: what its logical target holds is copied in (logical_sync_owner:
     // a depth restore or a multisampled view over a single-sampled depth surface)
+    // No storage usage: a 2_10_10_10 surface reading a 7e3 logical target (gpu_cmd_reinterpret_7e3) or an 8_8_8_8
+    // surface reading one of the other color space (gpu_cmd_convert_pwl) gets it on that first write
+    // (image_promote_storage, logical_sync_owner), so every other target stays losslessly compressible.
     desc.usage = surface->depth ? (uint32_t)(k_gpu_image_depth_stencil_attachment | k_gpu_image_transfer_src |
                                              k_gpu_image_transfer_dst)
                                 : (uint32_t)(k_gpu_image_color_attachment | k_gpu_image_transfer_src |
                                              k_gpu_image_transfer_dst | k_gpu_image_sampled);
-    if (host_format == k_gpu_format_a2b10g10r10_unorm) {
-        // a 2_10_10_10 surface may read a 7e3 logical target (logical_sync)
-        if (g_storage_a2b10g10r10 < 0)
-            g_storage_a2b10g10r10 = gpu_format_storage(g_gpu, k_gpu_format_a2b10g10r10_unorm) ? 1 : 0;
-        if (g_storage_a2b10g10r10 > 0)
-            desc.usage |= k_gpu_image_storage;
-    }
-    if (!surface->depth && texel_layout(surface->d3d_format) == k_xenos_format_8_8_8_8 &&
-        gpu_format_storage(g_gpu, host_format)) {
-        // an 8_8_8_8 surface may read a shared logical target of the other color space (logical_sync, gpu_cmd_convert_pwl)
-        desc.usage |= k_gpu_image_storage;
-    }
+    if (host_format == k_gpu_format_a2b10g10r10_unorm && g_storage_a2b10g10r10 < 0)
+        g_storage_a2b10g10r10 = gpu_format_storage(g_gpu, k_gpu_format_a2b10g10r10_unorm) ? 1 : 0;
     entry->host_width = desc.width;
     entry->host_height = desc.height;
     entry->image = gpu_image_create(g_gpu, &desc);
@@ -3763,6 +3756,35 @@ void materialize_pending_7e3_for_owner(const s_target_entry *owner)
         materialize_pending_7e3(pending);
 }
 
+// Storage usage (MTLTextureUsageShaderWrite) keeps Apple GPUs from compressing an image losslessly, so render targets
+// and resolve textures are made without it. The first compute helper that writes one (gpu_cmd_reinterpret_7e3,
+// gpu_cmd_convert_pwl, gpu_cmd_scale_image_rect) recreates it with storage, contents copied, and it keeps storage from
+// then on. The old image is retired (frames in flight may still use it); the caller's entry takes the new one. False
+// (and *image unchanged) when the image is not a plain 2D color image or its format has no storage support.
+bool image_promote_storage(s_gpu_image **image)
+{
+    if (*image == 0)
+        return false;
+    s_gpu_image_desc desc = {};
+    gpu_image_get_desc(g_gpu, *image, &desc);
+    if ((desc.usage & k_gpu_image_storage) != 0)
+        return true;
+    if (desc.view_type != k_gpu_view_2d || desc.mip_levels != 1 || desc.array_layers != 1 ||
+        (desc.usage & k_gpu_image_transfer_src) == 0 ||
+        (desc.usage & (k_gpu_image_depth_stencil_attachment)) != 0 || !gpu_format_storage(g_gpu, desc.format))
+        return false;
+    desc.usage |= k_gpu_image_storage | k_gpu_image_transfer_dst;
+    s_gpu_image *promoted = gpu_image_create(g_gpu, &desc);
+    if (promoted == 0)
+        return false;
+    end_pass();
+    gpu_cmd_copy_image(g_gpu, *image, 0, 0, desc.width, desc.height, promoted, 0, 0, 0, 0, desc.width, desc.height);
+    gpu_image_retire(g_gpu, *image);
+    *image = promoted;
+    pass_format_changed();
+    return true;
+}
+
 void logical_sync(s_target_entry *entry)
 {
     logical_sync_owner(entry);
@@ -3851,7 +3873,11 @@ void logical_sync_owner(s_target_entry *entry)
             unlink_color_snapshot(entry);
         else
             restore_color_snapshot(entry);
-        xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, from, entry->image);
+        if (image_promote_storage(&entry->image))
+            xe_layout_call(gpu_cmd_reinterpret_7e3, g_gpu, from, entry->image);
+        else
+            report(entry->host_format ^ 0x73746f72u, "a 2_10_10_10 view of a 7e3 logical target the device cannot "
+                                                     "make writable (not carried)");
     } else if (!owner->depth && !entry->depth && texel_layout(owner->d3d_format) == k_xenos_format_8_8_8_8 &&
                texel_layout(entry->d3d_format) == k_xenos_format_8_8_8_8 &&
                format_is_gamma(owner->d3d_format) != format_is_gamma(entry->d3d_format)) {
@@ -3860,7 +3886,8 @@ void logical_sync_owner(s_target_entry *entry)
             unlink_color_snapshot(entry);
         else
             restore_color_snapshot(entry);
-        if (!xe_layout_call(gpu_cmd_convert_pwl, g_gpu, from, entry->image, format_is_gamma(owner->d3d_format) ? 1u : 0u))
+        if (!image_promote_storage(&entry->image) ||
+            !xe_layout_call(gpu_cmd_convert_pwl, g_gpu, from, entry->image, format_is_gamma(owner->d3d_format) ? 1u : 0u))
             report(owner->host_format * 0x10001u ^ entry->host_format ^ 0x70776cu,
                    "a logical target view between gamma and linear 8_8_8_8 the device cannot convert (not carried)");
     } else if (!owner->depth && !entry->depth && owner_bytes == entry_bytes && owner_bytes != 0) {
@@ -10682,6 +10709,35 @@ static void record_readback(s_texture_entry *entry, uint32_t level, uint32_t lay
     entry->readback_h = h;
 }
 
+// The resolve texture formats the direct compute resolves below write (reinterpret_7e3, convert_pwl, scale_image_rect).
+static bool resolve_storage_format(uint32_t format)
+{
+    return format == k_gpu_format_r16g16b16a16_sfloat || format == k_gpu_format_r16g16_sfloat ||
+           format == k_gpu_format_r32g32_sfloat || format == k_gpu_format_r32g32b32a32_sfloat ||
+           format == k_gpu_format_a2b10g10r10_unorm || format == k_gpu_format_b8g8r8a8_unorm ||
+           format == k_gpu_format_r8g8b8a8_unorm || format == k_gpu_format_r16g16b16a16_unorm;
+}
+
+// A resolve texture a direct compute resolve is about to write: storage usage added on the first such write
+// (image_promote_storage); false when it cannot be (the resolve then takes the copy path).
+static bool resolve_promote_storage(s_texture_entry *entry)
+{
+    s_gpu_image *before = entry->image;
+    if (before == 0)
+        return false;
+    s_gpu_image_desc desc = {};
+    gpu_image_get_desc(g_gpu, before, &desc);
+    // a render target's image lent to the texture (color snapshots) never had storage here: it keeps the copy path
+    if ((desc.usage & k_gpu_image_storage) == 0 &&
+        ((desc.usage & k_gpu_image_color_attachment) != 0 || !resolve_storage_format(desc.format)))
+        return false;
+    if (!image_promote_storage(&entry->image))
+        return false;
+    if (entry->image != before)
+        resolve_state_changed(); // what resolved_entry finds changes with the image
+    return true;
+}
+
 // A resolve's exponent bias (D3DRESOLVE_EXPONENTBIAS, a 6-bit signed field at bit 26 of the flags): the colors leave
 // EDRAM scaled by 2^bias. The source rectangle is scaled into a scratch image of the source's size and format, which the
 // resolve then copies from; NULL when it cannot be (the resolve copies unscaled, reported). `clamp`: the destination
@@ -10886,18 +10942,8 @@ void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const i
                 image_desc.depth = 1;
                 image_desc.mip_levels = levels;
                 image_desc.array_layers = layers;
+                // no storage usage: the direct compute resolves below add it on their first write (image_promote_storage)
                 image_desc.usage = k_gpu_image_sampled | k_gpu_image_transfer_dst | k_gpu_image_transfer_src;
-                if (!depth && image_desc.view_type == k_gpu_view_2d && levels == 1 && layers == 1 &&
-                    (source->host_format == k_gpu_format_r16g16b16a16_sfloat ||
-                     source->host_format == k_gpu_format_r16g16_sfloat ||
-                     source->host_format == k_gpu_format_r32g32_sfloat ||
-                     source->host_format == k_gpu_format_r32g32b32a32_sfloat ||
-                     source->host_format == k_gpu_format_a2b10g10r10_unorm ||
-                     source->host_format == k_gpu_format_b8g8r8a8_unorm ||
-                     source->host_format == k_gpu_format_r8g8b8a8_unorm ||
-                     source->host_format == k_gpu_format_r16g16b16a16_unorm) &&
-                    gpu_format_storage(g_gpu, source->host_format))
-                    image_desc.usage |= k_gpu_image_storage;
                 current = image_desc;
                 entry->image = gpu_image_create(g_gpu, &current);
                 g_resolved_headers.add(destination->key);
@@ -10997,11 +11043,11 @@ void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const i
                             const uint32_t os = owner_7e3->scale != 0 ? owner_7e3->scale : g_res_scale;
                             s_gpu_image_desc dst_desc = {};
                             gpu_image_get_desc(g_gpu, entry->image, &dst_desc);
-                            if ((dst_desc.usage & k_gpu_image_storage) != 0 &&
-                                dst_desc.format == k_gpu_format_a2b10g10r10_unorm &&
+                            if (dst_desc.format == k_gpu_format_a2b10g10r10_unorm &&
                                 dst_desc.view_type == k_gpu_view_2d && dst_desc.mip_levels == 1 &&
                                 dst_desc.array_layers == 1 &&
-                                dst_desc.width == owner_7e3->width * os && dst_desc.height == owner_7e3->height * os) {
+                                dst_desc.width == owner_7e3->width * os && dst_desc.height == owner_7e3->height * os &&
+                                resolve_promote_storage(entry)) {
                                 s_gpu_image *from = target_read_image(owner_7e3);
                                 if (!entry->cpu_read && !resolve_dumping() && g_present_resolve < 0) {
                                     if (g_pending_7e3_texture != 0 && g_pending_7e3_texture <= g_textures.count)
@@ -11018,11 +11064,11 @@ void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const i
                             const uint32_t os = owner_pwl->scale != 0 ? owner_pwl->scale : g_res_scale;
                             s_gpu_image_desc dst_desc = {};
                             gpu_image_get_desc(g_gpu, entry->image, &dst_desc);
-                            if ((dst_desc.usage & k_gpu_image_storage) != 0 &&
-                                dst_desc.format == source->host_format &&
+                            if (dst_desc.format == source->host_format &&
                                 dst_desc.view_type == k_gpu_view_2d && dst_desc.mip_levels == 1 &&
                                 dst_desc.array_layers == 1 &&
-                                dst_desc.width == owner_pwl->width * os && dst_desc.height == owner_pwl->height * os) {
+                                dst_desc.width == owner_pwl->width * os && dst_desc.height == owner_pwl->height * os &&
+                                resolve_promote_storage(entry)) {
                                 if (xe_layout_call(gpu_cmd_convert_pwl, g_gpu, target_read_image(owner_pwl),
                                                    entry->image, pwl_encode)) {
                                     direct_logical = true;
@@ -11039,9 +11085,9 @@ void PORT_MS_ABI port_gpu_resolve(uint32_t flags, uint32_t source_index, const i
                             (int)dest_x == x0 && (int)dest_y == y0 && entry->image != source->image) {
                             s_gpu_image_desc dst_desc = {};
                             gpu_image_get_desc(g_gpu, entry->image, &dst_desc);
-                            if ((dst_desc.usage & k_gpu_image_storage) != 0 && dst_desc.format == source->host_format &&
+                            if (dst_desc.format == source->host_format &&
                                 dst_desc.view_type == k_gpu_view_2d && dst_desc.mip_levels == 1 &&
-                                dst_desc.array_layers == 1)
+                                dst_desc.array_layers == 1 && resolve_promote_storage(entry))
                                 direct_scaled = scaled_resolve_into(source, entry->image, bias, x0 * n, y0 * n, hw, hh,
                                                                     clamp, low, high);
                         }
