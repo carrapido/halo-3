@@ -56,7 +56,7 @@ import "vendor:zlib"
 import xenos "../xenos_spirv"
 
 BUILDER_VERSION: string : "shaderpack 1"
-DXC_DEFAULT :: "/home/aaron/.local/bin/dxc"
+DXC_DEFAULT :: "dxc" // searched in PATH (dxil_spawn uses posix_spawnp)
 
 Stage :: enum u8 {
 	VS = 0,

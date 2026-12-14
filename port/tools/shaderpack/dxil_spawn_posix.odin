@@ -1,4 +1,3 @@
-#+build !windows
 package main
 
 // dxil_spawn for POSIX hosts: runs the DXC command line of one module (dxil.odin dxil_compile_module) and waits for it.
