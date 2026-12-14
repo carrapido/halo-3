@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Package the native-Metal Mach-O game, its Cocoa launcher and the disc tools into "Halo 3.app".
 # Usage: package.sh <build-dir> [app]
-# Env: HALO3_TOOLS_DIR (prebuilt xiso/xex2pe/shaderpack), HALO3_NAVMESH_DIR (bot navmeshes, *.nav).
+# Env: HALO3_TOOLS_DIR (prebuilt xiso/xex2pe/shaderpack), HALO3_NAVMESH_DIR (bot navmeshes, *.nav),
+#      HALO3_SPIRV_CROSS (spirv-cross binary; default $HALO3_TOOLS_DIR/spirv-cross, else PATH).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -31,6 +32,14 @@ for t in "${tools[@]}"; do
   fi
 done
 
+# spirv-cross: the launcher translates the user's Xenos SPIR-V pack to MSL at first run (no Xcode needed).
+spirv_cross=${HALO3_SPIRV_CROSS:-}
+if [[ -z $spirv_cross && -x "$tool_dir/spirv-cross" ]]; then spirv_cross="$tool_dir/spirv-cross"; fi
+if [[ -z $spirv_cross ]]; then spirv_cross=$(command -v spirv-cross || true); fi
+[[ -n $spirv_cross && -x $spirv_cross ]] || die "spirv-cross is required (brew install spirv-cross, or set HALO3_SPIRV_CROSS)"
+shaders_py="$root/port/tools/metal/shaders.py"
+[[ -f $shaders_py ]] || die "missing $shaders_py"
+
 if [[ -e $app ]]; then
   [[ $app == *.app ]] || die "refusing to replace non-.app path $app"
   rm -rf "$app"
@@ -42,6 +51,9 @@ mkdir -p "$macos" "$resources"
 install -m755 "$build/Halo3Launcher" "$macos/Halo3Launcher"
 install -m755 "$build/halo3" "$macos/halo3"
 for t in "${tools[@]}"; do install -m755 "$tool_dir/$t" "$macos/$t"; done
+install -m755 "$spirv_cross" "$macos/spirv-cross"  # install copies the symlink target
+mkdir -p "$resources/tools"
+install -m644 "$shaders_py" "$resources/tools/shaders.py"  # developer/CI path (offline metallib); not used at runtime
 install -m644 "$build/halo3.metallib" "$resources/halo3.metallib"
 
 # --- Self-containment: any non-system dylib dependency is bundled with an @rpath install name. ---
