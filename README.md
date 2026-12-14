@@ -50,6 +50,10 @@ Download `Halo3-Setup.exe` or `Halo3-Windows-Portable.zip` from the [releases pa
 
 Download `Halo3-Android-arm64.apk` from the [releases page](https://github.com/summers-aaron/halo-3/releases), install it, and import your retail disc in the setup screen.
 
+### macOS (Apple Silicon)
+
+Open `Halo3-macOS-arm64.dmg` and drag **Halo 3.app** to Applications (macOS 13+, native Metal renderer). The app is ad-hoc signed: on first launch right-click it and choose **Open**, or run `xattr -dr com.apple.quarantine "/Applications/Halo 3.app"`. Select your retail Halo 3 ISO or extracted disc folder; the launcher prepares it under `~/Library/Application Support/Halo3/`. No game data ships in the DMG.
+
 ## Configuration & Controls
 
 Settings save automatically to `halo3.ini` under `~/.config/halo3/` on Linux, `%APPDATA%\Halo3\` on Windows, or beside the executable in portable mode. Open **Start Menu > Settings** in-game with `F1` in menus, `Esc` in play, or `Home` / `` ` `` for the Guide.
@@ -111,6 +115,22 @@ odin build port/tools/shaderpack -o:speed -out:build-pc/shaderpack
 build-pc/shaderpack --xenos --xenos-abi 5 --all --executable /path/to/default.pe \
   --maps-dir /path/to/maps --out halo3_shaders_xenos.pack
 ```
+
+Native macOS (Apple Silicon, Metal renderer) builds the app bundle and DMG with Homebrew tools:
+
+```bash
+brew install llvm@22 lld@22 cmake ninja odin inkscape
+python3 -m pip install Pillow fontTools
+cmake -S port/build -B build-pc/macos -G Ninja \
+  --toolchain $PWD/port/build/toolchains/aarch64-apple-darwin.cmake \
+  -DCMAKE_C_COMPILER=$(brew --prefix llvm@22)/bin/clang \
+  -DCMAKE_CXX_COMPILER=$(brew --prefix llvm@22)/bin/clang++ \
+  -DCMAKE_BUILD_TYPE=Release -DHALO3_RETAIL_PE=/path/to/default.pe
+ninja -C build-pc/macos halo3 halo3_app   # build-pc/macos/Halo 3.app
+ninja -C build-pc/macos halo3_dmg         # build-pc/macos/Halo3-macOS-arm64.dmg (+ .sha256)
+```
+
+Optional: `-DHALO3_TOOLS_DIR=` points at prebuilt `xiso`/`xex2pe`/`shaderpack`; `HALO3_NAVMESH_DIR` adds bot navmeshes.
 
 Android and macOS cross-toolchains live in `port/build/toolchains/` with packaging scripts in `port/packaging/android/` and `port/packaging/macos/`.
 
