@@ -148,8 +148,197 @@ struct MetalStateCaches {
     id<MTLDepthStencilState> last_state;
 };
 
+// ---- texture audit (HALO3_METAL_TEXTURE_AUDIT=1) ----
+//
+// Logs every image_create (size, mips, requested e_gpu_format -> MTLPixelFormat, usage asked / given, storage, bytes)
+// and every new sampler state, and every 5 s a summary: live texture count and bytes, mip-less sampled textures
+// larger than 512 px, format stand-ins (approx / expanded / R-B swapped), textures with ShaderWrite /
+// PixelFormatView usage (both keep Apple GPUs from compressing them losslessly) and image upload bytes per frame.
+// Diagnostics only: off, it costs one predictable branch per image / sampler creation and upload.
+
+namespace {
+
+struct AuditImage {
+    size_t bytes;
+    uint32_t attachment, mipless_large, stand_in, shader_write, format_view;
+};
+
+struct TextureAudit {
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    std::unordered_map<const MetalImage *, AuditImage> images;
+    MetalBackend *backend = nullptr;       // summaries go to its log (cleared when it is destroyed)
+    dispatch_source_t timer = nil;
+    uint64_t images_created = 0, sampler_handles = 0, sampler_states = 0;
+    uint64_t upload_calls = 0, upload_bytes = 0;
+    uint64_t last_frames = 0, last_upload_bytes = 0, last_upload_calls = 0;
+};
+
+bool audit_enabled()
+{
+    static const bool enabled = [] {
+        const char *v = getenv("HALO3_METAL_TEXTURE_AUDIT");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return enabled;
+}
+
+TextureAudit &audit()
+{
+    static TextureAudit *state = new TextureAudit{};
+    return *state;
+}
+
+void audit_summary_locked(TextureAudit &a)
+{
+    if (a.backend == nullptr)
+        return;
+    size_t bytes = 0, attachment_bytes = 0;
+    uint32_t attachments = 0, mipless = 0, stand_ins = 0, writes = 0, views = 0;
+    for (const auto &entry : a.images) {
+        const AuditImage &i = entry.second;
+        bytes += i.bytes;
+        attachments += i.attachment;
+        attachment_bytes += i.attachment ? i.bytes : 0;
+        mipless += i.mipless_large;
+        stand_ins += i.stand_in;
+        writes += i.shader_write;
+        views += i.format_view;
+    }
+    const uint64_t frames = a.backend->timings.frames;
+    const uint64_t frame_delta = frames > a.last_frames ? frames - a.last_frames : 0;
+    const uint64_t upload_delta = a.upload_bytes - a.last_upload_bytes;
+    const uint64_t call_delta = a.upload_calls - a.last_upload_calls;
+    metal_log(*a.backend,
+              "metal audit: frame %llu: %zu textures %.1f MB (%u attachments %.1f MB) | %u mip-less sampled > 512 px | "
+              "%u format stand-ins | %u ShaderWrite | %u PixelFormatView | uploads %.1f KB/frame (%.1f calls/frame) | "
+              "%llu images made, %llu sampler handles, %llu sampler states",
+              (unsigned long long)frames, a.images.size(), bytes / 1048576.0, attachments, attachment_bytes / 1048576.0,
+              mipless, stand_ins, writes, views,
+              frame_delta ? upload_delta / 1024.0 / frame_delta : 0.0, frame_delta ? (double)call_delta / frame_delta : 0.0,
+              (unsigned long long)a.images_created, (unsigned long long)a.sampler_handles,
+              (unsigned long long)a.sampler_states);
+    a.last_frames = frames;
+    a.last_upload_bytes = a.upload_bytes;
+    a.last_upload_calls = a.upload_calls;
+}
+
+void audit_start(MetalBackend &b, TextureAudit &a) // lock held
+{
+    if (a.backend != nullptr)
+        return;
+    a.backend = &b;
+    a.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(a.timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC,
+                              NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(a.timer, ^{
+        TextureAudit &s = audit();
+        os_unfair_lock_lock(&s.lock);
+        audit_summary_locked(s);
+        os_unfair_lock_unlock(&s.lock);
+    });
+    dispatch_resume(a.timer);
+}
+
+const char *storage_name(MTLStorageMode mode)
+{
+    switch (mode) {
+    case MTLStorageModeShared: return "shared";
+    case MTLStorageModeManaged: return "managed";
+    case MTLStorageModePrivate: return "private";
+    case MTLStorageModeMemoryless: return "memoryless";
+    default: return "?";
+    }
+}
+
+void audit_image_created(MetalBackend &b, const MetalImage &image)
+{
+    if (!audit_enabled())
+        return;
+    id<MTLTexture> t = image.texture;
+    const s_gpu_image_desc &d = image.desc;
+    AuditImage entry = {};
+    entry.bytes = t.allocatedSize;
+    entry.attachment = (t.usage & MTLTextureUsageRenderTarget) != 0;
+    entry.mipless_large = !entry.attachment && (d.usage & k_gpu_image_sampled) != 0 && d.mip_levels <= 1 &&
+                          (d.width > 512 || d.height > 512);
+    entry.stand_in = (image.format.flags & (k_metal_format_approx | k_metal_format_expand_rgb32 |
+                                            k_metal_format_swap_rb)) != 0;
+    entry.shader_write = (t.usage & MTLTextureUsageShaderWrite) != 0;
+    entry.format_view = (t.usage & MTLTextureUsagePixelFormatView) != 0;
+    TextureAudit &a = audit();
+    os_unfair_lock_lock(&a.lock);
+    audit_start(b, a);
+    a.images[&image] = entry;
+    a.images_created++;
+    os_unfair_lock_unlock(&a.lock);
+    metal_log(b,
+              "metal audit: image %ux%ux%u type %lu mips %u layers %u %s -> MTLPixelFormat %lu (flags %x) usage %x -> "
+              "MTL %lx %s swizzle %08x %zu KB%s%s",
+              d.width, d.height, d.depth, (unsigned long)t.textureType, d.mip_levels, d.array_layers,
+              gpu_format_name(d.format), (unsigned long)t.pixelFormat, image.format.flags, d.usage,
+              (unsigned long)t.usage, storage_name(t.storageMode), d.swizzle, entry.bytes / 1024,
+              entry.mipless_large ? " MIPLESS" : "", entry.stand_in ? " STAND-IN" : "");
+}
+
+void audit_image_deleted(const MetalImage *image)
+{
+    if (!audit_enabled() || image == nullptr)
+        return;
+    TextureAudit &a = audit();
+    os_unfair_lock_lock(&a.lock);
+    a.images.erase(image);
+    os_unfair_lock_unlock(&a.lock);
+}
+
+void audit_upload(uint64_t bytes)
+{
+    if (!audit_enabled())
+        return;
+    TextureAudit &a = audit();
+    os_unfair_lock_lock(&a.lock);
+    a.upload_calls++;
+    a.upload_bytes += bytes;
+    os_unfair_lock_unlock(&a.lock);
+}
+
+void audit_sampler(MetalBackend &b, const s_gpu_sampler_desc &d, MTLSamplerDescriptor *made)
+{
+    if (!audit_enabled())
+        return;
+    TextureAudit &a = audit();
+    os_unfair_lock_lock(&a.lock);
+    audit_start(b, a);
+    a.sampler_handles++;
+    a.sampler_states += made != nil;
+    os_unfair_lock_unlock(&a.lock);
+    if (made != nil)
+        metal_log(b,
+                  "metal audit: sampler mag %u min %u mip %u addr %u/%u/%u aniso %.1f -> %lu lod %.2f..%.2f -> "
+                  "%.2f..%.2f bias %.2f compare %u/%u border %u",
+                  d.mag_filter, d.min_filter, d.mipmap_mode, d.address_u, d.address_v, d.address_w, d.max_anisotropy,
+                  (unsigned long)made.maxAnisotropy, d.min_lod, d.max_lod, made.lodMinClamp, made.lodMaxClamp,
+                  d.mip_lod_bias, d.compare_enable, d.compare_op, d.border_color);
+}
+
+} // namespace
+
 MetalStateCaches *metal_state_caches_create() { return new (std::nothrow) MetalStateCaches{}; }
-void metal_state_caches_destroy(MetalStateCaches *caches) { delete caches; }
+
+void metal_state_caches_destroy(MetalStateCaches *caches)
+{
+    if (audit_enabled()) { // the backend is going: last summary, then no more
+        TextureAudit &a = audit();
+        os_unfair_lock_lock(&a.lock);
+        audit_summary_locked(a);
+        if (a.timer != nil)
+            dispatch_source_cancel(a.timer);
+        a.timer = nil;
+        a.backend = nullptr;
+        a.images.clear();
+        os_unfair_lock_unlock(&a.lock);
+    }
+    delete caches;
+}
 
 static void stencil_face(const s_gpu_stencil_face &in, uint32_t out[6])
 {
@@ -348,6 +537,7 @@ void image_delete(MetalBackend &b, MetalImage *image)
     for (gpu_view v : views)
         if (v != GPU_NULL_HANDLE)
             b.views.remove(handle_bits(v)); // repeats (sampled == view) are refused harmlessly
+    audit_image_deleted(image);
     delete image;
 }
 
@@ -400,11 +590,13 @@ MetalImage *image_create(MetalBackend &b, const s_gpu_image_desc &in)
         break;
     }
     // Every image is readable by shaders (sampled, the helper passes and the EDRAM depth gather read attachments).
-    // PixelFormatView (swizzle / array / stencil views) only where a view may be needed: sampled images and depth;
-    // pure attachments / storage images keep the GPU's best layout.
+    // PixelFormatView only for depth / stencil images: metal_present.mm reads their stencil through an X32_Stencil8
+    // view (another pixel format). The views made here keep the texture's own pixel format and change only the type,
+    // slices or swizzle, which Metal allows without PixelFormatView. Apple GPUs do not compress (lossless) textures
+    // made with PixelFormatView or ShaderWrite, so neither is asked for where it is not needed: render targets that
+    // are sampled keep their framebuffer compression (bandwidth of every load / store / sample of them).
     MTLTextureUsage usage = MTLTextureUsageShaderRead;
-    if ((desc.usage & k_gpu_image_sampled) != 0 || depth || desc.swizzle != 0 ||
-        (format.flags & k_metal_format_swap_rb) != 0)
+    if (depth)
         usage |= MTLTextureUsagePixelFormatView;
     if (attachment)
         usage |= MTLTextureUsageRenderTarget;
@@ -438,6 +630,7 @@ MetalImage *image_create(MetalBackend &b, const s_gpu_image_desc &in)
         image_delete(b, image);
         return nullptr;
     }
+    audit_image_created(b, *image);
     return image;
 }
 
@@ -507,10 +700,7 @@ gpu_view op_image_swizzled_view(s_gpu_backend *gpu, s_gpu_image *handle, uint32_
     }
     if ((image.format.flags & k_metal_format_depth) != 0)
         return image.view;
-    if ((image.texture.usage & MTLTextureUsagePixelFormatView) == 0) {
-        metal_log(b, "metal: a swizzled view of an image made without views (usage %x) is refused", image.desc.usage);
-        return GPU_NULL_HANDLE;
-    }
+    // same pixel format, another swizzle: no PixelFormatView needed
     image.swizzled_texture = make_view(image, image.texture.textureType, all_slices(image.texture),
                                        metal_swizzle(swizzle, image.format.flags));
     image.swizzled_view = add_view(b, image.swizzled_texture, &image);
@@ -614,6 +804,12 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *handle, const s_gpu_
     const size_t count = job_list.size();
     if (count == 0)
         return k_gpu_ok;
+    if (audit_enabled()) {
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < count; i++)
+            bytes += jobs[i].bytes;
+        audit_upload(bytes);
+    }
     id<MTLTexture> texture = image.texture;
     if (b.recording) {
         id<MTLBlitCommandEncoder> blit = metal_upload_blit_encoder(b);
@@ -717,6 +913,9 @@ gpu_sampler op_sampler_create(s_gpu_backend *gpu, const s_gpu_sampler_desc *desc
             metal_log(b, "metal: a sampler state could not be made");
             return GPU_NULL_HANDLE;
         }
+        audit_sampler(b, *desc, d);
+    } else {
+        audit_sampler(b, *desc, nil);
         os_unfair_lock_lock(&caches.lock);
         auto inserted = caches.samplers.emplace(key, state);
         state = inserted.first->second; // a racing creator's state wins
