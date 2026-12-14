@@ -3,23 +3,49 @@
 // universal Xenos layout, render / compute pipeline states from s_gpu_graphics_state (cached by what Metal bakes into
 // them), the argument buffer layout of every function (metal_bind.h) and an MTLBinaryArchive pipeline cache.
 //
-// Performance (S9): pipelines are built on first use (the frontend's prewarm is off on Metal); a render pipeline state
-// is shared by every s_gpu_graphics_state that differs only in what an encoder sets (depth / stencil / cull / bias /
-// stencil reference / blend constants), and new pipelines are added to a binary archive on a background queue so the
-// next run finds their GPU code without compiling (<caches>/Halo3/metal3-xenos-pipelines-v3.bin; HALO3_METAL_BINARY_ARCHIVE=0
-// turns it off).
+// Performance (S9, S10): pipelines are built on first use (the frontend's prewarm is off on Metal); a render pipeline
+// state is shared by every s_gpu_graphics_state that differs only in what an encoder sets (depth / stencil / cull /
+// bias / stencil reference / blend constants).
+//   - No compile on the draw thread: MSL libraries, function specializations and render pipeline states are built by
+//     a small worker pool. graphics_pipeline_create_stages waits for a pipeline at most HALO3_METAL_PIPELINE_WAIT_MS
+//     (default 2) per frame in total; past that it returns a pipeline whose render state is nil (metal_commands.mm
+//     skips its draws) and fills it in when the worker is done (layouts first, then the state, after a release
+//     fence). HALO3_METAL_ASYNC_PIPELINES=0 waits for every pipeline (the draw thread then compiles itself).
+//     Compute pipelines (memexport: a skipped dispatch would lose memory) are always waited for.
+//   - Every pipeline made is appended to a key list (<caches>/Halo3/metal3-pipeline-keys.bin: the PsoKey, i.e. the
+//     module hashes, the alpha-test specialization and the attachment / blend state). At the next start the workers
+//     rebuild every listed pipeline in the background (HALO3_METAL_KEY_PREWARM=0 turns it off), so the draws find
+//     them made; the archive's compute kernels (never deferred) and vertex libraries are prewarmed with them.
+//     HALO3_METAL_PIPELINE_THREADS: worker count (default 3).
+//   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
+//     every archive module once at background QoS (one at a time, results dropped; marker
+//     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm; HALO3_METAL_WARM_CACHE=0 turns it off).
+//   - New pipelines are added to binary archives on a background queue so the next run finds their GPU code
+//     without compiling: metal3-xenos-pipelines-v4.bin, and metal3-xenos-pipelines-nocolor-v4.bin for pipelines
+//     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"). A failed
+//     serialization drops only the additions that cannot be packed (each checked alone), never the whole archive.
+//     HALO3_METAL_BINARY_ARCHIVE=0 turns the archives off; HALO3_METAL_CACHE_DIR replaces <caches>/Halo3.
+//   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed or fast (MTLCompileOptions math mode).
+//     HALO3_METAL_SHADER_SALT=<text> prepends a comment to every MSL source (a cold system shader cache without
+//     deleting it: measurements only).
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include "metal_bind.h"
 #include "../../shaders/shader_pack.h"
 #include "../../shaders/xenos_spirv_abi.h"
 #include <dispatch/dispatch.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <sys/sysctl.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <deque>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
@@ -48,12 +74,70 @@ struct PsoKeyHash {
 struct PsoKeyEqual {
     bool operator()(const PsoKey &a, const PsoKey &b) const { return memcmp(&a, &b, sizeof(a)) == 0; }
 };
+// A compute pipeline's key: the kernel's hash in `vertex`, this topology class (no render key has it).
+constexpr uint32_t k_compute_key = ~0u;
+// A module load alone (the library compiled into the system shader cache ahead of its pipelines): this class.
+constexpr uint32_t k_module_key = ~0u - 1;
+
+// One pipeline being or having been built by the workers (render or compute), shared by every request of its key.
+enum : uint32_t { k_job_queued, k_job_running, k_job_ready, k_job_failed };
+struct PsoJob {
+    PsoKey key = {};                    // variant 0: the worker derives it from the modules' interfaces
+    MetalShaderModule *vs = nullptr, *ps = nullptr; // vs: the kernel of a compute job
+    std::atomic<uint32_t> state{k_job_queued};
+    uint32_t urgent = 0;                // a draw asked for it (queued ahead of the prewarm)
+    uint32_t from_list = 0;             // its key came from the key list (not appended again)
+    id<MTLRenderPipelineState> render;  // set before state becomes k_job_ready
+    id<MTLComputePipelineState> compute;
+    dispatch_group_t done = dispatch_group_create(); // entered while not ready / failed
+    std::vector<struct MetalPipeline *> waiters;     // pipelines returned without their state (lock)
+    uint64_t queued_ns = 0;
+};
+
+// A binary archive file: `lookup` (read by pipeline creation), `record` (written on the archive queue).
+struct ArchiveFile {
+    const char *name = nullptr;
+    NSURL *url;
+    id<MTLBinaryArchive> lookup, record;
+    NSMutableArray *added;              // the descriptors added this run (re-added when the record is rebuilt)
+    uint32_t recorded = 0, serialized = 0, dropped = 0, rebuilt = 0;
+};
 
 } // namespace
 
 struct MetalPipelineState {
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     MTLCompileOptions *options;
+    // settings (read once)
+    uint32_t async = 1;                 // HALO3_METAL_ASYNC_PIPELINES
+    uint64_t wait_budget_ns = 2000000;  // HALO3_METAL_PIPELINE_WAIT_MS: per frame
+    uint32_t key_prewarm = 1;           // HALO3_METAL_KEY_PREWARM
+    NSString *salt;                     // HALO3_METAL_SHADER_SALT: "// ...\n" prepended to every MSL source
+    // the frame's waits (draw thread)
+    uint64_t budget_serial = 0, budget_used_ns = 0;
+    // modules: once per module (library, specialization, interface), state 1 loaded / 2 failed
+    struct ModuleLoad {
+        std::once_flag once;
+        std::atomic<uint32_t> state{0};
+    };
+    std::unordered_map<uint64_t, ModuleLoad *> loads; // by module hash (lock)
+    // pipeline jobs and the workers (lock)
+    std::unordered_map<PsoKey, PsoJob *, PsoKeyHash, PsoKeyEqual> jobs;
+    std::unordered_map<const struct MetalPipeline *, PsoJob *> pending; // pipelines waiting for their job
+    std::deque<PsoJob *> urgent_queue, prewarm_queue;
+    uint32_t workers = 0, worker_limit = 3;
+    uint32_t demand_outstanding = 0;    // urgent jobs not yet finished
+    uint64_t demand_started_ns = 0;     // when demand_outstanding last left 0
+    // counters (lock)
+    uint32_t built = 0, failed = 0, deferred = 0, waited = 0, prewarm_queued = 0, prewarm_built = 0, prewarm_finished = 0;
+    uint64_t prewarm_started_ns = 0;
+    uint64_t waited_ns = 0, max_wait_ns = 0, deferred_drawn_ns = 0;
+    uint32_t prewarm_reported = 0;
+    // key list (appended on `queue`)
+    NSURL *keys_url;
+    FILE *keys_file = nullptr;
+    uint32_t keys_reset = 0;            // the file is of another layout: rewritten on the first append
+    std::unordered_set<PsoKey, PsoKeyHash, PsoKeyEqual> keys_listed; // queue only
     // shader sources: the H3MS archive (mapped) and the source directories
     uint32_t sources_searched = 0;
     NSData *archive;
@@ -73,13 +157,10 @@ struct MetalPipelineState {
     const s_shader_pack *pack = nullptr;          // the pack pack_modules indexes
     std::vector<MetalShaderModule *> pack_modules;
     MTLFunctionConstantValues *alpha_off, *alpha_on;
-    // render pipeline states by what Metal bakes into them
-    std::unordered_map<PsoKey, id<MTLRenderPipelineState>, PsoKeyHash, PsoKeyEqual> psos;
-    // binary archive: `lookup` (read by pipeline creation), `record` (written on `queue`, serialized to `url`)
-    id<MTLBinaryArchive> lookup, record;
-    NSURL *archive_url;
-    dispatch_queue_t queue;
-    uint32_t recorded = 0, serialized = 0;     // additions so far / at the last serialization (queue only)
+    // binary archives: [0] color-writing pipelines and compute, [1] the others; `lookups` is what descriptors name
+    ArchiveFile archives[2];
+    NSArray<id<MTLBinaryArchive>> *lookups;
+    dispatch_queue_t queue;             // the archives' and the key list's serial queue
     // reports
     uint32_t prewarm_started = 0;
     std::atomic<uint32_t> prewarm_cancel{0};      // metal_pipeline_shutdown stops the prewarm
@@ -96,7 +177,30 @@ MetalPipelineState &pstate(MetalBackend &b)
         s->options = [MTLCompileOptions new];
         s->options.languageVersion = MTLLanguageVersion3_0;
         s->options.preserveInvariance = YES; // [[position, invariant]]
-        s->options.fastMathEnabled = NO;     // IEEE results, as the SPIR-V (no fast-math reassociation)
+        // HALO3_METAL_MATH: safe (default) keeps IEEE results, as the SPIR-V (no fast-math reassociation); keep the
+        // launcher's shader cache warm-up (launcher_macos.m WarmCompileOptions) identical
+        const char *math = getenv("HALO3_METAL_MATH");
+        if (math != nullptr && strcmp(math, "fast") == 0) {
+            s->options.fastMathEnabled = YES;
+        } else if (math != nullptr && strcmp(math, "relaxed") == 0 &&
+                   [s->options respondsToSelector:@selector(setMathMode:)]) {
+            s->options.mathMode = MTLMathModeRelaxed;
+        } else {
+            s->options.fastMathEnabled = NO;
+        }
+        const char *async = getenv("HALO3_METAL_ASYNC_PIPELINES");
+        s->async = async != nullptr && strcmp(async, "0") == 0 ? 0u : 1u;
+        if (const char *wait = getenv("HALO3_METAL_PIPELINE_WAIT_MS"))
+            s->wait_budget_ns = (uint64_t)(strtod(wait, nullptr) * 1e6);
+        const char *keys = getenv("HALO3_METAL_KEY_PREWARM");
+        s->key_prewarm = keys != nullptr && strcmp(keys, "0") == 0 ? 0u : 1u;
+        if (const char *salt = getenv("HALO3_METAL_SHADER_SALT"))
+            if (salt[0] != '\0')
+                s->salt = [NSString stringWithFormat:@"// h3 salt %s\n", salt];
+        if (const char *threads = getenv("HALO3_METAL_PIPELINE_THREADS"))
+            s->worker_limit = (uint32_t)strtoul(threads, nullptr, 10);
+        if (s->worker_limit == 0 || s->worker_limit > 16)
+            s->worker_limit = 3;
         s->libraries = [NSMutableArray array];
         s->library_names = [NSMutableArray array];
         bool off = false, on = true;
@@ -176,6 +280,32 @@ void find_sources(MetalBackend &b, MetalPipelineState &s)
         if ([NSFileManager.defaultManager fileExistsAtPath:dir isDirectory:&directory] && directory)
             [found addObject:dir];
     s.source_dirs = found;
+}
+
+// The archive entry of `hash`, NULL when absent. Caller holds the lock (or the sources are found already).
+const uint8_t *archive_entry(MetalPipelineState &s, uint64_t hash)
+{
+    if (s.archive_count == 0)
+        return nullptr;
+    uint32_t lo = 0, hi = s.archive_count;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        const uint64_t key = rd64(s.archive_entries + (size_t)mid * k_msl_entry);
+        if (key < hash)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= s.archive_count)
+        return nullptr;
+    const uint8_t *e = s.archive_entries + (size_t)lo * k_msl_entry;
+    return rd64(e) == hash ? e : nullptr;
+}
+
+// The MSL text the compiler sees (HALO3_METAL_SHADER_SALT first).
+NSString *compile_source(MetalPipelineState &s, NSString *source)
+{
+    return s.salt != nil && source != nil ? [s.salt stringByAppendingString:source] : source;
 }
 
 NSString *archive_source(MetalBackend &b, MetalPipelineState &s, uint64_t hash)
@@ -304,7 +434,7 @@ id<MTLLibrary> library_for(MetalBackend &b, uint64_t hash, NSString **out_source
         return nil;
     const uint64_t started = metal_now_ns();
     NSError *error = nil;
-    library = [b.device newLibraryWithSource:source options:s.options error:&error];
+    library = [b.device newLibraryWithSource:compile_source(s, source) options:s.options error:&error];
     if (library == nil) {
         metal_log_error(b, name.UTF8String, error);
         return nil;
@@ -401,7 +531,8 @@ id<MTLFunction> vertex_variant(MetalBackend &b, MetalShaderModule &m, uint32_t m
                 [patched replaceOccurrencesOfString:@"return out;" withString:@"out.h3_point_size = 1.0; return out;"
                                             options:0 range:NSMakeRange(0, patched.length)];
             NSError *error = nil;
-            id<MTLLibrary> library = [b.device newLibraryWithSource:patched options:s.options error:&error];
+            id<MTLLibrary> library = [b.device newLibraryWithSource:compile_source(s, patched) options:s.options
+                                                               error:&error];
             if (library == nil)
                 metal_log_error(b, [name stringByAppendingString:@" (interface variant)"].UTF8String, error);
             function = [library newFunctionWithName:name];
@@ -418,41 +549,98 @@ id<MTLFunction> vertex_variant(MetalBackend &b, MetalShaderModule &m, uint32_t m
 
 // ---- modules ----
 
+// A module's load record (made with the module).
+MetalPipelineState::ModuleLoad &module_load(MetalPipelineState &s, uint64_t hash)
+{
+    os_unfair_lock_lock(&s.lock);
+    MetalPipelineState::ModuleLoad *&load = s.loads[hash];
+    if (load == nullptr)
+        load = new MetalPipelineState::ModuleLoad{};
+    MetalPipelineState::ModuleLoad *l = load;
+    os_unfair_lock_unlock(&s.lock);
+    return *l;
+}
+
+// Compiles a module's library and its alpha_test_enable false function and reads its stage interface, once (the
+// first caller compiles, the others wait). True when the module has a function. Any thread: the workers call it,
+// the draw thread only without an MSL source archive entry (a prebuilt metallib: no compile).
+bool module_ensure(MetalBackend &b, MetalShaderModule &m)
+{
+    MetalPipelineState &s = pstate(b);
+    MetalPipelineState::ModuleLoad &load = module_load(s, m.hash);
+    std::call_once(load.once, [&] {
+        @autoreleasepool {
+            NSString *source = nil;
+            id<MTLLibrary> library = library_for(b, m.hash, &source);
+            NSString *name = function_name(m.hash);
+            id<MTLFunction> function = nil;
+            if (library != nil) {
+                NSError *error = nil;
+                function = [library newFunctionWithName:name constantValues:s.alpha_off error:&error];
+                if (function == nil)
+                    metal_log_error(b, name.UTF8String, error);
+            } else {
+                metal_log(b, "metal: no Metal function %s (no MSL source archive or metallib has it)", name.UTF8String);
+            }
+            if (function != nil) {
+                if (function.functionType != m.type)
+                    metal_log(b, "metal: %s is not the stage its archive entry names", name.UTF8String);
+                m.function = function;
+                module_interface(b, m, source);
+            }
+            load.state.store(function != nil && function.functionType == m.type ? 1u : 2u, std::memory_order_release);
+        }
+    });
+    return load.state.load(std::memory_order_acquire) == 1;
+}
+
+// False once a module is known not to load (its pipelines are not made).
+bool module_usable(MetalBackend &b, const MetalShaderModule &m)
+{
+    return module_load(pstate(b), m.hash).state.load(std::memory_order_acquire) != 2;
+}
+
+// The module of `hash`, made without compiling when the MSL source archive names its stage (the workers compile it
+// with the first pipeline that needs it); otherwise loaded now. NULL when it cannot exist.
 MetalShaderModule *module_for_hash(MetalBackend &b, uint64_t hash)
 {
     MetalPipelineState &s = pstate(b);
     os_unfair_lock_lock(&s.lock);
+    find_libraries(b, s);
+    find_sources(b, s);
     auto found = s.modules.find(hash);
     MetalShaderModule *m = found != s.modules.end() ? found->second : nullptr;
+    // HALO3_METAL_LIBRARY wins over the archive (library_for): its modules are loaded now
+    const bool explicit_has = [s.explicit_names containsObject:function_name(hash)];
+    const uint8_t *entry = explicit_has ? nullptr : archive_entry(s, hash);
     os_unfair_lock_unlock(&s.lock);
-    if (m != nullptr)
-        return m->function != nil ? m : nullptr;
-    m = new MetalShaderModule{};
-    m->hash = hash;
-    NSString *source = nil;
-    id<MTLLibrary> library = library_for(b, hash, &source);
-    NSString *name = function_name(hash);
-    if (library != nil) {
-        NSError *error = nil;
-        m->function = [library newFunctionWithName:name constantValues:s.alpha_off error:&error];
-        if (m->function == nil)
-            metal_log_error(b, name.UTF8String, error);
-    } else {
-        metal_log(b, "metal: no Metal function %s (no MSL source archive or metallib has it)", name.UTF8String);
+    if (m == nullptr) {
+        m = new MetalShaderModule{};
+        m->hash = hash;
+        uint32_t stage = entry != nullptr ? rd32(entry + 24) : ~0u;
+        m->type = stage == 0 ? MTLFunctionTypeVertex : stage == 4 ? MTLFunctionTypeFragment
+                  : stage == 5 ? MTLFunctionTypeKernel : MTLFunctionTypeVertex;
+        if (stage != 0 && stage != 4 && stage != 5) {
+            // no archive stage: the function says (a prebuilt metallib or a source directory; loaded now)
+            NSString *source = nil;
+            id<MTLLibrary> library = library_for(b, hash, &source);
+            id<MTLFunction> probe = [library newFunctionWithName:function_name(hash) constantValues:s.alpha_off
+                                                           error:nil];
+            if (probe != nil)
+                m->type = probe.functionType;
+        }
+        os_unfair_lock_lock(&s.lock);
+        auto inserted = s.modules.emplace(hash, m);
+        if (!inserted.second) {
+            delete m;
+            m = inserted.first->second;
+        }
+        const bool needs_load = entry == nullptr;
+        os_unfair_lock_unlock(&s.lock);
+        if (needs_load && !module_ensure(b, *m))
+            return nullptr;
     }
-    if (m->function != nil) {
-        m->type = m->function.functionType;
-        if (source != nil)
-            module_interface(b, *m, source);
-    }
-    os_unfair_lock_lock(&s.lock);
-    auto inserted = s.modules.emplace(hash, m);
-    if (!inserted.second) {
-        delete m;
-        m = inserted.first->second;
-    }
-    os_unfair_lock_unlock(&s.lock);
-    return m->function != nil ? m : nullptr;
+    return module_usable(b, *m) ? m : nullptr;
 }
 
 id<MTLFunction> module_function(MetalBackend &b, MetalShaderModule &m, uint32_t alpha_test)
@@ -514,91 +702,246 @@ const MetalArgLayout *layout_of(const MetalShaderModule *m, uint32_t set)
     return m != nullptr && m->layouts[set].count != 0 ? &m->layouts[set] : nullptr;
 }
 
-// ---- binary archive ----
+// ---- binary archives and the key list ----
 
 NSURL *caches_url()
 {
+    if (NSString *dir = env_path("HALO3_METAL_CACHE_DIR"))
+        return [NSURL fileURLWithPath:dir isDirectory:YES];
     NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     return [caches URLByAppendingPathComponent:@"Halo3" isDirectory:YES];
+}
+
+constexpr uint32_t k_keys_magic = 0x4B503348u; // 'H3PK'
+constexpr uint32_t k_keys_version = 1;
+
+void archive_file_open(MetalBackend &b, ArchiveFile &a, NSURL *dir, const char *name)
+{
+    a.name = name;
+    a.url = [dir URLByAppendingPathComponent:@(name)];
+    a.added = [NSMutableArray array];
+    const bool exists = [NSFileManager.defaultManager fileExistsAtPath:a.url.path];
+    auto open = [&](bool from_file) -> id<MTLBinaryArchive> {
+        MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
+        if (from_file)
+            d.url = a.url;
+        return [b.device newBinaryArchiveWithDescriptor:d error:nil];
+    };
+    a.lookup = exists ? open(true) : nil;
+    a.record = exists ? open(true) : nil;
+    if (a.record == nil) {
+        a.lookup = nil;
+        a.record = open(false);
+    }
 }
 
 void archive_open(MetalBackend &b, MetalPipelineState &s)
 {
     if (s.queue != nullptr || b.compile_only)
         return;
+    NSURL *dir = caches_url();
+    const bool made = [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES
+                                                               attributes:nil error:nil];
+    s.queue = dispatch_queue_create("halo3.metal.pipeline-archive", DISPATCH_QUEUE_SERIAL);
+    if (!made)
+        return;
+    s.keys_url = [dir URLByAppendingPathComponent:@"metal3-pipeline-keys.bin"];
     const char *setting = getenv("HALO3_METAL_BINARY_ARCHIVE");
     if (setting != nullptr && strcmp(setting, "0") == 0)
         return;
-    NSURL *dir = caches_url();
-    if (![NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil])
-        return;
-    s.archive_url = [dir URLByAppendingPathComponent:@"metal3-xenos-pipelines-v3.bin"];
-    const bool exists = [NSFileManager.defaultManager fileExistsAtPath:s.archive_url.path];
-    auto open = [&](bool from_file) -> id<MTLBinaryArchive> {
-        MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
-        if (from_file)
-            d.url = s.archive_url;
-        return [b.device newBinaryArchiveWithDescriptor:d error:nil];
-    };
-    s.lookup = exists ? open(true) : nil;
-    s.record = exists ? open(true) : nil;
-    if (s.record == nil) {
-        s.lookup = nil;
-        s.record = open(false);
-    }
-    if (s.record == nil)
-        return;
-    s.queue = dispatch_queue_create("halo3.metal.pipeline-archive", DISPATCH_QUEUE_SERIAL);
-    metal_log(b, "metal: pipeline archive %s (%s)", s.archive_url.path.UTF8String,
-              s.lookup != nil ? "loaded" : "new");
+    archive_file_open(b, s.archives[0], dir, "metal3-xenos-pipelines-v4.bin");
+    archive_file_open(b, s.archives[1], dir, "metal3-xenos-pipelines-nocolor-v4.bin");
+    NSMutableArray *lookups = [NSMutableArray array];
+    for (ArchiveFile &a : s.archives)
+        if (a.lookup != nil)
+            [lookups addObject:a.lookup];
+    s.lookups = lookups.count != 0 ? lookups : nil;
+    metal_log(b, "metal: pipeline archives in %s (%s, %s)", dir.path.UTF8String,
+              s.archives[0].lookup != nil ? "loaded" : "new", s.archives[1].lookup != nil ? "loaded" : "new");
 }
 
-// queue only
-void archive_serialize(MetalBackend &b, MetalPipelineState &s)
+bool archive_add_one(id<MTLBinaryArchive> archive, id descriptor, NSError **error)
 {
-    if (s.record == nil || s.recorded == s.serialized)
+    if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]])
+        return [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+    return [archive addComputePipelineFunctionsWithDescriptor:descriptor error:error];
+}
+
+bool archive_write(ArchiveFile &a, id<MTLBinaryArchive> archive, NSError **error)
+{
+    NSURL *tmp = [a.url URLByAppendingPathExtension:@"tmp"];
+    if (![archive serializeToURL:tmp error:error])
+        return false;
+    if (rename(tmp.fileSystemRepresentation, a.url.fileSystemRepresentation) != 0) {
+        [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
+        return false;
+    }
+    return true;
+}
+
+// A fresh archive of `descriptors` (those Metal cannot add are left out); nil when none can be made.
+id<MTLBinaryArchive> archive_from(MetalBackend &b, NSArray *descriptors)
+{
+    id<MTLBinaryArchive> fresh = [b.device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
+    for (id descriptor in descriptors)
+        @autoreleasepool {
+            archive_add_one(fresh, descriptor, nil);
+        }
+    return fresh;
+}
+
+// queue only. Serializing an archive that grew after it was serialized (or loaded) can fail for the whole archive
+// ("cannot pack ... expecting 'fragment' stage in pipeline no. N", seen with color-writing pipelines too) although
+// every pipeline packs alone and a fresh archive of the same pipelines serializes. So a failed serialization is
+// retried with a fresh archive of this run's additions (every listed pipeline is rebuilt, and added, each run);
+// only if that fails too is each addition packed alone and the ones that cannot be packed left out. One bad
+// addition never costs the archive the others.
+void archive_serialize(MetalBackend &b, MetalPipelineState &s, ArchiveFile &a)
+{
+    if (a.record == nil || a.recorded == a.serialized)
         return;
-    NSURL *tmp = [s.archive_url URLByAppendingPathExtension:@"tmp"];
     NSError *error = nil;
-    if ([s.record serializeToURL:tmp error:&error]) {
-        if (rename(tmp.fileSystemRepresentation, s.archive_url.fileSystemRepresentation) == 0)
-            s.serialized = s.recorded;
-        else
-            [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
+    if (archive_write(a, a.record, &error)) {
+        a.serialized = a.recorded;
+        return;
+    }
+    a.rebuilt++;
+    id<MTLBinaryArchive> fresh = archive_from(b, a.added);
+    if (fresh != nil && archive_write(a, fresh, nil)) {
+        a.record = fresh;
+        a.serialized = a.recorded;
+        if (b.stats_log)
+            metal_log(b, "metal: %s rewritten from %u pipelines (the grown archive did not serialize)", a.name,
+                      (unsigned)a.added.count);
+        return;
+    }
+    metal_log_error(b, [NSString stringWithFormat:@"serializing %s (rebuilding it without the pipelines that "
+                                                  @"cannot be packed)", a.name].UTF8String, error);
+    NSMutableArray *kept = [NSMutableArray array];
+    NSURL *probe_url = [a.url URLByAppendingPathExtension:@"probe"];
+    uint32_t dropped = 0;
+    for (id descriptor in a.added) {
+        @autoreleasepool {
+            id<MTLBinaryArchive> one = [b.device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
+                                                                          error:nil];
+            if (one != nil && archive_add_one(one, descriptor, nil) && [one serializeToURL:probe_url error:nil])
+                [kept addObject:descriptor];
+            else
+                dropped++;
+        }
+    }
+    [NSFileManager.defaultManager removeItemAtURL:probe_url error:nil];
+    a.added = kept;
+    a.dropped += dropped;
+    fresh = archive_from(b, kept);
+    error = nil;
+    if (fresh != nil && archive_write(a, fresh, &error)) {
+        a.record = fresh;
+        a.recorded = a.serialized = (uint32_t)kept.count;
+        metal_log(b, "metal: %s rebuilt: %u pipelines kept, %u left out (cannot be packed)", a.name,
+                  (unsigned)kept.count, dropped);
     } else {
-        metal_log_error(b, "serializing the pipeline archive (no more pipelines are added this run)", error);
-        s.record = nil;
+        metal_log_error(b, [NSString stringWithFormat:@"%s rebuilt but not saved (no more pipelines are added this run)",
+                                                      a.name].UTF8String, error);
+        a.record = nil;
     }
 }
 
-void archive_add_render(MetalBackend &b, MTLRenderPipelineDescriptor *descriptor)
+// Serializes the archives with at least `min_new` unsaved additions (queue; when the draws' work is done).
+void archive_flush(MetalBackend &b, uint32_t min_new)
 {
     MetalPipelineState &s = pstate(b);
     if (s.queue == nullptr)
         return;
-    MTLRenderPipelineDescriptor *copy = [descriptor copy];
-    copy.binaryArchives = nil;
     MetalBackend *backend = &b;
     dispatch_async(s.queue, ^{
-        MetalPipelineState &q = *backend->pipeline_state;
-        if (q.record != nil && [q.record addRenderPipelineFunctionsWithDescriptor:copy error:nil] && ++q.recorded - q.serialized >= 16)
-            archive_serialize(*backend, q);
+        @autoreleasepool {
+            MetalPipelineState &q = *backend->pipeline_state;
+            for (ArchiveFile &a : q.archives)
+                if (a.recorded - a.serialized >= min_new)
+                    archive_serialize(*backend, q, a);
+        }
     });
 }
 
-void archive_add_compute(MetalBackend &b, MTLComputePipelineDescriptor *descriptor)
+// A new pipeline's descriptor into an archive (queue: compiles from the system cache; serialized every 64 additions,
+// when the draws' pipelines are done and at shutdown).
+void archive_add(MetalBackend &b, uint32_t which, id descriptor)
+{
+    MetalPipelineState &s = pstate(b);
+    if (s.queue == nullptr || s.archives[which].url == nil)
+        return;
+    id copy = [descriptor copy];
+    [copy setBinaryArchives:nil];
+    MetalBackend *backend = &b;
+    dispatch_async(s.queue, ^{
+        @autoreleasepool {
+            MetalPipelineState &q = *backend->pipeline_state;
+            ArchiveFile &a = q.archives[which];
+            if (a.record == nil || !archive_add_one(a.record, copy, nil))
+                return;
+            [a.added addObject:copy];
+            if (++a.recorded - a.serialized >= 64)
+                archive_serialize(*backend, q, a);
+        }
+    });
+}
+
+// queue only: the key list file, opened for appending (a new file gets the header). NULL when unavailable.
+FILE *keys_append_file(MetalPipelineState &s)
+{
+    if (s.keys_file != nullptr || s.keys_url == nil)
+        return s.keys_file;
+    FILE *f = fopen(s.keys_url.fileSystemRepresentation, s.keys_reset ? "wb" : "ab");
+    if (f == nullptr)
+        return nullptr;
+    if (ftell(f) == 0) {
+        const uint32_t header[4] = {k_keys_magic, k_keys_version, (uint32_t)sizeof(PsoKey), 0};
+        fwrite(header, sizeof(header), 1, f);
+    }
+    s.keys_file = f;
+    return f;
+}
+
+// A made pipeline's key appended to the list (once per key).
+void keys_append(MetalBackend &b, const PsoKey &key)
 {
     MetalPipelineState &s = pstate(b);
     if (s.queue == nullptr)
         return;
-    MTLComputePipelineDescriptor *copy = [descriptor copy];
-    copy.binaryArchives = nil;
     MetalBackend *backend = &b;
     dispatch_async(s.queue, ^{
         MetalPipelineState &q = *backend->pipeline_state;
-        if (q.record != nil && [q.record addComputePipelineFunctionsWithDescriptor:copy error:nil] && ++q.recorded - q.serialized >= 16)
-            archive_serialize(*backend, q);
+        if (!q.keys_listed.insert(key).second)
+            return;
+        if (FILE *f = keys_append_file(q)) {
+            fwrite(&key, sizeof(key), 1, f);
+            fflush(f);
+        }
     });
+}
+
+// The key list's keys (deduplicated); empty when it is missing or of another layout.
+std::vector<PsoKey> keys_read(MetalPipelineState &s)
+{
+    std::vector<PsoKey> keys;
+    if (s.keys_url == nil)
+        return keys;
+    NSData *data = [NSData dataWithContentsOfURL:s.keys_url];
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    if (data.length < 16 || rd32(p) != k_keys_magic || rd32(p + 4) != k_keys_version || rd32(p + 8) != sizeof(PsoKey)) {
+        s.keys_reset = data != nil ? 1u : 0u;
+        return keys;
+    }
+    const size_t count = (data.length - 16) / sizeof(PsoKey);
+    std::unordered_set<PsoKey, PsoKeyHash, PsoKeyEqual> seen;
+    for (size_t i = 0; i < count; i++) {
+        PsoKey key;
+        memcpy(&key, p + 16 + i * sizeof(PsoKey), sizeof(key));
+        if (key.variant == 0 && key.pad == 0 && seen.insert(key).second)
+            keys.push_back(key);
+    }
+    return keys;
 }
 
 // ---- state translation ----
@@ -769,10 +1112,53 @@ id<MTLFunction> metal_shader_function(MetalBackend &b, uint64_t hash, MTLFunctio
     return function;
 }
 
-// Compiles every module of the MSL source archive into its cached library on a concurrent background queue (a cold
-// runtime compile of every module is ~50 s; the libraries are cached by the system's Metal compiler cache afterwards
-// too). Returns the number of modules queued (0: no archive or already started). Any thread.
-uint32_t metal_prewarm_all_modules(MetalBackend &b)
+namespace {
+
+// Compiles one module the way library_for / module_ensure do (same source, options and alpha_test_enable false
+// specialization) and drops the result: the system's Metal shader cache keeps it for this executable.
+void warm_module(MetalBackend &b, MetalPipelineState &s, uint64_t hash)
+{
+    NSString *source = metal_shader_source_for_hash(b, hash);
+    if (source == nil)
+        return;
+    id<MTLLibrary> library = [b.device newLibraryWithSource:compile_source(s, source) options:s.options error:nil];
+    (void)[library newFunctionWithName:function_name(hash) constantValues:s.alpha_off error:nil];
+}
+
+// The system's Metal shader cache is per executable (a launcher-side warm-up does not reach the game: measured), so
+// the game warms its own once: this marker names the executable (LC_UUID) and the OS build (whose updates clear the
+// cache) and the compile settings. nil when unknown.
+NSURL *warm_marker_url(MetalPipelineState &s)
+{
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (header == nullptr || header->magic != MH_MAGIC_64)
+        return nil;
+    const uint8_t *cmd = (const uint8_t *)(header + 1);
+    const uint8_t *uuid = nullptr;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmd;
+        if (lc->cmd == LC_UUID) {
+            uuid = ((const struct uuid_command *)lc)->uuid;
+            break;
+        }
+        cmd += lc->cmdsize;
+    }
+    char build[64] = {};
+    size_t size = sizeof(build) - 1;
+    if (uuid == nullptr || sysctlbyname("kern.osversion", build, &size, nullptr, 0) != 0)
+        return nil;
+    const char *math = getenv("HALO3_METAL_MATH");
+    NSString *name = [NSString stringWithFormat:@"metal3-shader-cache-%02x%02x%02x%02x%02x%02x%02x%02x-%s-%s-%08x.warm",
+                      uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], build,
+                      math != nullptr && math[0] != '\0' ? math : "safe",
+                      (unsigned)s.archive_count ^ (unsigned)(s.salt.hash & 0xffffffffu)];
+    return [caches_url() URLByAppendingPathComponent:name];
+}
+
+// Every module of the MSL source archive on a background queue, `slots` at a time: kept in library_for's cache
+// (`keep`, HALO3_METAL_PREWARM=1) or only compiled into the system's shader cache (then `marker` is written at the
+// end). Returns the number queued (0: no archive or already started).
+uint32_t prewarm_modules(MetalBackend &b, bool keep, uint32_t slot_count, dispatch_qos_class_t qos, NSURL *marker)
 {
     MetalPipelineState &s = pstate(b);
     os_unfair_lock_lock(&s.lock);
@@ -786,13 +1172,13 @@ uint32_t metal_prewarm_all_modules(MetalBackend &b)
     if (count == 0)
         return 0;
     MetalBackend *backend = &b;
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_queue_t queue = dispatch_get_global_queue(qos, 0);
     const uint64_t started = metal_now_ns();
     std::atomic<uint32_t> *left = new std::atomic<uint32_t>(count);
     std::atomic<uint32_t> *cancel = &s.prewarm_cancel;
     dispatch_group_t group = s.prewarm_group;
     // a few at a time: the compiler service is itself parallel and the game keeps running
-    dispatch_semaphore_t slots = dispatch_semaphore_create(3);
+    dispatch_semaphore_t slots = dispatch_semaphore_create(slot_count);
     dispatch_group_async(group, queue, ^{
         for (uint64_t hash : hashes) {
             dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
@@ -802,18 +1188,36 @@ uint32_t metal_prewarm_all_modules(MetalBackend &b)
             }
             dispatch_group_async(group, queue, ^{
                 @autoreleasepool {
-                    if (!cancel->load())
-                        library_for(*backend, hash, nullptr);
+                    if (!cancel->load()) {
+                        if (keep)
+                            library_for(*backend, hash, nullptr);
+                        else
+                            warm_module(*backend, *backend->pipeline_state, hash);
+                    }
                 }
                 dispatch_semaphore_signal(slots);
-                if (left->fetch_sub(1) == 1 && !cancel->load())
-                    metal_log(*backend, "metal: prewarmed %u Xenos modules in %.1f s", count,
-                              (double)(metal_now_ns() - started) * 1e-9);
+                if (left->fetch_sub(1) == 1 && !cancel->load()) {
+                    if (marker != nil)
+                        [[NSData data] writeToURL:marker atomically:YES];
+                    metal_log(*backend, "metal: %s %u Xenos modules in %.1f s", keep ? "prewarmed" : "shader cache warmed:",
+                              count, (double)(metal_now_ns() - started) * 1e-9);
+                }
             });
         }
     });
-    metal_log(b, "metal: prewarming %u Xenos modules in the background", count);
+    metal_log(b, "metal: %s %u Xenos modules in the background", keep ? "prewarming" : "warming the shader cache with",
+              count);
     return count;
+}
+
+} // namespace
+
+// Compiles every module of the MSL source archive into its cached library on a concurrent background queue (a cold
+// runtime compile of every module is ~50-90 s; the libraries are cached by the system's Metal compiler cache
+// afterwards too). Returns the number of modules queued (0: no archive or already started). Any thread.
+uint32_t metal_prewarm_all_modules(MetalBackend &b)
+{
+    return prewarm_modules(b, true, 3, QOS_CLASS_UTILITY, nil);
 }
 
 void metal_pipeline_dynamic_state(MetalBackend &b, const s_gpu_graphics_state &state, MetalPipeline &out)
@@ -893,7 +1297,7 @@ gpu_shader op_pack_xenos_module(s_gpu_backend *gpu, s_shader_pack *pack, uint32_
     MetalShaderModule *m = s.pack_modules[index];
     os_unfair_lock_unlock(&s.lock);
     if (m != nullptr)
-        return m->function != nil ? (gpu_shader)(void *)m : GPU_NULL_HANDLE;
+        return module_usable(b, *m) ? (gpu_shader)(void *)m : GPU_NULL_HANDLE;
     const uint64_t hash = shader_pack_module_hash(pack, index);
     m = module_for_hash(b, hash);
     if (m == nullptr) {
@@ -906,7 +1310,7 @@ gpu_shader op_pack_xenos_module(s_gpu_backend *gpu, s_shader_pack *pack, uint32_
     if (s.pack == pack && index < s.pack_modules.size())
         s.pack_modules[index] = m;
     os_unfair_lock_unlock(&s.lock);
-    return m != nullptr && m->function != nil ? (gpu_shader)(void *)m : GPU_NULL_HANDLE;
+    return m != nullptr && module_usable(b, *m) ? (gpu_shader)(void *)m : GPU_NULL_HANDLE;
 }
 
 void op_pack_release(s_gpu_backend *gpu)
@@ -916,6 +1320,372 @@ void op_pack_release(s_gpu_backend *gpu)
     s.pack = nullptr;
     s.pack_modules.clear();
     os_unfair_lock_unlock(&s.lock);
+}
+
+// ---- the pipeline workers ----
+
+bool pipeline_writes_color(const PsoKey &key)
+{
+    if (key.fragment == 0)
+        return false;
+    for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; i++)
+        if (key.color_formats[i] != 0 && key.blend[i][7] != 0)
+            return true;
+    return false;
+}
+
+// Builds a render job's state (any thread; the workers, or the draw thread with HALO3_METAL_ASYNC_PIPELINES=0): the
+// modules' libraries and specializations, the vertex variant the stage interface needs, the pipeline (with
+// reflection the first time a module is used: its argument layouts).
+id<MTLRenderPipelineState> build_render(MetalBackend &b, PsoJob &job)
+{
+    MetalPipelineState &s = pstate(b);
+    MetalShaderModule *vs = job.vs, *ps = job.ps;
+    if (!module_ensure(b, *vs) || (ps != nullptr && !module_ensure(b, *ps)))
+        return nil;
+    if (vs->type != MTLFunctionTypeVertex || (ps != nullptr && ps->type != MTLFunctionTypeFragment))
+        return nil;
+    const PsoKey &key = job.key;
+    // the stage interface: what the fragment function reads that the vertex function does not write
+    uint32_t variant = 0;
+    if (ps != nullptr && vs->locations != ~0u && ps->locations != ~0u)
+        variant = ps->locations & ~vs->locations;
+    if (key.topology_class == (uint32_t)MTLPrimitiveTopologyClassPoint && vs->interface_known &&
+        vs->locations != ~0u && !vs->writes_point_size)
+        variant |= 1u << 31;
+    id<MTLFunction> fragment = ps != nullptr ? module_function(b, *ps, key.alpha_test) : nil;
+    for (uint32_t attempt = 0; attempt < 2; attempt++) {
+        id<MTLFunction> vertex = variant != 0 ? vertex_variant(b, *vs, variant & 0x7fffffffu, variant >> 31)
+                                              : vs->function;
+        if (vertex == nil)
+            return nil;
+        MTLRenderPipelineDescriptor *d = pso_descriptor(key, vertex, fragment);
+        d.binaryArchives = s.lookups;
+        os_unfair_lock_lock(&s.lock);
+        const bool reflect = !vs->layouts_known || (ps != nullptr && !ps->layouts_known);
+        os_unfair_lock_unlock(&s.lock);
+        NSError *error = nil;
+        MTLAutoreleasedRenderPipelineReflection reflection = nil;
+        id<MTLRenderPipelineState> pso =
+            reflect ? [b.device newRenderPipelineStateWithDescriptor:d
+                                                             options:MTLPipelineOptionBindingInfo |
+                                                                     MTLPipelineOptionBufferTypeInfo
+                                                          reflection:&reflection error:&error]
+                    : [b.device newRenderPipelineStateWithDescriptor:d error:&error];
+        if (pso != nil) {
+            if (reflect) {
+                os_unfair_lock_lock(&s.lock);
+                if (!vs->layouts_known)
+                    fill_layouts(*vs, reflection.vertexBindings);
+                if (ps != nullptr && !ps->layouts_known)
+                    fill_layouts(*ps, reflection.fragmentBindings);
+                os_unfair_lock_unlock(&s.lock);
+            }
+            // pipelines without a color-writing fragment stage go to their own archive: Metal may refuse to pack
+            // them ("expecting 'fragment' stage"), which must not cost the other archive its pipelines
+            archive_add(b, pipeline_writes_color(key) ? 0u : 1u, d);
+            return pso;
+        }
+        const uint32_t missing = mismatched_locations(error);
+        if (attempt == 0 && missing != 0 && (missing & ~(variant & 0x7fffffffu)) != 0) {
+            variant |= missing; // the fragment function's source was not at hand: the error names what is missing
+            continue;
+        }
+        metal_log(b, "metal: render pipeline %016llx / %016llx: %s", (unsigned long long)key.vertex,
+                  (unsigned long long)key.fragment,
+                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    return nil;
+}
+
+id<MTLComputePipelineState> build_compute(MetalBackend &b, PsoJob &job)
+{
+    MetalPipelineState &s = pstate(b);
+    MetalShaderModule *cs = job.vs;
+    if (!module_ensure(b, *cs) || cs->type != MTLFunctionTypeKernel)
+        return nil;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = cs->function;
+    d.binaryArchives = s.lookups;
+    os_unfair_lock_lock(&s.lock);
+    const bool reflect = !cs->layouts_known;
+    os_unfair_lock_unlock(&s.lock);
+    NSError *error = nil;
+    MTLAutoreleasedComputePipelineReflection reflection = nil;
+    id<MTLComputePipelineState> state =
+        [b.device newComputePipelineStateWithDescriptor:d
+                                                options:reflect ? MTLPipelineOptionBindingInfo |
+                                                                      MTLPipelineOptionBufferTypeInfo
+                                                                : MTLPipelineOptionNone
+                                             reflection:reflect ? &reflection : nullptr error:&error];
+    if (state == nil) {
+        metal_log(b, "metal: compute pipeline %016llx: %s", (unsigned long long)cs->hash,
+                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+    if (reflect) {
+        os_unfair_lock_lock(&s.lock);
+        if (!cs->layouts_known)
+            fill_layouts(*cs, reflection.bindings);
+        os_unfair_lock_unlock(&s.lock);
+    }
+    archive_add(b, 0, d);
+    return state;
+}
+
+// A waiting pipeline gets its job's state: layouts first, a release fence, then the render state the draw thread
+// tests (metal_commands.mm prepare_draw skips a pipeline whose render is nil). Caller holds the lock.
+void publish(PsoJob &job, MetalPipeline &p)
+{
+    p.layouts[0][0] = layout_of(job.vs, 0);
+    p.layouts[0][1] = layout_of(job.vs, 1);
+    p.layouts[1][0] = layout_of(job.ps, 0);
+    p.layouts[1][1] = layout_of(job.ps, 1);
+    id<MTLRenderPipelineState> render = job.render;
+    std::atomic_thread_fence(std::memory_order_release);
+    p.render = render;
+}
+
+void run_job(MetalBackend &b, PsoJob &job)
+{
+    MetalPipelineState &s = pstate(b);
+    const uint64_t started = metal_now_ns();
+    bool ok;
+    @autoreleasepool {
+        if (job.key.topology_class == k_module_key) {
+            ok = module_ensure(b, *job.vs);
+        } else if (job.key.topology_class == k_compute_key) {
+            job.compute = build_compute(b, job);
+            ok = job.compute != nil;
+        } else {
+            job.render = build_render(b, job);
+            ok = job.render != nil;
+        }
+    }
+    const uint64_t now = metal_now_ns();
+    const bool module_only = job.key.topology_class == k_module_key;
+    if (ok && !module_only) {
+        b.pipelines_created.fetch_add(1);
+        if (!job.from_list)
+            keys_append(b, job.key);
+    }
+    os_unfair_lock_lock(&s.lock);
+    for (MetalPipeline *p : job.waiters) {
+        if (ok)
+            publish(job, *p);
+        s.pending.erase(p);
+    }
+    const bool deferred = !job.waiters.empty();
+    job.waiters.clear();
+    job.state.store(ok ? k_job_ready : k_job_failed, std::memory_order_release);
+    if (!module_only)
+        ok ? s.built++ : s.failed++;
+    if (job.from_list) {
+        s.prewarm_finished++;
+        if (ok)
+            s.prewarm_built++;
+    }
+    bool drained = false;
+    uint32_t built = s.built, deferred_total = s.deferred, waited = s.waited, prewarm_built = s.prewarm_built,
+             prewarm_queued = s.prewarm_queued;
+    double waited_ms = (double)s.waited_ns * 1e-6, max_wait_ms = (double)s.max_wait_ns * 1e-6;
+    double demand_ms = 0.0;
+    if (job.urgent && s.demand_outstanding != 0 && --s.demand_outstanding == 0) {
+        drained = true;
+        demand_ms = (double)(now - s.demand_started_ns) * 1e-6;
+    }
+    const bool prewarm_done = !s.prewarm_reported && s.prewarm_queued != 0 && s.prewarm_finished == s.prewarm_queued;
+    if (prewarm_done)
+        s.prewarm_reported = 1;
+    os_unfair_lock_unlock(&s.lock);
+    dispatch_group_leave(job.done);
+    const double ms = (double)(now - started) * 1e-6;
+    if (b.stats_log && ms > 30.0 && !module_only)
+        metal_log(b, "metal: %s pipeline %016llx / %016llx built in %.1f ms on a worker%s",
+                  job.key.topology_class == k_compute_key ? "compute" : "render", (unsigned long long)job.key.vertex,
+                  (unsigned long long)job.key.fragment, ms, deferred ? " (its draws were skipped meanwhile)" : "");
+    if (drained)
+        archive_flush(b, 8);
+    if (b.stats_log && drained)
+        metal_log(b, "metal: pipeline workers idle after %.0f ms: %u built, %u deferred (draws skipped until ready), "
+                     "%u waited for (%.1f ms, worst %.2f ms), prewarm %u/%u",
+                  demand_ms, built, deferred_total, waited, waited_ms, max_wait_ms, prewarm_built, prewarm_queued);
+    if (prewarm_done)
+        metal_log(b, "metal: prewarmed %u of %u pipelines and libraries in %.0f ms", prewarm_built, prewarm_queued,
+                  (double)(now - s.prewarm_started_ns) * 1e-6);
+}
+
+// A worker: runs urgent jobs first, then the prewarm, until both queues are empty.
+void worker_loop(MetalBackend &b)
+{
+    MetalPipelineState &s = *b.pipeline_state;
+    for (;;) {
+        os_unfair_lock_lock(&s.lock);
+        PsoJob *job = nullptr;
+        if (!s.prewarm_cancel.load()) {
+            std::deque<PsoJob *> &q = !s.urgent_queue.empty() ? s.urgent_queue : s.prewarm_queue;
+            if (!q.empty()) {
+                job = q.front();
+                q.pop_front();
+                job->state.store(k_job_running);
+            }
+        }
+        if (job == nullptr) {
+            s.workers--;
+            os_unfair_lock_unlock(&s.lock);
+            return;
+        }
+        os_unfair_lock_unlock(&s.lock);
+        run_job(b, *job);
+    }
+}
+
+// Caller holds the lock: one more worker when the pool has room.
+void workers_wake(MetalBackend &b, MetalPipelineState &s)
+{
+    if (s.workers >= s.worker_limit || s.prewarm_cancel.load())
+        return;
+    s.workers++;
+    MetalBackend *backend = &b;
+    dispatch_group_async(s.prewarm_group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        worker_loop(*backend);
+    });
+}
+
+// The job of `key`, made (and queued) when new; an urgent request moves a queued prewarm job to the front. Caller
+// holds the lock.
+PsoJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, MetalShaderModule *vs,
+                MetalShaderModule *ps, bool urgent, bool from_list)
+{
+    auto found = s.jobs.find(key);
+    PsoJob *job = found != s.jobs.end() ? found->second : nullptr;
+    if (job == nullptr) {
+        job = new PsoJob{};
+        job->key = key;
+        job->vs = vs;
+        job->ps = ps;
+        job->urgent = urgent ? 1u : 0u;
+        job->from_list = from_list ? 1u : 0u;
+        job->queued_ns = metal_now_ns();
+        dispatch_group_enter(job->done);
+        s.jobs.emplace(key, job);
+        if (urgent) {
+            if (s.demand_outstanding++ == 0)
+                s.demand_started_ns = job->queued_ns;
+            s.urgent_queue.push_back(job);
+        } else {
+            s.prewarm_queue.push_back(job);
+        }
+        workers_wake(b, s);
+    } else if (urgent && !job->urgent) {
+        job->urgent = 1;
+        if (job->state.load() == k_job_queued) {
+            for (auto i = s.prewarm_queue.begin(); i != s.prewarm_queue.end(); ++i)
+                if (*i == job) {
+                    s.prewarm_queue.erase(i);
+                    s.urgent_queue.push_back(job);
+                    if (s.demand_outstanding++ == 0)
+                        s.demand_started_ns = metal_now_ns();
+                    workers_wake(b, s);
+                    break;
+                }
+        }
+    }
+    return job;
+}
+
+// Runs a job on this thread when no worker has taken it yet; otherwise waits for it. The job is then done.
+void job_finish_here(MetalBackend &b, MetalPipelineState &s, PsoJob *job)
+{
+    os_unfair_lock_lock(&s.lock);
+    bool mine = false;
+    if (job->state.load() == k_job_queued) {
+        std::deque<PsoJob *> &q = job->urgent ? s.urgent_queue : s.prewarm_queue;
+        for (auto i = q.begin(); i != q.end(); ++i)
+            if (*i == job) {
+                q.erase(i);
+                mine = true;
+                break;
+            }
+        if (mine)
+            job->state.store(k_job_running);
+    }
+    os_unfair_lock_unlock(&s.lock);
+    if (mine)
+        run_job(b, *job);
+    else
+        dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER);
+}
+
+// The background work queued at start (behind every draw's request; HALO3_METAL_KEY_PREWARM=0: none): the compute
+// pipelines of the archive's kernels (a dispatch always waits for its pipeline), the pipelines of the key list (the
+// last runs' pipelines), then the libraries of the archive's vertex modules (shared by many pipelines).
+void prewarm_start(MetalBackend &b, MetalPipelineState &s)
+{
+    if (!s.key_prewarm || s.queue == nullptr)
+        return;
+    std::vector<PsoKey> keys = keys_read(s);
+    if (!keys.empty()) {
+        // the listed keys are known to the appender (not written again)
+        auto *listed = new std::vector<PsoKey>(keys);
+        MetalBackend *backend = &b;
+        dispatch_async(s.queue, ^{
+            for (const PsoKey &k : *listed)
+                backend->pipeline_state->keys_listed.insert(k);
+            delete listed;
+        });
+    }
+    std::vector<uint64_t> kernels, vertex;
+    os_unfair_lock_lock(&s.lock);
+    for (uint32_t i = 0; i < s.archive_count; i++) {
+        const uint8_t *e = s.archive_entries + (size_t)i * k_msl_entry;
+        const uint32_t stage = rd32(e + 24);
+        if (stage == 5)
+            kernels.push_back(rd64(e));
+        else if (stage == 0)
+            vertex.push_back(rd64(e));
+    }
+    os_unfair_lock_unlock(&s.lock);
+    s.prewarm_started_ns = metal_now_ns();
+    uint32_t queued = 0, modules = 0;
+    auto queue = [&](const PsoKey &key, MetalShaderModule *vs, MetalShaderModule *ps) {
+        os_unfair_lock_lock(&s.lock);
+        const bool fresh = s.jobs.find(key) == s.jobs.end();
+        if (fresh) {
+            job_for(b, s, key, vs, ps, false, true);
+            s.prewarm_queued++;
+        }
+        os_unfair_lock_unlock(&s.lock);
+        return fresh;
+    };
+    for (uint64_t hash : kernels) {
+        if (MetalShaderModule *cs = module_for_hash(b, hash)) {
+            PsoKey key = {};
+            key.vertex = hash;
+            key.topology_class = k_compute_key;
+            queued += queue(key, cs, nullptr) ? 1u : 0u;
+        }
+    }
+    for (const PsoKey &key : keys) {
+        if (key.topology_class == k_module_key)
+            continue;
+        MetalShaderModule *vs = module_for_hash(b, key.vertex);
+        MetalShaderModule *ps = key.fragment != 0 ? module_for_hash(b, key.fragment) : nullptr;
+        if (vs == nullptr || (key.fragment != 0 && ps == nullptr))
+            continue;
+        queued += queue(key, vs, ps) ? 1u : 0u;
+    }
+    for (uint64_t hash : vertex) {
+        if (MetalShaderModule *vs = module_for_hash(b, hash)) {
+            PsoKey key = {};
+            key.vertex = hash;
+            key.topology_class = k_module_key;
+            modules += queue(key, vs, nullptr) ? 1u : 0u;
+        }
+    }
+    metal_log(b, "metal: prewarming %u pipelines (%zu listed in %s, %zu kernels) and %u vertex libraries in the "
+                 "background", queued, keys.size(), s.keys_url.path.UTF8String, kernels.size(), modules);
 }
 
 int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout *out)
@@ -936,107 +1706,63 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
     find_sources(b, s);
     const bool any = s.explicit_library != nil || s.archive_count != 0 || s.libraries.count != 0 ||
                      s.source_dirs.count != 0;
+    const bool first = s.queue == nullptr;
     os_unfair_lock_unlock(&s.lock);
     if (!any && metal_fallback_library(b) == nil)
         metal_log(b, "metal: no Xenos shader library: set HALO3_METAL_MSL_ARCHIVE (an H3MS archive) or "
                      "HALO3_METAL_LIBRARY (a metallib); every draw will be skipped");
     archive_open(b, s);
+    if (first) {
+        metal_log(b, "metal: pipelines are built by %u workers (%s)", s.worker_limit,
+                  s.async ? "draws skip a pipeline not ready within the frame's wait budget" : "draws wait for them");
+        prewarm_start(b, s);
+    }
     const char *prewarm = getenv("HALO3_METAL_PREWARM");
-    if (prewarm != nullptr && strcmp(prewarm, "0") != 0)
+    if (prewarm != nullptr && strcmp(prewarm, "0") != 0) {
         metal_prewarm_all_modules(b);
+    } else if (first && s.key_prewarm) {
+        // the first run of this executable on this OS: every module once into the system's shader cache, one at a
+        // time at background QoS (so the boot and the draws' compiles keep the CPU; minutes, resumed cheaply by the
+        // next run when quit before), so later pipelines (new maps, effects) find their libraries compiled
+        const char *warm = getenv("HALO3_METAL_WARM_CACHE");
+        NSURL *marker = warm != nullptr && strcmp(warm, "0") == 0 ? nil : warm_marker_url(s);
+        if (marker != nil && ![NSFileManager.defaultManager fileExistsAtPath:marker.path])
+            prewarm_modules(b, false, 1, QOS_CLASS_BACKGROUND, marker);
+    }
     out->layout = (gpu_pipeline_layout)k_metal_pipeline_layout_xenos;
     out->constants = (gpu_bind_layout)k_metal_bind_layout_constants;
     out->textures = (gpu_bind_layout)k_metal_bind_layout_textures;
     return 1;
 }
 
-// The render pipeline state of (vertex, fragment, alpha test, the state's PSO fields), from the cache or made (with a
-// vertex variant when the fragment function reads more than the vertex function writes). Fills the modules' layouts
-// from reflection the first time.
-id<MTLRenderPipelineState> render_pso(MetalBackend &b, MetalShaderModule *vs, MetalShaderModule *ps,
-                                      const s_gpu_graphics_state &state, uint32_t alpha_test)
+// Waits for a draw's job within what is left of the frame's wait budget (all of it with HALO3_METAL_ASYNC_PIPELINES=0:
+// then the draw thread builds the pipeline itself when no worker has started it). True when the job is done.
+bool job_wait(MetalBackend &b, MetalPipelineState &s, PsoJob *job)
 {
-    MetalPipelineState &s = pstate(b);
-    PsoKey key = {};
-    key.vertex = vs->hash;
-    key.fragment = ps != nullptr ? ps->hash : 0;
-    key.alpha_test = ps != nullptr && alpha_test ? 1u : 0u;
-    pso_key(b, state, key);
-    // the stage interface: what the fragment function reads that the vertex function does not write
-    if (ps != nullptr) {
-        module_interface(b, *vs, nil);
-        module_interface(b, *ps, nil);
-        if (vs->locations != ~0u && ps->locations != ~0u)
-            key.variant = ps->locations & ~vs->locations;
-    }
-    const bool point_size = state.topology == k_gpu_topology_point_list && vs->interface_known &&
-                            vs->locations != ~0u && !vs->writes_point_size;
-    if (point_size)
-        key.variant |= 1u << 31;
-    os_unfair_lock_lock(&s.lock);
-    auto found = s.psos.find(key);
-    id<MTLRenderPipelineState> pso = found != s.psos.end() ? found->second : nil;
-    os_unfair_lock_unlock(&s.lock);
-    if (pso != nil)
-        return pso;
-
+    if (job->state.load(std::memory_order_acquire) >= k_job_ready)
+        return true;
     const uint64_t started = metal_now_ns();
-    id<MTLFunction> fragment = ps != nullptr ? module_function(b, *ps, key.alpha_test) : nil;
-    uint32_t variant = key.variant;
-    for (uint32_t attempt = 0; attempt < 2; attempt++) {
-        id<MTLFunction> vertex = variant != 0 ? vertex_variant(b, *vs, variant & 0x7fffffffu, variant >> 31)
-                                              : vs->function;
-        if (vertex == nil)
-            return nil;
-        MTLRenderPipelineDescriptor *d = pso_descriptor(key, vertex, fragment);
-        if (s.lookup != nil)
-            d.binaryArchives = @[s.lookup];
-        const bool reflect = !vs->layouts_known || (ps != nullptr && !ps->layouts_known);
-        NSError *error = nil;
-        MTLAutoreleasedRenderPipelineReflection reflection = nil;
-        pso = reflect ? [b.device newRenderPipelineStateWithDescriptor:d
-                                                               options:MTLPipelineOptionBindingInfo |
-                                                                       MTLPipelineOptionBufferTypeInfo
-                                                            reflection:&reflection error:&error]
-                      : [b.device newRenderPipelineStateWithDescriptor:d error:&error];
-        if (pso != nil) {
-            if (reflect) {
-                os_unfair_lock_lock(&s.lock);
-                if (!vs->layouts_known)
-                    fill_layouts(*vs, reflection.vertexBindings);
-                if (ps != nullptr && !ps->layouts_known)
-                    fill_layouts(*ps, reflection.fragmentBindings);
-                os_unfair_lock_unlock(&s.lock);
-            }
-            // pipelines without a fragment stage that writes color (depth only, or every write mask off) make
-            // the archive fail to serialize ("expecting 'fragment' stage"): they are left out
-            bool writes_color = false;
-            for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; i++)
-                writes_color = writes_color || (key.color_formats[i] != 0 && key.blend[i][7] != 0);
-            if (fragment != nil && writes_color)
-                archive_add_render(b, d);
-            break;
+    if (!s.async) {
+        job_finish_here(b, s, job);
+    } else {
+        if (s.budget_serial != b.frame_serial) {
+            s.budget_serial = b.frame_serial;
+            s.budget_used_ns = 0;
         }
-        const uint32_t missing = mismatched_locations(error);
-        if (attempt == 0 && missing != 0 && (missing & ~(variant & 0x7fffffffu)) != 0) {
-            variant |= missing; // the fragment function's source was not at hand: the error names what is missing
-            continue;
-        }
-        metal_log(b, "metal: render pipeline %016llx / %016llx: %s", (unsigned long long)key.vertex,
-                  (unsigned long long)key.fragment,
-                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
-        return nil;
+        const uint64_t left = s.budget_used_ns < s.wait_budget_ns ? s.wait_budget_ns - s.budget_used_ns : 0;
+        if (left == 0)
+            return false;
+        dispatch_group_wait(job->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)left));
     }
-    b.pipelines_created.fetch_add(1);
-    const double ms = (double)(metal_now_ns() - started) * 1e-6;
-    if (b.stats_log && ms > 30.0)
-        metal_log(b, "metal: render pipeline %016llx / %016llx built in %.1f ms", (unsigned long long)key.vertex,
-                  (unsigned long long)key.fragment, ms);
+    const uint64_t waited = metal_now_ns() - started;
+    s.budget_used_ns += waited; // the draw thread's own
+    const bool done = job->state.load(std::memory_order_acquire) >= k_job_ready;
     os_unfair_lock_lock(&s.lock);
-    auto inserted = s.psos.emplace(key, pso);
-    pso = inserted.first->second;
+    s.waited++;
+    s.waited_ns += waited;
+    s.max_wait_ns = waited > s.max_wait_ns ? waited : s.max_wait_ns;
     os_unfair_lock_unlock(&s.lock);
-    return pso;
+    return done;
 }
 
 s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_gpu_shader_stage *stages,
@@ -1044,6 +1770,7 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
                                                    const s_gpu_graphics_state *state, uint32_t)
 {
     MetalBackend &b = metal(gpu);
+    MetalPipelineState &s = pstate(b);
     MetalShaderModule *vs = nullptr, *ps = nullptr;
     for (uint32_t i = 0; i < stage_count; i++) {
         switch (stages[i].stage) {
@@ -1051,74 +1778,77 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
         case k_gpu_stage_fragment: ps = shader_module(stages[i].module); break;
         default:
             // caps.geometry / caps.tessellation are 0: the frontend does not ask for these
-            report_once(b, pstate(b).reported_stages,
-                        "metal: geometry / tessellation stages are not supported (pipeline skipped)");
+            report_once(b, s.reported_stages, "metal: geometry / tessellation stages are not supported (pipeline skipped)");
             return nullptr;
         }
     }
-    if (vs == nullptr || vs->function == nil || (ps != nullptr && ps->function == nil) ||
+    if (vs == nullptr || !module_usable(b, *vs) || (ps != nullptr && !module_usable(b, *ps)) ||
         layout != (gpu_pipeline_layout)k_metal_pipeline_layout_xenos)
         return nullptr;
     // xe_state: fragcoord_offset[0] carries alpha_test_enable (specialization constant 0) for Xenos pipelines
-    const uint32_t alpha_test = state->fragcoord_offset[0] != 0 ? 1u : 0u;
-    id<MTLRenderPipelineState> pso = render_pso(b, vs, ps, *state, alpha_test);
-    if (pso == nil)
+    PsoKey key = {};
+    key.vertex = vs->hash;
+    key.fragment = ps != nullptr ? ps->hash : 0;
+    key.alpha_test = ps != nullptr && state->fragcoord_offset[0] != 0 ? 1u : 0u;
+    pso_key(b, *state, key);
+    os_unfair_lock_lock(&s.lock);
+    PsoJob *job = job_for(b, s, key, vs, ps, true, false);
+    os_unfair_lock_unlock(&s.lock);
+    const bool done = job_wait(b, s, job);
+    if (done && job->state.load(std::memory_order_acquire) == k_job_failed)
         return nullptr;
     MetalPipeline *p = new (std::nothrow) MetalPipeline{};
     if (p == nullptr)
         return nullptr;
     p->bind_point = k_gpu_bind_graphics;
-    p->render = pso;
     metal_pipeline_dynamic_state(b, *state, *p);
-    p->layouts[0][0] = layout_of(vs, 0);
-    p->layouts[0][1] = layout_of(vs, 1);
-    p->layouts[1][0] = layout_of(ps, 0);
-    p->layouts[1][1] = layout_of(ps, 1);
     p->hashes[0] = vs->hash;
     p->hashes[1] = ps != nullptr ? ps->hash : 0;
+    os_unfair_lock_lock(&s.lock);
+    const uint32_t now = job->state.load(std::memory_order_acquire);
+    if (now == k_job_ready) {
+        publish(*job, *p);
+    } else if (now != k_job_failed) {
+        // not ready within the budget: draws with it are skipped until the worker publishes its state
+        job->waiters.push_back(p);
+        s.pending.emplace(p, job);
+        s.deferred++;
+    }
+    os_unfair_lock_unlock(&s.lock);
+    if (now == k_job_failed) {
+        delete p;
+        return nullptr;
+    }
     return reinterpret_cast<s_gpu_pipeline *>(p);
 }
 
+// Always waited for (a memexport dispatch skipped would lose the memory it writes): built here when no worker has
+// started it (a prewarmed kernel is ready).
 gpu_pipeline_handle op_compute_pipeline_create_handle(s_gpu_backend *gpu, gpu_shader module, const char *,
                                                       gpu_pipeline_layout)
 {
     MetalBackend &b = metal(gpu);
     MetalShaderModule *cs = shader_module(module);
-    if (cs == nullptr || cs->function == nil || cs->type != MTLFunctionTypeKernel)
+    if (cs == nullptr || !module_usable(b, *cs) || cs->type != MTLFunctionTypeKernel)
         return GPU_NULL_HANDLE;
     MetalPipelineState &s = pstate(b);
-    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-    d.computeFunction = cs->function;
-    if (s.lookup != nil)
-        d.binaryArchives = @[s.lookup];
-    const bool reflect = !cs->layouts_known;
-    NSError *error = nil;
-    MTLAutoreleasedComputePipelineReflection reflection = nil;
-    id<MTLComputePipelineState> state =
-        [b.device newComputePipelineStateWithDescriptor:d
-                                                options:reflect ? MTLPipelineOptionBindingInfo |
-                                                                      MTLPipelineOptionBufferTypeInfo
-                                                                : MTLPipelineOptionNone
-                                             reflection:reflect ? &reflection : nullptr error:&error];
-    if (state == nil) {
-        metal_log(b, "metal: compute pipeline %016llx: %s", (unsigned long long)cs->hash,
-                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
+    PsoKey key = {};
+    key.vertex = cs->hash;
+    key.topology_class = k_compute_key;
+    os_unfair_lock_lock(&s.lock);
+    PsoJob *job = job_for(b, s, key, cs, nullptr, true, false);
+    os_unfair_lock_unlock(&s.lock);
+    job_finish_here(b, s, job);
+    if (job->state.load(std::memory_order_acquire) != k_job_ready)
         return GPU_NULL_HANDLE;
-    }
-    if (reflect) {
-        os_unfair_lock_lock(&s.lock);
-        if (!cs->layouts_known)
-            fill_layouts(*cs, reflection.bindings);
-        os_unfair_lock_unlock(&s.lock);
-    }
-    archive_add_compute(b, d);
-    b.pipelines_created.fetch_add(1);
     MetalPipelineHandle *h = new (std::nothrow) MetalPipelineHandle{};
     if (h == nullptr)
         return GPU_NULL_HANDLE;
-    h->compute = state;
+    h->compute = job->compute;
+    os_unfair_lock_lock(&s.lock);
     h->layouts[0] = layout_of(cs, 0);
     h->layouts[1] = layout_of(cs, 1);
+    os_unfair_lock_unlock(&s.lock);
     return (gpu_pipeline_handle)(void *)h;
 }
 
@@ -1139,7 +1869,31 @@ s_gpu_pipeline *op_pipeline_adopt(s_gpu_backend *, gpu_pipeline_handle handle, g
     return reinterpret_cast<s_gpu_pipeline *>(p);
 }
 
-void op_pipeline_destroy(s_gpu_backend *, s_gpu_pipeline *pipeline) { delete metal_pipeline(pipeline); }
+// A pipeline still waiting for its job is taken off the job first (the worker would publish into it).
+void op_pipeline_destroy(s_gpu_backend *gpu, s_gpu_pipeline *pipeline)
+{
+    MetalPipeline *p = metal_pipeline(pipeline);
+    if (p == nullptr)
+        return;
+    if (metal(gpu).pipeline_state == nullptr) {
+        delete p;
+        return;
+    }
+    MetalPipelineState &s = *metal(gpu).pipeline_state;
+    os_unfair_lock_lock(&s.lock);
+    auto found = s.pending.find(p);
+    if (found != s.pending.end()) {
+        std::vector<MetalPipeline *> &w = found->second->waiters;
+        for (auto i = w.begin(); i != w.end(); ++i)
+            if (*i == p) {
+                w.erase(i);
+                break;
+            }
+        s.pending.erase(found);
+    }
+    os_unfair_lock_unlock(&s.lock);
+    delete p;
+}
 
 gpu_bind_layout op_pipeline_bind_layout(const s_gpu_backend *, const s_gpu_pipeline *pipeline, uint32_t set)
 {
@@ -1238,11 +1992,33 @@ void metal_pipeline_shutdown(MetalBackend &b)
     if (s == nullptr)
         return;
     s->prewarm_cancel.store(1);
-    dispatch_group_wait(s->prewarm_group, DISPATCH_TIME_FOREVER); // its blocks use the backend
+    dispatch_group_wait(s->prewarm_group, DISPATCH_TIME_FOREVER); // its blocks (prewarm, workers) use the backend
     if (s->queue != nullptr) {
         MetalBackend *backend = &b;
-        dispatch_sync(s->queue, ^{ archive_serialize(*backend, *backend->pipeline_state); });
+        dispatch_sync(s->queue, ^{
+            MetalPipelineState &q = *backend->pipeline_state;
+            for (ArchiveFile &a : q.archives)
+                archive_serialize(*backend, q, a);
+            if (q.keys_file != nullptr)
+                fclose(q.keys_file);
+            q.keys_file = nullptr;
+        });
     }
+    if (b.stats_log)
+        metal_log(b, "metal: pipelines: %u built, %u failed, %u deferred, %u waited for (%.1f ms); archives %u + %u "
+                     "pipelines added, %u left out",
+                  s->built, s->failed, s->deferred, s->waited, (double)s->waited_ns * 1e-6, s->archives[0].recorded,
+                  s->archives[1].recorded, s->archives[0].dropped + s->archives[1].dropped);
+    for (auto &entry : s->jobs) {
+        if (entry.second->state.load() < k_job_ready)
+            dispatch_group_leave(entry.second->done); // never run (cancelled): balance the group before it goes
+        delete entry.second; // pipelines still waiting keep a nil state (the frontend destroys them)
+    }
+    s->jobs.clear();
+    s->pending.clear();
+    for (auto &entry : s->loads)
+        delete entry.second;
+    s->loads.clear();
     for (auto &entry : s->modules)
         delete entry.second;
     s->modules.clear();

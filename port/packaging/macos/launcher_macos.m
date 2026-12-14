@@ -8,7 +8,7 @@
 //   <data>/default.pe                     xex2pe <disc>/default.xex
 //   <data>/shaders/halo3_shaders.pack     shaderpack --xenos --xenos-abi 5 --all
 //   <data>/shaders/halo3_xenos.msl.pack   H3MS archive: MSL per Xenos module (bundled spirv-cross; see below)
-//   <data>/shaders/msl-cache/msl1/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py
+//   <data>/shaders/msl-cache/msl2/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py
 //   <data>/setup.ready                    "1\n<disc path>\n" (first line is SETUP_VERSION)
 //   <data>/launcher.plist                 { DiscPath, Source, SetupVersion }
 //   <data>/setup.log                      tool output
@@ -19,7 +19,9 @@
 //   Halo3Launcher --print-launch [--data <dir>]  print the game command/environment instead of launching
 // HALO3_TOOLS_DIR overrides where xiso, xex2pe and shaderpack are found (default: Contents/MacOS);
 // HALO3_METAL_TOOLS_DIR overrides where spirv-cross is found (default: the tools directory).
-// The game receives the MSL archive path in HALO3_METAL_MSL_ARCHIVE.
+// The game receives the MSL archive path in HALO3_METAL_MSL_ARCHIVE. (No setup-time Metal shader cache warm-up: the
+// system's Metal shader cache is per executable, so a compile in this process does not reach the game; the game warms
+// its own cache in the background on its first run, port/sdk/d3d/metal_pipeline.mm.)
 // The game runs on the native Metal renderer only (HALO3_RENDERER=metal, HALO3_RENDERER_FALLBACK=0).
 
 #import <Cocoa/Cocoa.h>
@@ -283,7 +285,7 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 // control and tessellation evaluation modules are absent (no Metal stage); modules spirv-cross could not
 // translate are absent and listed in <archive>.failures.txt.
 
-static NSString *const kMslCacheTag = @"msl1";   // shaders.py CACHE_TAG
+static NSString *const kMslCacheTag = @"msl2";   // shaders.py CACHE_TAG (bump when flags or post-processing change)
 // Keep identical to SPIRV_CROSS_FLAGS in port/tools/metal/shaders.py.
 static NSArray<NSString *> *SpirvCrossFlags(void) {
     return @[ @"--msl", @"--msl-version", @"30000", @"--msl-argument-buffers", @"--msl-argument-buffer-tier", @"1",
@@ -396,6 +398,16 @@ static NSArray<MslModule *> *ReadXenosPack(NSString *path, uint32_t *packCrc, NS
 
 static const char *SpirvStageName(uint32_t model) { return model == 0 ? "vert" : model == 4 ? "frag" : "comp"; }
 
+// Text fix-ups of spirv-cross output; keep identical to postprocess() in port/tools/metal/shaders.py (the archives
+// both write must match byte for byte). SPIRV-Cross emits its NoContraction helpers (spvFMul/spvFAdd/spvFSub, ...)
+// as [[clang::optnone]] functions so the compiler cannot fuse them; optnone also forces a real call and register
+// spills for every multiply/add (~5x slower Xenos fragment shaders on Apple GPUs). The helpers already spell the
+// exact operation (fma(l, r, 0), ...), which the compiler may not contract or fold without fast math, so plain
+// inline keeps the same results.
+static NSString *PostprocessMsl(NSString *msl) {
+    return [msl stringByReplacingOccurrencesOfString:@"[[clang::optnone]]" withString:@"inline"];
+}
+
 // Runs spirv-cross for one module into the cache (atomic). Returns nil on success, else the error text.
 static NSString *TranslateModule(NSString *spirvCross, MslModule *m, NSString *cacheDir, NSString *workDir) {
     NSString *cached = [cacheDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"metal"]];
@@ -430,8 +442,18 @@ static NSString *TranslateModule(NSString *spirvCross, MslModule *m, NSString *c
         return text.length ? [@"spirv-cross: " stringByAppendingString:text]
                            : [NSString stringWithFormat:@"spirv-cross: exit status %d", status];
     }
-    // No MSL post-processing is needed for spirv-cross 1.4.363 output (shaders.py postprocess() is the identity).
+    // The same post-processing as shaders.py postprocess() (PostprocessMsl), before the text enters the cache.
     NSError *fsError = nil;
+    NSString *msl = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:&fsError];
+    if (!msl) {
+        [fm removeItemAtPath:out error:nil];
+        return [@"cannot read the spirv-cross output: " stringByAppendingString:fsError.localizedDescription ?: @"?"];
+    }
+    NSString *fixed = PostprocessMsl(msl);
+    if (![fixed isEqualToString:msl] && ![fixed writeToFile:out atomically:NO encoding:NSUTF8StringEncoding error:&fsError]) {
+        [fm removeItemAtPath:out error:nil];
+        return fsError.localizedDescription ?: @"cannot write the post-processed shader";
+    }
     if (!ReplaceItem(out, cached, &fsError)) return fsError.localizedDescription ?: @"cannot publish the cache entry";
     return nil;
 }
