@@ -112,6 +112,15 @@ struct UtilityKeyHash {
     size_t operator()(const UtilityKey &k) const { return gpu_hash_bytes(2166136261u, &k, sizeof(k)); }
 };
 
+// The copies recorded into the open blit encoder (resources by address, not retained).
+struct BlitBatch {
+    static constexpr uint32_t k_max = 32;
+    __unsafe_unretained id<MTLBlitCommandEncoder> encoder;
+    const void *reads[k_max];
+    const void *writes[k_max];
+    uint32_t read_count = 0, write_count = 0;
+};
+
 } // namespace
 
 struct MetalCommandState {
@@ -130,8 +139,10 @@ struct MetalCommandState {
     MTLIndexType index_type = MTLIndexTypeUInt16;
     RenderCache render;
     ComputeCache computing;
+    BlitBatch blit;
     uint32_t encoder_serial = 0;
     MTLRenderPassDescriptor *pass;
+    uint32_t pass_pending = 0;          // a rendering is begun and its encoder not made yet (render_encoder)
     uint32_t color_count = 0;           // attachments of the open rendering
     uint32_t color_formats[GPU_MAX_COLOR_ATTACHMENTS] = {};
     uint32_t depth_format = 0, stencil_format = 0;   // MTLPixelFormat of the open rendering
@@ -156,7 +167,7 @@ struct MetalCommandState {
     uint32_t residency_dirty = 0;
     uint32_t residency_reported = 0;
     // per-frame counters (HALO3_METAL_STATS logs them with the core's timings)
-    uint32_t draws = 0, draws_skipped = 0, passes = 0, dispatches = 0, clears = 0, copies = 0;
+    uint32_t draws = 0, draws_skipped = 0, passes = 0, passes_skipped = 0, blits = 0, dispatches = 0, clears = 0, copies = 0;
     // reports
     uint32_t reported_draw = 0, reported_memory = 0, reported_copy = 0, reported_clear = 0, reported_vertex = 0;
 };
@@ -283,6 +294,8 @@ void op_buffer_retire(s_gpu_backend *gpu, s_gpu_buffer *buffer)
 
 // ---- encoders ----
 
+void op_cmd_end_rendering(s_gpu_backend *gpu);
+
 void fence_wait_render(MetalCommandState &c, id<MTLRenderCommandEncoder> encoder)
 {
     if (c.fence_pending) {
@@ -307,22 +320,69 @@ id<MTLComputeCommandEncoder> compute_encoder(MetalBackend &b, MetalCommandState 
     return encoder;
 }
 
-id<MTLBlitCommandEncoder> blit_encoder(MetalBackend &b, MetalCommandState &c)
+bool blit_listed(const BlitBatch &batch, const void *const *list, uint32_t count, const void *resource)
 {
+    for (uint32_t i = 0; i < count; i++)
+        if (list[i] == resource)
+            return true;
+    return false;
+}
+
+// The frame's blit encoder for one copy from `source` to `destination` (resources; nil: none). Consecutive copies
+// share one blit encoder (cmd_copy_* no longer end it), except a copy that reads or writes what an earlier copy of the
+// encoder wrote, or writes what one read: that one starts a new encoder, so the order of dependent copies is the
+// order of encoders, as before the batching.
+id<MTLBlitCommandEncoder> blit_encoder(MetalBackend &b, MetalCommandState &c, id<MTLResource> source,
+                                       id<MTLResource> destination)
+{
+    BlitBatch &batch = c.blit;
+    const void *src = (__bridge const void *)source, *dst = (__bridge const void *)destination;
+    if (b.blit_encoder != nil && b.blit_encoder == batch.encoder &&
+        ((src != nullptr && blit_listed(batch, batch.writes, batch.write_count, src)) ||
+         (dst != nullptr && (blit_listed(batch, batch.writes, batch.write_count, dst) ||
+                             blit_listed(batch, batch.reads, batch.read_count, dst))) ||
+         batch.read_count >= BlitBatch::k_max || batch.write_count >= BlitBatch::k_max))
+        metal_end_encoders(b);
     const bool fresh = b.blit_encoder == nil;
     id<MTLBlitCommandEncoder> encoder = metal_blit_encoder(b);
-    if (encoder != nil && fresh && c.fence_pending) {
+    if (encoder == nil)
+        return nil;
+    if (fresh && c.fence_pending) {
         [encoder waitForFence:c.fence];
         c.fence_pending = 0;
     }
+    if (fresh || encoder != batch.encoder) {
+        batch = BlitBatch{};
+        batch.encoder = encoder;
+    }
+    if (src != nullptr && !blit_listed(batch, batch.reads, batch.read_count, src))
+        batch.reads[batch.read_count++] = src;
+    if (dst != nullptr && !blit_listed(batch, batch.writes, batch.write_count, dst))
+        batch.writes[batch.write_count++] = dst;
+    c.blits++;
     return encoder;
 }
 
+// Before a transfer: ends the rendering (begun or still to be made) but leaves an open blit encoder to the next copy.
+void end_rendering_for_transfer(MetalBackend &b, MetalCommandState &c)
+{
+    if (b.render_encoder != nil || c.pass_pending || b.rendering)
+        op_cmd_end_rendering(&b.base);
+}
+
+// After a copy into a buffer: shaders read buffers by address (no hazard tracking), so the next encoder this file
+// opens waits for the fence.
 void blit_done(MetalCommandState &c, id<MTLBlitCommandEncoder> encoder)
 {
     [encoder updateFence:c.fence];
     c.fence_pending = 1;
 }
+
+// After a copy into a texture: textures are hazard-tracked (attachments, direct bindings, and the useResources of
+// argument-buffer textures), so readers already wait for this copy, and only for it. No fence: a fence would make
+// the next render pass wait at its vertex stage for every earlier blit, also those it does not read, and keep the
+// tile passes' vertex work from overlapping unrelated resolve copies.
+void blit_wrote_texture(MetalCommandState &) {}
 
 // ---- bind groups ----
 
@@ -590,6 +650,28 @@ void apply_viewport_scissor(MetalBackend &b, MetalCommandState &c, id<MTLRenderC
 // fragment hash, vertex or index count, instances]) for Metal System Trace / Instruments (profiling only).
 static int g_debug_label = -1;
 static std::string g_debug_text;
+// The open rendering's encoder, made from MetalCommandState::pass when the rendering has none yet; nil outside a
+// rendering (also after a helper pass or copy ended it: metal_end_encoders clears MetalBackend::rendering).
+id<MTLRenderCommandEncoder> render_encoder(MetalBackend &b, MetalCommandState &c)
+{
+    if (b.render_encoder != nil || !c.pass_pending)
+        return b.render_encoder;
+    c.pass_pending = 0;
+    if (!b.rendering || !b.recording || b.command_buffer == nil || b.compute_encoder != nil || b.blit_encoder != nil)
+        return nil;
+    id<MTLRenderCommandEncoder> encoder = [b.command_buffer renderCommandEncoderWithDescriptor:c.pass];
+    if (encoder == nil) {
+        metal_log(b, "metal: no render encoder (%ux%u)", b.rendering_width, b.rendering_height);
+        return nil;
+    }
+    b.render_encoder = encoder;
+    render_cache_reset(c, encoder, b.rendering_width, b.rendering_height);
+    c.passes++;
+    fence_wait_render(c, encoder);
+    occlusion_resume(b, c);
+    return encoder;
+}
+
 void op_cmd_end_rendering(s_gpu_backend *gpu)
 {
     MetalBackend &b = metal(gpu);
@@ -603,6 +685,10 @@ void op_cmd_end_rendering(s_gpu_backend *gpu)
     g_debug_text.clear();
     if (b.render_encoder != nil)
         occlusion_suspend(b, c);
+    if (c.pass_pending) {
+        c.pass_pending = 0;
+        c.passes_skipped++;
+    }
     metal_end_encoders(b);
     c.render = RenderCache{};
 }
@@ -672,26 +758,22 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
     pass.renderTargetWidth = width;
     pass.renderTargetHeight = height;
     pass.visibilityResultBuffer = c.occlusion[b.frame_index].buffer;
-    id<MTLRenderCommandEncoder> encoder = [b.command_buffer renderCommandEncoderWithDescriptor:pass];
-    if (encoder == nil) {
-        metal_log(b, "metal: no render encoder (%ux%u)", width, height);
-        return;
-    }
     c.color_count = color_count;
     c.depth_format = depth_aspect ? (uint32_t)d->texture.pixelFormat : 0u;
     c.stencil_format = stencil_aspect ? (uint32_t)d->texture.pixelFormat : 0u;
-    b.render_encoder = encoder;
     b.rendering = 1;
     b.rendering_width = width;
     b.rendering_height = height;
-    render_cache_reset(c, encoder, width, height);
-    c.passes++;
-    fence_wait_render(c, encoder);
     c.viewport = MTLViewport{ 0, 0, (double)width, (double)height, 0, 1 };
     c.scissor[0] = c.scissor[1] = 0;
     c.scissor[2] = (int32_t)width;
     c.scissor[3] = (int32_t)height;
-    occlusion_resume(b, c);
+    // The encoder is made by the pass's first draw or clear (render_encoder): a pass that only loads and stores its
+    // attachments and draws nothing (ended by a copy, a helper pass or the next pass) costs no tile load / store of
+    // full-size attachments. A pass whose load action clears is made now, as the clear is its whole effect.
+    c.pass_pending = 1;
+    if (flags & (k_gpu_clear_color | k_gpu_clear_depth | k_gpu_clear_stencil))
+        render_encoder(b, c);
 }
 
 void op_cmd_set_viewport(s_gpu_backend *gpu, float x, float y, float width, float height, float min_depth,
@@ -837,7 +919,7 @@ void op_cmd_clear_attachments(s_gpu_backend *gpu, const s_gpu_clear *clear, cons
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
-    id<MTLRenderCommandEncoder> encoder = b.render_encoder;
+    id<MTLRenderCommandEncoder> encoder = render_encoder(b, c);
     if (encoder == nil || clear == nullptr)
         return;
     UtilityKey key = {};
@@ -965,6 +1047,10 @@ bool copy_draw(MetalBackend &b, MetalCommandState &c, MetalImage *source, int32_
     id<MTLRenderCommandEncoder> encoder = [b.command_buffer renderCommandEncoderWithDescriptor:pass];
     if (encoder == nil)
         return false;
+    if (g_debug_label > 0)
+        encoder.label = [NSString stringWithFormat:@"copy draw %ux%u -> %ux%u f%u -> f%u", w, h, dw, dh,
+                                                   (unsigned)source->texture.pixelFormat,
+                                                   (unsigned)destination.pixelFormat];
     fence_wait_render(c, encoder);
     const double lw = (double)(destination.width >> level ? destination.width >> level : 1);
     const double lh = (double)(destination.height >> level ? destination.height >> level : 1);
@@ -1002,14 +1088,14 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t s
                            (uint64_t)sy + height <= source->desc.height && dx >= 0 && dy >= 0 &&
                            (uint64_t)dx + dw <= mip_w && (uint64_t)dy + dh <= mip_h;
     if (source->texture.pixelFormat == destination->texture.pixelFormat && dw == width && dh == height && in_bounds) {
-        op_cmd_end_rendering(gpu);
-        id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+        end_rendering_for_transfer(b, c);
+        id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, source->texture, destination->texture);
         if (blit == nil)
             return;
         [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0)
                    sourceSize:MTLSizeMake(width, height, 1) toTexture:destination->texture destinationSlice:layer
              destinationLevel:level destinationOrigin:MTLOriginMake(dx, dy, 0)];
-        blit_done(c, blit);
+        blit_wrote_texture(c);
         return;
     }
     if (copy_draw(b, c, source, sx, sy, width, height, destination->texture, level, layer, dx, dy, dw, dh))
@@ -1024,11 +1110,11 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t s
         id<MTLTexture> scratch = [b.device newTextureWithDescriptor:d];
         if (scratch != nil && copy_draw(b, c, source, sx, sy, width, height, scratch, 0, 0, 0, 0, dw, dh)) {
             metal_retire_object(b, scratch);
-            id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+            id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, scratch, destination->texture);
             [blit copyFromTexture:scratch sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                        sourceSize:MTLSizeMake(dw, dh, 1) toTexture:destination->texture destinationSlice:layer
                  destinationLevel:level destinationOrigin:MTLOriginMake(dx, dy, 0)];
-            blit_done(c, blit);
+            blit_wrote_texture(c);
             return;
         }
     }
@@ -1050,15 +1136,15 @@ void op_cmd_copy_depth(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t s
                   destination->desc.format);
         return;
     }
-    op_cmd_end_rendering(gpu);
-    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+    end_rendering_for_transfer(b, c);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, source->texture, destination->texture);
     if (blit == nil)
         return;
     // depth and stencil (Depth32Float_Stencil8 copies both where both images have them)
     [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(sx, sy, 0)
                sourceSize:MTLSizeMake(width, height, 1) toTexture:destination->texture destinationSlice:0
          destinationLevel:0 destinationOrigin:MTLOriginMake(dx, dy, 0)];
-    blit_done(c, blit);
+    blit_wrote_texture(c);
 }
 
 void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source_handle, s_gpu_image *destination_handle,
@@ -1075,7 +1161,7 @@ void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source_handle, s_gpu_ima
                   destination->desc.format);
         return;
     }
-    op_cmd_end_rendering(gpu);
+    end_rendering_for_transfer(b, c);
     id<MTLBlitCommandEncoder> blit = nil;
     for (uint32_t i = 0; i < count; i++) {
         const s_gpu_copy_rect &r = rects[i];
@@ -1092,7 +1178,7 @@ void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source_handle, s_gpu_ima
         if (dy + h > (int64_t)destination->desc.height) h = (int64_t)destination->desc.height - dy;
         if (w <= 0 || h <= 0)
             continue;
-        if (blit == nil && (blit = blit_encoder(b, c)) == nil)
+        if (blit == nil && (blit = blit_encoder(b, c, source->texture, destination->texture)) == nil)
             return;
         [blit copyFromTexture:source->texture sourceSlice:0 sourceLevel:0
                  sourceOrigin:MTLOriginMake((NSUInteger)sx, (NSUInteger)sy, 0)
@@ -1100,7 +1186,7 @@ void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source_handle, s_gpu_ima
              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake((NSUInteger)dx, (NSUInteger)dy, 0)];
     }
     if (blit != nil)
-        blit_done(c, blit);
+        blit_wrote_texture(c);
 }
 
 void op_cmd_copy_buffer(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t source_offset, s_gpu_buffer *destination,
@@ -1110,8 +1196,8 @@ void op_cmd_copy_buffer(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t sourc
     MetalCommandState &c = cstate(b);
     if (!b.recording || source == nullptr || destination == nullptr || size == 0)
         return;
-    op_cmd_end_rendering(gpu);
-    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+    end_rendering_for_transfer(b, c);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, metal_buffer(source)->buffer, metal_buffer(destination)->buffer);
     if (blit == nil)
         return;
     [blit copyFromBuffer:metal_buffer(source)->buffer sourceOffset:source_offset
@@ -1131,14 +1217,14 @@ void op_cmd_copy_buffer_to_image(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint3
     const uint32_t texels = row_length != 0 ? row_length : width;
     const uint32_t row = (texels + f.block_width - 1) / f.block_width * f.bytes_per_block;
     const uint32_t rows = (height + f.block_height - 1) / f.block_height;
-    op_cmd_end_rendering(gpu);
-    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+    end_rendering_for_transfer(b, c);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, metal_buffer(buffer)->buffer, image->texture);
     if (blit == nil)
         return;
     [blit copyFromBuffer:metal_buffer(buffer)->buffer sourceOffset:offset sourceBytesPerRow:row
          sourceBytesPerImage:row * rows sourceSize:MTLSizeMake(width, height, 1) toTexture:image->texture
             destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    blit_done(c, blit);
+    blit_wrote_texture(c);
 }
 
 void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image_handle, uint32_t level, uint32_t layer, int32_t x,
@@ -1154,8 +1240,8 @@ void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image_handle, 
     const uint32_t bytes = depth ? 4u : f.bytes_per_block;
     const uint32_t row = (width + f.block_width - 1) / f.block_width * bytes;
     const uint32_t rows = (height + f.block_height - 1) / f.block_height;
-    op_cmd_end_rendering(gpu);
-    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+    end_rendering_for_transfer(b, c);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, image->texture, metal_buffer(buffer)->buffer);
     if (blit == nil)
         return;
     [blit copyFromTexture:image->texture sourceSlice:layer sourceLevel:level sourceOrigin:MTLOriginMake(x, y, 0)
@@ -1172,8 +1258,8 @@ void op_cmd_readback(s_gpu_backend *gpu, s_gpu_render_target *handle)
     MetalRenderTarget *target = metal_render_target(handle);
     if (!b.recording || target == nullptr)
         return;
-    op_cmd_end_rendering(gpu);
-    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c);
+    end_rendering_for_transfer(b, c);
+    id<MTLBlitCommandEncoder> blit = blit_encoder(b, c, target->color->texture, target->readback->buffer);
     if (blit == nil)
         return;
     [blit copyFromTexture:target->color->texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -1376,7 +1462,7 @@ void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_co
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
-    id<MTLRenderCommandEncoder> encoder = b.render_encoder;
+    id<MTLRenderCommandEncoder> encoder = vertex_count != 0 && instance_count != 0 ? render_encoder(b, c) : nil;
     if (encoder == nil || vertex_count == 0 || instance_count == 0 || !prepare_draw(b, c, encoder)) {
         c.draws_skipped++;
         return;
@@ -1396,7 +1482,8 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
-    id<MTLRenderCommandEncoder> encoder = b.render_encoder;
+    id<MTLRenderCommandEncoder> encoder =
+        index_count != 0 && instance_count != 0 && c.index_buffer != nil ? render_encoder(b, c) : nil;
     if (encoder == nil || index_count == 0 || instance_count == 0 || c.index_buffer == nil ||
         !prepare_draw(b, c, encoder)) {
         c.draws_skipped++;
@@ -1421,7 +1508,7 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
     const MetalPipeline *p = c.compute.pipeline;
     if (!b.recording || p == nullptr || p->compute == nil || groups_x == 0 || groups_y == 0 || groups_z == 0)
         return;
-    if (b.render_encoder != nil)
+    if (b.render_encoder != nil || c.pass_pending)
         op_cmd_end_rendering(gpu);
     id<MTLComputeCommandEncoder> encoder = compute_encoder(b, c);
     if (encoder == nil)
@@ -1564,6 +1651,8 @@ void metal_commands_frame_begin(MetalBackend &b, uint32_t slot)
     b.occlusion_active = 0;
     c.render = RenderCache{};
     c.computing = ComputeCache{};
+    c.blit = BlitBatch{};
+    c.pass_pending = 0;
     // a new command buffer: groups are bound again (frame groups are recycled now); pipelines stay chosen
     c.graphics.groups[0] = c.graphics.groups[1] = nullptr;
     c.compute.groups[0] = c.compute.groups[1] = nullptr;
@@ -1620,11 +1709,13 @@ void metal_commands_frame_end(MetalBackend &b, uint32_t)
 {
     MetalCommandState &c = cstate(b);
     if (b.stats_log && (b.timings.frames + 1) % 120 == 0)
-        metal_log(b, "metal: frame %llu: %u passes, %u draws (%u skipped), %u dispatches, %u pipelines made",
-                  (unsigned long long)b.timings.frames + 1, c.passes, c.draws, c.draws_skipped, c.dispatches,
+        metal_log(b, "metal: frame %llu: %u passes (%u empty skipped), %u draws (%u skipped), %u dispatches, %u copies, "
+                  "%u pipelines made", (unsigned long long)b.timings.frames + 1, c.passes, c.passes_skipped, c.draws,
+                  c.draws_skipped, c.dispatches, c.blits,
                   b.pipelines_created.load());
-    c.passes = c.draws = c.draws_skipped = c.dispatches = 0;
+    c.passes = c.passes_skipped = c.draws = c.draws_skipped = c.dispatches = c.blits = 0;
     capture_frame(b, c);
+    c.pass_pending = 0; // a rendering left open without draws: nothing to encode
     if (b.render_encoder != nil)
         occlusion_suspend(b, c);
     b.occlusion_active = 0;
