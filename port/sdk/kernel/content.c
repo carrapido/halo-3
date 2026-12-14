@@ -5,7 +5,7 @@
 //   content/<owner>/<title>/<type>/<host name>.header
 // The directory holds the package's files (the game reaches them through the mounted drive, "<root>:\mmiof.bmf"); the
 // header beside it holds the package's own file name and display name (XCONTENT_DATA). The host name is the file name
-// in lower case (the Xbox's file names ignore case, Linux's do not) with every byte but a-z 0-9 _ - and an inner .
+// in lower case (the Xbox's file names ignore case; a case-sensitive volume's do not) with every byte but a-z 0-9 _ - and an inner .
 // written as %XX, so any file name the title makes is one host directory on both hosts.
 //
 // Downloadable content (marketplace packages every profile shares: owner 0, XCONTENTTYPE_MARKETPLACE) comes from more
@@ -34,7 +34,7 @@ typedef unsigned int port_dword;
 typedef unsigned long port_size;
 
 extern char *getenv(const char *name);
-void PORT_MS_ABI Sleep(port_dword milliseconds); // kernel_linux.c, win32_windows.c
+void PORT_MS_ABI Sleep(port_dword milliseconds); // kernel_macos.c
 
 #define PORT_ERROR_SUCCESS 0ul
 #define PORT_ERROR_FILE_NOT_FOUND 2ul

@@ -638,27 +638,6 @@ static inline __vector4 port_vmx_vctsxs(__vector4 VRB, unsigned int scale)
 #define __loadunalignedvector(ptr) port_vmx_load16((ptr))
 #define __storeunalignedvector(v, ptr) port_vmx_store16((ptr), (v))
 
-#if defined(__ELF__) && !defined(__ANDROID__)
-#ifdef __cplusplus
-extern "C" {
-#endif
-extern __thread __attribute__((aligned(16), tls_model("initial-exec"))) unsigned char port_tls_vmx_regs[128 * 16];
-#ifdef __cplusplus
-}
-#endif
-PORT_VMX_INLINE __vector4 port_vmx_get_reg(int reg)
-{
-    __vector4 v;
-    __builtin_memcpy(&v, port_tls_vmx_regs + ((unsigned int)(reg & 127) << 4), 16);
-    return v;
-}
-PORT_VMX_INLINE void port_vmx_set_reg(int reg, __vector4 val)
-{
-    __builtin_memcpy(port_tls_vmx_regs + ((unsigned int)(reg & 127) << 4), &val, 16);
-}
-#define __VMXGetReg(reg) port_vmx_get_reg((reg))
-#define __VMXSetReg(reg, val) port_vmx_set_reg((reg), (val))
-#endif
 
 #endif /* !PORT_VMX128_IMPL */
 #endif /* HALO3_64BIT */

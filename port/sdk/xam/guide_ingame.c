@@ -8,11 +8,7 @@
 // The layout is under a lock of its own, taken briefly and never while calling into the guide (whose lock is taken by
 // guide_click / guide_key); the guide takes it under its own for the rows shown (guide_ingame_rows_shown), so the
 // layout's is always the inner one.
-#ifdef _WIN32
-__declspec(dllimport) char *__cdecl getenv(const char *name);
-#else
 char *getenv(const char *name);
-#endif
 
 #include "../runtime/port_cpu.h"
 #include "guide_ingame.h"

@@ -39,7 +39,7 @@ void port_protect_poisoned_data(void);
 // datum and stops, or, in the diagnostic mode (PORT_STUB_CONTINUE), reports it once, makes it accessible (it reads as
 // zeros from then on) and returns 1 so the faulting access runs again.
 int port_poisoned_access(const void *address);
-// Host page protection (crash_windows.c, crash_linux.c). port_set_page_access: read-write (1) or no access (0).
+// Host page protection (crash_macos.c). port_set_page_access: read-write (1) or no access (0).
 // port_set_page_protection: one of the PORT_ACCESS_ levels. Both round the range out to whole host pages.
 void port_set_page_access(void *address, unsigned long size, int accessible);
 enum { PORT_ACCESS_NONE, PORT_ACCESS_READ, PORT_ACCESS_READ_WRITE };
@@ -51,7 +51,7 @@ void port_set_page_protection(void *address, unsigned long size, int access);
 void port_physical_allocated(void *address, unsigned long size, unsigned long protect);
 void port_physical_released(void *address);
 
-// Cryptographically secure random bytes from the host (getrandom on Linux, RtlGenRandom on Windows). Returns 1 on
+// Cryptographically secure random bytes from the host (arc4random_buf). Returns 1 on
 // success; a host without a source reports it and stops (there is no safe fallback for key material).
 int port_host_random(void *buffer, unsigned long size);
 

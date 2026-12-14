@@ -28,7 +28,7 @@
 //                  values. Without it nothing is poisoned, so port/build/link-stage1.sh runs stubgen once for the
 //                  manifest, surveys it, and runs it again with the survey. A name the survey places at a retail
 //                  code address becomes a function stub: the game only takes its address (atexit, callbacks).
-// ELF objects name MS-mangled symbols with `!` for `@` (port/build/elf-names.sh): the analysis reads `!` as `@`, the
+// ELF objects name MS-mangled symbols with `!` for `@`: the analysis reads `!` as `@`, the
 // assembly keeps the linker's spelling, and a stub reports the MS spelling.
 //
 // Retail data the game has not defined in source yet must not read as zeros without anyone noticing. A datum whose
@@ -449,7 +449,7 @@ write_file :: proc(path, text: string) {
 	}
 }
 
-// The MS spelling of a linker name: ELF objects spell `@` as `!` (port/build/elf-names.sh).
+// The MS spelling of a linker name: ELF objects spell `@` as `!`.
 ms_name :: proc(name: string, coff, macho: bool) -> string {
 	if macho do return strings.trim_prefix(name, "_")
 	if coff || !strings.contains(name, "!") do return name

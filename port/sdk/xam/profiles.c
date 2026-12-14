@@ -10,11 +10,7 @@
 // stay usable); one that cannot be read is left alone, and no profile can be created until it can be (creating
 // rewrites it). The state is read on first use (the environment, the file) and then kept under a lock; the guide's
 // thread and the game's read and change it.
-#ifdef _WIN32
-__declspec(dllimport) char *__cdecl getenv(const char *name);
-#else
 char *getenv(const char *name);
-#endif
 
 #include "../runtime/port_cpu.h"
 #include "xam_profile.h"

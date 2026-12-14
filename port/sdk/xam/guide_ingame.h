@@ -7,9 +7,8 @@
 // window's mouse is tested against. HALO3_GUIDE_RENDER chooses how the guide shows:
 //   ingame  (default)  in the game's frame, while the game's renderer can draw it (an opening before that, at
 //                      start-up, or while it cannot, shows in the guide's own window instead: guide_host.h);
-//   window             the guide's own OS window over the game window (guide_linux.c / guide_windows.c).
-// While the in-game guide shows, the game window's keys and mouse go to it instead of the game (window_linux.c,
-// window_windows.c), as the guide's own window would take them: guide_ingame_key / guide_ingame_pointer. Headless runs
+//   window             the guide's own OS window over the game window (none on macOS: guide_host_macos.c).
+// While the in-game guide shows, the game window's keys and mouse go to it instead of the game (window_macos.mm), as the guide's own window would take them: guide_ingame_key / guide_ingame_pointer. Headless runs
 // reach the same entries through HALO3_INPUT_SCRIPT's window entries (port/sdk/input/keyboard_mouse.c).
 // HALO3_GUIDE_SHOW="<page>@<ms>,..." (diagnostics) opens sample requests for the pages Halo 3 never opens itself:
 // messagebox, devices, achievements, friends, players, messages; and makes two things happen that otherwise
@@ -17,7 +16,7 @@
 // XUserWriteAchievements (the Achievement Unlocked toast follows), "invite" delivers a sample game invite to the
 // inbox, as Live's poll would (the Game Invite toast follows) (guide_ingame.c).
 //
-// The renderer uses MSVC layout and the Linux host uses System V layout. The shared view, hit regions and toast
+// The renderer uses MSVC layout and the macOS host uses AAPCS64 layout. The shared view, hit regions and toast
 // contain only 32-bit scalars and byte arrays so their layouts match on both targets.
 #ifndef PORT_XAM_GUIDE_INGAME_H
 #define PORT_XAM_GUIDE_INGAME_H
@@ -90,7 +89,7 @@ int guide_ingame_show(unsigned long session);
 // under the guide's lock (the layout's is taken inside it, never the other way).
 int guide_ingame_rows_shown(unsigned long session, int pane, int *first, int *last);
 
-// ---- the game window's side (window_linux.c, window_windows.c; any thread) ----
+// ---- the game window's side (window_macos.mm; any thread) ----
 
 // Whether the in-game guide shows: the window's keys and mouse go to it (guide_ingame_key, guide_ingame_pointer) and
 // not to the game. The window shows its pointer and stops capturing it meanwhile.

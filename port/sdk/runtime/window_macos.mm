@@ -242,15 +242,36 @@ int main(int argc, char **argv)
 }
 
 #include "config_host.h"
+// The main display's panel: its native pixel size (the mode IOKit flags native, kDisplayModeNativeFlag), not the
+// current mode's backing size. A scaled "looks like" mode on a Retina panel has a backing store of twice its points
+// (1680x1050 points on a 2560x1600 panel is 3360x2100 pixels), larger than the panel itself. Falls back to the current
+// mode's pixels when no mode is flagged native. The refresh rate is the current mode's.
 void port_config_host_display_mode(port_display_mode *out)
 {
+    enum { native_flag = 0x02000000 }; // IOKit/graphics/IOGraphicsTypes.h kDisplayModeNativeFlag
     CGDirectDisplayID id = CGMainDisplayID();
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
     *out = {};
     if (mode) {
-        out->width = CGDisplayModeGetPixelWidth(mode);
-        out->height = CGDisplayModeGetPixelHeight(mode);
+        out->width = (unsigned)CGDisplayModeGetPixelWidth(mode);
+        out->height = (unsigned)CGDisplayModeGetPixelHeight(mode);
         out->hz = (unsigned)(CGDisplayModeGetRefreshRate(mode) + .5);
         CGDisplayModeRelease(mode);
     }
+    NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, (__bridge CFDictionaryRef)options);
+    if (!modes) return;
+    unsigned long long best = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!(CGDisplayModeGetIOFlags(candidate) & native_flag)) continue;
+        unsigned width = (unsigned)CGDisplayModeGetPixelWidth(candidate);
+        unsigned height = (unsigned)CGDisplayModeGetPixelHeight(candidate);
+        if ((unsigned long long)width * height > best) {
+            best = (unsigned long long)width * height;
+            out->width = width;
+            out->height = height;
+        }
+    }
+    CFRelease(modes);
 }

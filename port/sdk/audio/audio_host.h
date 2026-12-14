@@ -1,4 +1,4 @@
-// port/sdk/audio (both hosts): what audio_output.c needs from the host (audio_linux.c, audio_windows.c).
+// port/sdk/audio (macOS host): what audio_output.c needs from the host (audio_macos.c, audio_thread_macos.c).
 #ifndef PORT_AUDIO_HOST_H
 #define PORT_AUDIO_HOST_H
 
@@ -17,7 +17,7 @@ typedef struct port_audio_sink {
     void (*close)(void);
 } port_audio_sink;
 
-// Opens a device sink: the backend named (`forced`: "pulse", "alsa", "pipe", "wasapi", "winmm"), or the first that works.
+// Opens a device sink: the backend named (`forced`: "coreaudio"), or the first that works.
 int port_audio_host_open(const char *forced, unsigned channels, port_audio_sink *sink);
 
 void port_audio_host_thread_start(void (*main)(void));

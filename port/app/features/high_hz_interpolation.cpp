@@ -90,51 +90,6 @@ extern "C" void port_write_error(const char *text);
 extern "C" const real_matrix4x3 *render_model_get_animated_node_matrices(
     long object_index, long render_model_index, const unsigned char *region_mesh_indices, const real_matrix4x3 *object_node_matrices);
 
-#if defined(HALO3_64BIT) && defined(__ELF__)
-extern "C" bool h3_ipc_active;
-struct s_h3_ipc_interp_telemetry {
-    unsigned int seq;
-    unsigned int cinematic_blended_frames;
-    unsigned int cinematic_swoop_blended_frames;
-    unsigned int cinematic_cut_snaps;
-    unsigned int cinematic_distance_snaps;
-    float max_same_shot_step_dist;
-    float min_same_shot_cosine;
-    float last_blend_t;
-    float last_drawn_pos[3];
-    float last_published_pos[3];
-};
-static s_h3_ipc_interp_telemetry g_ipc_interp_telemetry = {0, 0, 0, 0, 0, 0.0f, 1.0f, 1.0f, {}, {}};
-
-extern "C" void h3_ipc_read_interp_telemetry(
-    unsigned int *blended, unsigned int *swoop_blended, unsigned int *cut_snaps,
-    unsigned int *distance_snaps, float *max_step_dist, float *min_cosine,
-    float *last_t, float drawn_pos[3], float published_pos[3])
-{
-    s_h3_ipc_interp_telemetry snap;
-    for (;;) {
-        unsigned int s0 = __atomic_load_n(&g_ipc_interp_telemetry.seq, __ATOMIC_ACQUIRE);
-        if (s0 & 1u)
-            continue;
-        snap = g_ipc_interp_telemetry;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        unsigned int s1 = __atomic_load_n(&g_ipc_interp_telemetry.seq, __ATOMIC_RELAXED);
-        if (s0 == s1)
-            break;
-    }
-    *blended = snap.cinematic_blended_frames;
-    *swoop_blended = snap.cinematic_swoop_blended_frames;
-    *cut_snaps = snap.cinematic_cut_snaps;
-    *distance_snaps = snap.cinematic_distance_snaps;
-    *max_step_dist = snap.max_same_shot_step_dist;
-    *min_cosine = snap.min_same_shot_cosine;
-    *last_t = snap.last_blend_t;
-    for (int i = 0; i < 3; ++i) {
-        drawn_pos[i] = snap.last_drawn_pos[i];
-        published_pos[i] = snap.last_published_pos[i];
-    }
-}
-#endif
 
 namespace {
 
@@ -1387,34 +1342,7 @@ bool record_and_blend_cameras(const s_tick_record *previous, s_tick_record *reco
         // Tick-driven (scripted / cinematic) camera: blend position, orientation, and FOV.
         // Shot/track switches and in-shot kinematic discontinuities snap cleanly instead of interpolating across cuts.
         const bool same_cinematic_shot = entry->cinematic_active && seen->cinematic_active && !seen->is_cut;
-#if defined(HALO3_64BIT) && defined(__ELF__)
-        const bool record_ipc = h3_ipc_active && user == 0 && (entry->cinematic_active || seen->cinematic_active);
-        auto write_ipc = [&](bool cut_snap, bool dist_snap, bool blended, bool swoop, float step_dist, float step_cos) {
-            const unsigned int seq = __atomic_load_n(&g_ipc_interp_telemetry.seq, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_ipc_interp_telemetry.seq, seq + 1u, __ATOMIC_RELEASE);
-            if (cut_snap) g_ipc_interp_telemetry.cinematic_cut_snaps++;
-            if (dist_snap) g_ipc_interp_telemetry.cinematic_distance_snaps++;
-            if (blended) g_ipc_interp_telemetry.cinematic_blended_frames++;
-            if (swoop) g_ipc_interp_telemetry.cinematic_swoop_blended_frames++;
-            if (same_cinematic_shot && step_dist > g_ipc_interp_telemetry.max_same_shot_step_dist)
-                g_ipc_interp_telemetry.max_same_shot_step_dist = step_dist;
-            if (same_cinematic_shot && step_cos < g_ipc_interp_telemetry.min_same_shot_cosine)
-                g_ipc_interp_telemetry.min_same_shot_cosine = step_cos;
-            g_ipc_interp_telemetry.last_blend_t = t;
-            g_ipc_interp_telemetry.last_drawn_pos[0] = result->position.x;
-            g_ipc_interp_telemetry.last_drawn_pos[1] = result->position.y;
-            g_ipc_interp_telemetry.last_drawn_pos[2] = result->position.z;
-            g_ipc_interp_telemetry.last_published_pos[0] = seen->position.x;
-            g_ipc_interp_telemetry.last_published_pos[1] = seen->position.y;
-            g_ipc_interp_telemetry.last_published_pos[2] = seen->position.z;
-            __atomic_store_n(&g_ipc_interp_telemetry.seq, seq + 2u, __ATOMIC_RELEASE);
-        };
-#endif
         if (seen->is_cut) {
-#if defined(HALO3_64BIT) && defined(__ELF__)
-            if (record_ipc)
-                write_ipc(true, false, false, false, 0.0f, 1.0f);
-#endif
             continue; // cinematic shot/track switch or hard camera cut: snap cleanly to the new pose
         }
         const float dist2 = distance_squared(&entry->position, &seen->position);
@@ -1452,13 +1380,6 @@ bool record_and_blend_cameras(const s_tick_record *previous, s_tick_record *reco
             if (location.cluster_reference.bsp_index != -1)
                 result->location = location;
         }
-#if defined(HALO3_64BIT) && defined(__ELF__)
-        if (record_ipc && (pos_moved || turned)) {
-            const bool swoop = dist2 > k_camera_cut_distance * k_camera_cut_distance ||
-                               (turned && !(cosine >= k_camera_cut_cosine));
-            write_ipc(false, false, true, swoop, step_dist, turned ? cosine : 1.0f);
-        }
-#endif
     }
     return cinematic_cut;
 }

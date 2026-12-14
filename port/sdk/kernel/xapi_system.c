@@ -258,155 +258,15 @@ port_xbox_krnl_version XboxKrnlVersion = { 2, 0, 0x17f2, 0 };
 // The two 128-byte block copy loops of xapilib's copycachelines.obj that restricted_memory_copy picks between by
 // source alignment (the game's names: restricted_memory_copy_aligned_blocks / _unaligned_blocks). They copy
 // `size` bytes, a multiple of 128, between buffers that do not overlap.
-#if defined(__linux__)
-#include <linux/futex.h>
-#include <pthread.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-#define PORT_MIRROR_COPY_MAX_HELPERS 7
-#define PORT_MIRROR_COPY_MIN_BYTES (256u * 1024u)
-#define PORT_MIRROR_COPY_WAITER (1u << 31)
-
-static struct {
-    volatile int init_state; // 0 = uninit, 1 = initing, 2 = ready
-    int num_helpers;
-    volatile int active;
-    uint32_t gen;
-    uint32_t remaining;
-    uint32_t sleepers;
-    unsigned char *dst;
-    const unsigned char *src;
-    unsigned int size;
-} g_mirror_copy;
-
-static void *mirror_copy_worker(void *arg)
-{
-    const int id = (int)(intptr_t)arg; // 1 .. num_helpers
-    uint32_t seen = 0;
-    for (;;) {
-        uint32_t gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
-        if (gen == seen) {
-            for (int spin = 0; spin < 256 && gen == seen; ++spin) {
-                port_cpu_relax();
-                gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
-            }
-            if (gen == seen) {
-                __atomic_fetch_add(&g_mirror_copy.sleepers, 1u, __ATOMIC_SEQ_CST);
-                while ((gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_SEQ_CST)) == seen)
-                    syscall(SYS_futex, &g_mirror_copy.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
-                __atomic_fetch_sub(&g_mirror_copy.sleepers, 1u, __ATOMIC_RELAXED);
-            }
-        }
-        seen = gen;
-        const unsigned int total = g_mirror_copy.size;
-        const unsigned int total_threads = (unsigned int)(g_mirror_copy.num_helpers + 1);
-        const unsigned int chunk = ((total / total_threads) + 127u) & ~127u;
-        const unsigned int start = chunk * (unsigned int)id;
-        if (start < total) {
-            unsigned int len = total - start;
-            if (id < g_mirror_copy.num_helpers && len > chunk)
-                len = chunk;
-            __builtin_memcpy(g_mirror_copy.dst + start, g_mirror_copy.src + start, len);
-        }
-        if (__atomic_fetch_sub(&g_mirror_copy.remaining, 1u, __ATOMIC_RELEASE) == (PORT_MIRROR_COPY_WAITER | 1u))
-            syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-    }
-    return NULL;
-}
-
-static void mirror_copy_init(void)
-{
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&g_mirror_copy.init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&g_mirror_copy.init_state, __ATOMIC_ACQUIRE) != 2)
-            port_cpu_relax();
-        return;
-    }
-    int threads = 4;
-    const char *env = getenv("HALO3_MIRROR_COPY_THREADS");
-    if (env && env[0]) {
-        int v = atoi(env);
-        if (v < 1)
-            v = 1;
-        if (v > PORT_MIRROR_COPY_MAX_HELPERS + 1)
-            v = PORT_MIRROR_COPY_MAX_HELPERS + 1;
-        threads = v;
-    }
-    int helpers = threads - 1;
-    int started = 0;
-    for (int i = 0; i < helpers; ++i) {
-        pthread_t th;
-        if (pthread_create(&th, NULL, mirror_copy_worker, (void *)(intptr_t)(i + 1)) == 0) {
-            pthread_detach(th);
-            ++started;
-        }
-    }
-    g_mirror_copy.num_helpers = started;
-    __atomic_store_n(&g_mirror_copy.init_state, 2, __ATOMIC_RELEASE);
-}
-
-static void restricted_memory_copy_parallel(void *destination, const void *source, unsigned int size)
-{
-    if (size < PORT_MIRROR_COPY_MIN_BYTES) {
-        __builtin_memcpy(destination, source, size);
-        return;
-    }
-    if (__builtin_expect(__atomic_load_n(&g_mirror_copy.init_state, __ATOMIC_ACQUIRE) != 2, 0))
-        mirror_copy_init();
-    const int helpers = g_mirror_copy.num_helpers;
-    if (helpers <= 0 || __atomic_exchange_n(&g_mirror_copy.active, 1, __ATOMIC_ACQUIRE) != 0) {
-        __builtin_memcpy(destination, source, size);
-        return;
-    }
-    const unsigned int total_threads = (unsigned int)(helpers + 1);
-    const unsigned int chunk = ((size / total_threads) + 127u) & ~127u;
-    g_mirror_copy.dst = (unsigned char *)destination;
-    g_mirror_copy.src = (const unsigned char *)source;
-    g_mirror_copy.size = size;
-    __atomic_store_n(&g_mirror_copy.remaining, (uint32_t)helpers, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&g_mirror_copy.gen, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&g_mirror_copy.sleepers, __ATOMIC_SEQ_CST) != 0)
-        syscall(SYS_futex, &g_mirror_copy.gen, FUTEX_WAKE_PRIVATE, helpers, NULL, NULL, 0);
-
-    const unsigned int first_len = chunk < size ? chunk : size;
-    __builtin_memcpy(destination, source, first_len);
-
-    // Helpers usually finish alongside the caller. Park if a helper was descheduled during its copy.
-    for (int spin = 0; __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0; ++spin) {
-        if (spin < 64) {
-            port_cpu_relax();
-            continue;
-        }
-        uint32_t left = __atomic_fetch_or(&g_mirror_copy.remaining, PORT_MIRROR_COPY_WAITER, __ATOMIC_ACQUIRE);
-        while (left & ~PORT_MIRROR_COPY_WAITER) {
-            syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAIT_PRIVATE, left | PORT_MIRROR_COPY_WAITER, NULL, NULL, 0);
-            left = __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE);
-        }
-        break;
-    }
-    __atomic_store_n(&g_mirror_copy.active, 0, __ATOMIC_RELEASE);
-}
-#endif
 
 int PORT_MS_ABI restricted_memory_copy_aligned_blocks(void *destination, const void *source, unsigned int size)
 {
-#if defined(__linux__)
-    restricted_memory_copy_parallel(destination, source, size);
-#else
     __builtin_memcpy(destination, source, size);
-#endif
     return 0;
 }
 
 int PORT_MS_ABI restricted_memory_copy_unaligned_blocks(void *destination, const void *source, unsigned int size)
 {
-#if defined(__linux__)
-    restricted_memory_copy_parallel(destination, source, size);
-#else
     __builtin_memcpy(destination, source, size);
-#endif
     return 0;
 }

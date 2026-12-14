@@ -1,5 +1,5 @@
-// port/sdk/audio (both hosts): the output ring, the drain thread and the sinks every host has (null, WAV file); the
-// device backends are audio_linux.c and audio_windows.c (interface: port_audio.h, host side: audio_host.h).
+// port/sdk/audio: the output ring, the drain thread and the sinks every host has (null, WAV file); the device
+// backend is audio_macos.c (Core Audio), with audio_thread_macos.c (interface: port_audio.h, host side: audio_host.h).
 //
 // The engine writes the mastering voice's 6-channel frames (FL FR FC LFE BL BR). The drain converts them for the
 // sink: 6 channels as they are, or the 5.1 to stereo fold-down XAudio2 and X3DAudio use for a stereo endpoint

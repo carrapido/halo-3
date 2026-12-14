@@ -5,7 +5,7 @@
 //   1. the variable, when the launch set it (a launch option: it always wins, and the menu cannot change it);
 //   2. halo3.ini, when one is in use (below);
 //   3. the compiled default. A new desktop INI starts with the detected display resolution and refresh rate.
-// port_config_init runs first thing in the process (entry_linux.c, entry_windows.c), before any subsystem reads its
+// port_config_init runs first thing in the process (window_macos.mm), before any subsystem reads its
 // variables: it sets each variable the launch left unset from halo3.ini, so every subsystem reads its settings as it
 // always has (getenv); the settings that apply at once (port_config_live) are read through port_config_* below
 // instead, and follow the Start Menu's Settings page (port/sdk/xam/guide.c) as it changes them. HD text, draw distance
@@ -15,8 +15,7 @@
 // Which halo3.ini (HALO3_CONFIG names one: "0" or "" for none):
 //   - portable: when the executable's folder, or the current folder, has halo3.ini or maps/mainmenu.map, that folder
 //     is the game folder: <folder>/halo3.ini, maps under it, user data in <folder>/userdata;
-//   - otherwise the user's: $XDG_CONFIG_HOME/halo3/halo3.ini (~/.config/halo3) and data in $XDG_DATA_HOME/halo3
-//     (~/.local/share/halo3) on Linux; %APPDATA%\Halo3\halo3.ini and %LOCALAPPDATA%\Halo3 on Windows.
+//   - otherwise the user's: ~/Library/Application Support/Halo3/halo3.ini, with the data in the same folder.
 // halo3.ini is used (and written with every setting and what it does when it does not exist) by a player's launch:
 // one in a desktop session that leaves the window to the game (HALO3_HEADLESS != 1, HALO3_WINDOW unset,
 // HALO3_VULKAN unset or 1). Such a launch also opens the window and the renderer (HALO3_WINDOW=1, HALO3_VULKAN=1; [display]

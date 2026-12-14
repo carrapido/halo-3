@@ -5,9 +5,6 @@
 #include "data_crt.h"
 
 #if defined(HALO3_64BIT) && defined(__SSE2__)
-#ifdef _WIN32
-#define __MM_MALLOC_H
-#endif
 #include <emmintrin.h>
 #endif
 

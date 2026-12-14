@@ -17,7 +17,7 @@
 
 typedef unsigned int port_dword;
 
-// The kernel calls the game also sees (kernel_linux.c, or win32_windows.c and the forwarded thunks).
+// The kernel calls the game also sees (kernel_macos.c).
 port_dword PORT_MS_ABI GetCurrentThreadId(void);
 void PORT_MS_ABI SetLastError(port_dword error);
 void PORT_MS_ABI Sleep(port_dword milliseconds);

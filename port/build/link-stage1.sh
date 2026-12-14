@@ -29,12 +29,13 @@ for tool in stubgen datagen; do
 done
 stubgen=$build/tools/stubgen
 
-# The SDK units the port replaces (sdk-replaced-units.txt) compile with the game but are not linked.
-obj_dirs=("$build/CMakeFiles/halo3_game.dir" "$build/CMakeFiles/halo3_runtime.dir" "$build/CMakeFiles/halo3_data.dir"
-  "$build/CMakeFiles/halo3_gpu.dir" "$build/CMakeFiles/halo3_sdk.dir")
-[ -d "$build/CMakeFiles/halo3_botnav.dir" ] && obj_dirs+=("$build/CMakeFiles/halo3_botnav.dir")
-find "${obj_dirs[@]}" -name '*.obj' -o -name '*.o' \
-  | grep -v '/CMakeFiles/[^/]*\.dir/CMakeC' \
+# The objects of the current CMake targets (BUILD_DIR/stage1-objects.txt, written by CMakeLists.txt), never a scan of
+# the object directories, which keep the objects of renamed or deleted sources. The SDK units the port replaces
+# (sdk-replaced-units.txt) compile with the game but are not linked.
+if [ ! -f "$build/stage1-objects.txt" ]; then
+  echo "link-stage1: no $build/stage1-objects.txt (re-run cmake)" >&2; exit 1
+fi
+grep -v '^$' "$build/stage1-objects.txt" \
   | awk -v game="$build/CMakeFiles/halo3_game.dir/" '
       FNR == NR { if ($0 !~ /^#/ && NF) units["/" $1] = 1; next }
       index($0, game) == 1 {
@@ -56,7 +57,7 @@ format=macho-arm64; exe=$build/halo3; stubs=$out/stubs.o
 macho_ld=${LD64_LLD:-ld64.lld}
 # Only MS objects call the LLP64 CRT. Keep Darwin libc calls in host code.
 # Two-level namespaces retain the platform dylib ordinals at runtime.
-awk '{print "_"$1, "_"$2}' "$port/sdk/runtime/ms_libc_linux64.map" > "$out/ms-macho.new"
+awk '{print "_"$1, "_"$2}' "$port/sdk/runtime/ms_libc_macos.map" > "$out/ms-macho.new"
 echo '_main _port_game_main' >> "$out/ms-macho.new"
 cmp -s "$out/ms-macho.new" "$out/ms-macho.map" || cp "$out/ms-macho.new" "$out/ms-macho.map"
 objects=$out/objects-macho.txt

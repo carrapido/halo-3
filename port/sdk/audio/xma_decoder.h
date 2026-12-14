@@ -1,5 +1,5 @@
 // port/sdk/audio (both hosts): a self-contained XMA (Xbox WMA Pro) decoder. Host C with no library dependency (no
-// libavcodec, no libm, no allocation: callers own the memory), so it builds the same for i686 Linux and Windows.
+// libavcodec, no libm, no allocation: callers own the memory), so it builds the same for every target.
 //
 // Two parts:
 //   * xma_decoder: one XMA stream (1 or 2 channels). It decodes one XMA frame at a time (512 samples per channel),
