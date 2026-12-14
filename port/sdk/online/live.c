@@ -6,6 +6,7 @@
 #include "lan_host.h"
 #include "live_host.h"
 #include "../xam/xam_profile.h"
+#include "../kernel/storage.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -771,29 +772,24 @@ static void live_configure(void)
         &g_live.use_tls, g_live.server_origin);
     g_live.relay_port = live_relay_port();
 
-    const char *data = lan_host_getenv("HALO3_DATA");
-    if (data && data[0]) {
-        const unsigned int data_len = str_len(data);
-        g_live.data_path_fits = data_len < sizeof(g_live.data_path);
-        if (g_live.data_path_fits)
-            __builtin_memcpy(g_live.data_path, data, data_len + 1);
-    } else {
-        sbuf dp;
-        sb_init(&dp, g_live.data_path, sizeof(g_live.data_path));
-        const char *xdg = lan_host_getenv("XDG_DATA_HOME");
-        if (xdg && xdg[0]) {
-            sb_str(&dp, xdg);
-            sb_str(&dp, "/halo3");
-        } else {
-            const char *home = lan_host_getenv("HOME");
-            if (home && home[0]) {
-                sb_str(&dp, home);
-                sb_str(&dp, "/.local/share/halo3");
+    // The accounts live in the game's data directory (port/sdk/kernel/storage.h: HALO3_DATA, else
+    // ~/Library/Application Support/Halo3, the directory created), beside the profiles and the cache drives.
+    {
+        char file[PORT_STORAGE_PATH];
+        g_live.data_path_fits = 0;
+        g_live.data_path[0] = 0;
+        if (port_storage_data_file("live_account.json", file)) {
+            unsigned int dir_len = str_len(file);
+            while (dir_len > 0 && file[dir_len - 1] != '/')
+                dir_len--;
+            if (dir_len > 1)
+                dir_len--; // the separator before the file name
+            g_live.data_path_fits = dir_len > 0 && dir_len < sizeof(g_live.data_path);
+            if (g_live.data_path_fits) {
+                __builtin_memcpy(g_live.data_path, file, dir_len);
+                g_live.data_path[dir_len] = 0;
             }
         }
-        g_live.data_path_fits = dp.len < dp.cap - 1;
-        if (!g_live.data_path_fits)
-            g_live.data_path[0] = 0;
     }
 
     unsigned int live_players = 1;
