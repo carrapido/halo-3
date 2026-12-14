@@ -2671,7 +2671,7 @@ DWORD WINAPI vblank_thread(LPVOID)
     const char *fast_env = getenv("HALO3_FAST_SIM");
     const bool fast_sim = !gpu() && fast_env != 0 && fast_env[0] != '\0' && fast_env[0] != '0';
     for (;;) {
-        // the rate as it is now: the frame rate cap changes live (Start Menu > Settings, port_vk_frame_rate)
+        // the rate as it is now: the frame rate cap changes live (Start Menu > Settings, port_gpu_frame_rate)
         const LONGLONG rate = fast_sim ? 600ll : (LONGLONG)port_gpu_vertical_blank_rate(1);
         if (rate >= 500ll) {
             Sleep(1); // high-rate callbacks can use a coarse wait without spinning
@@ -3651,7 +3651,7 @@ void WINAPI D3DDevice_SynchronizeToPresentationInterval(D3DDevice *pDevice)
     // Above HALO3_FPS=30 the blanks come at the frame rate and the default is 1: the game draws the frames between two
     // ticks interpolated (its render-side interpolation), so no frame repeats the last.
     const DWORD minimum_blanks = port_gpu_frame_blanks();
-    if (port_vk_frame_rate() == 0u && minimum_blanks <= 1u)
+    if (port_gpu_frame_rate() == 0u && minimum_blanks <= 1u)
         return;
     if (blanks != 0 && blanks < minimum_blanks)
         blanks = minimum_blanks;
@@ -3700,7 +3700,7 @@ extern "C" unsigned long port_d3d_vertical_blank_rate(void)
 // which game time advanced, not only those that ran a tick. A port extension (port/GAME-CHANGES.md section M).
 extern "C" unsigned long port_d3d_frames_between_ticks(void)
 {
-    return port_vk_frame_rate() != 30u;
+    return port_gpu_frame_rate() != 30u;
 }
 
 // Whether those frames are interpolated (port_gpu_frame_interpolation; HALO3_INTERPOLATE=0 draws them as published):
