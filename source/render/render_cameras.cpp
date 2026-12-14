@@ -183,13 +183,13 @@ static __forceinline void render_cameras_calculate_safe_bounds(const rectangle2d
     if (bounds->y1 > safe->y1)
         clipped->y1 = safe->y1;
 }
-extern "C" unsigned int port_vk_render_resolution_scale(void);
+extern "C" unsigned int port_gpu_render_resolution_scale(void);
 
 const view_config &splitscreen_view_config(bool widescreen, long count, long screen)
 {
     if (widescreen && ((count == 2 && screen < 2) || (count == 3 && screen == 0)) &&
         (c_rasterizer::render_globals.width != 1152 || c_rasterizer::render_globals.height != 640 ||
-         port_vk_render_resolution_scale() > 1))
+         port_gpu_render_resolution_scale() > 1))
     {
         // The standard-aspect row also selects the full-width, half-height intermediate render target.
         return k_interface_splitscreen_view_configs[0][count - 1][screen];

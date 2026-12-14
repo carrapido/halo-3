@@ -7478,7 +7478,7 @@ uint32_t background_frame_rate()
 }
 
 // Whether the swapchain presents with vsync (FIFO): at the console's 30 frames a second; above it the frames are paced
-// by the D3D device's vertical blanks (port_vk_frame_rate) and presented without waiting for the display.
+// by the D3D device's vertical blanks (port_gpu_frame_rate) and presented without waiting for the display.
 // HALO3_VSYNC=0 / 1 decides either way; without it, halo3.ini's vsync (auto, 1, 0), which the Guide changes live.
 uint32_t swapchain_fifo()
 {
@@ -8815,12 +8815,12 @@ void PORT_MS_ABI port_gpu_set_back_buffer(const s_port_gpu_surface *surface)
     entry->pending_clear_flags = 0;
 }
 
-unsigned int PORT_MS_ABI port_vk_render_resolution_scale(void)
+unsigned int PORT_MS_ABI port_gpu_render_resolution_scale(void)
 {
     return __atomic_load_n(&g_res_scale, __ATOMIC_RELAXED);
 }
 
-uint32_t PORT_MS_ABI port_vk_config_revision(void)
+uint32_t PORT_MS_ABI port_gpu_config_revision(void)
 {
     return (uint32_t)port_config_revision();
 }
@@ -11407,7 +11407,7 @@ static void evict_stale_gpu_resources()
 
 // The game's post-process anti-aliasing hook (render_objects.cpp): Metal has no FXAA / SMAA pass, so the HUD draws over
 // the scene as it was rendered.
-void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1)
+void PORT_MS_ABI port_gpu_apply_antialiasing(int x0, int y0, int x1, int y1)
 {
     (void)x0;
     (void)y0;
@@ -11668,7 +11668,7 @@ uint32_t PORT_MS_ABI port_gpu_frame_count(void)
     return __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
 }
 
-uint32_t PORT_MS_ABI port_vk_frame_rate(void)
+uint32_t PORT_MS_ABI port_gpu_frame_rate(void)
 {
     const uint32_t rate = configured_frame_rate();
     if (g_window && !__atomic_load_n(&g_window_closed, __ATOMIC_ACQUIRE) && !port_window_is_focused()) {
@@ -11682,7 +11682,7 @@ uint32_t PORT_MS_ABI port_vk_frame_rate(void)
 uint32_t PORT_MS_ABI port_gpu_vertical_blank_rate(int clock_thread)
 {
     (void)clock_thread;
-    const uint32_t rate = port_vk_frame_rate();
+    const uint32_t rate = port_gpu_frame_rate();
     return rate == 30u ? 60u : rate == 0u ? 1000u : rate;
 }
 
@@ -11693,7 +11693,7 @@ uint32_t PORT_MS_ABI port_gpu_frame_interpolation(void)
         const char *text = getenv("HALO3_INTERPOLATE");
         off = text != 0 && text[0] == '0' && text[1] == 0 ? 1 : 0;
     }
-    return port_vk_frame_rate() != 30u && !off ? 1u : 0u;
+    return port_gpu_frame_rate() != 30u && !off ? 1u : 0u;
 }
 
 uint32_t PORT_MS_ABI port_gpu_frame_blanks(void)
@@ -11703,7 +11703,7 @@ uint32_t PORT_MS_ABI port_gpu_frame_blanks(void)
         const char *text = getenv("HALO3_FRAME_BLANKS");
         forced = text != 0 && text[0] >= '1' && text[0] <= '4' && text[1] == 0 ? (uint32_t)(text[0] - '0') : 0u;
     }
-    return forced != 0u ? forced : port_vk_frame_rate() == 30u ? 2u : 1u;
+    return forced != 0u ? forced : port_gpu_frame_rate() == 30u ? 2u : 1u;
 }
 
 const void * PORT_MS_ABI port_gpu_last_frame(uint32_t *out_width, uint32_t *out_height)

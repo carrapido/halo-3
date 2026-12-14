@@ -102,13 +102,13 @@ struct s_port_gpu_surface {
     uint32_t reserved;              /* keeps sizeof a multiple of 8 across -fmax-type-align=4 and LP64 */
 };
 
-unsigned int PORT_MS_ABI port_vk_render_resolution_scale(void);
+unsigned int PORT_MS_ABI port_gpu_render_resolution_scale(void);
 void PORT_MS_ABI port_gpu_set_back_buffer(const struct s_port_gpu_surface *surface);
 /* Resizes the back buffer and tears down resolution-dependent GPU targets and resolved textures (between frames).
  * res_scale == 0 reads the configured [display] res_scale / HALO3_RES_SCALE (for native resolution). */
 void PORT_MS_ABI port_gpu_resize_back_buffer(unsigned int width, unsigned int height, unsigned int res_scale);
 /* MS-ABI wrapper around port_config_revision() so game code can poll live setting changes safely. */
-uint32_t PORT_MS_ABI port_vk_config_revision(void);
+uint32_t PORT_MS_ABI port_gpu_config_revision(void);
 /* index 0..3; NULL unbinds. */
 void PORT_MS_ABI port_gpu_set_render_target(uint32_t index, const struct s_port_gpu_surface *surface);
 void PORT_MS_ABI port_gpu_set_depth_stencil(const struct s_port_gpu_surface *surface);
@@ -406,7 +406,7 @@ uint32_t PORT_MS_ABI port_gpu_frame_count(void);
  * other value logs a warning and keeps 30. Unless the launch set HALO3_FPS, it follows halo3.ini's fps_cap as the
  * Start Menu's Settings page changes it (port/sdk/runtime/port_config.h), and so do the rates below. Works with or without
  * a running renderer. */
-uint32_t PORT_MS_ABI port_vk_frame_rate(void);
+uint32_t PORT_MS_ABI port_gpu_frame_rate(void);
 
 /* The rate of the D3D device's vertical blanks (D3DDevice_SetVerticalBlankCallback), which pace the game's frames:
  * 60 Hz (the console's display) at HALO3_FPS=30, else HALO3_FPS (1000 for 0). The video mode keeps reporting 60 Hz: the
@@ -506,7 +506,7 @@ void PORT_MS_ABI port_gpu_end_export(uint32_t index);
  * it. */
 int PORT_MS_ABI port_gpu_export_read(const void *base, uint32_t record, uint32_t count, void *out, uint32_t *out_stride);
 /* Pre-HUD post-tonemap anti-aliasing (FXAA / SMAA) on the currently bound color render target 0 over [x0,y0,x1,y1). */
-void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1);
+void PORT_MS_ABI port_gpu_apply_antialiasing(int x0, int y0, int x1, int y1);
 
 #ifdef __cplusplus
 }
