@@ -513,14 +513,21 @@ extern "C" void c_gui_bitmap_widget_render(const s_gui_bitmap_widget_render_data
             const real_point2d *p = effective_bounds.points;
             const bool axis_aligned = fabsf(p[0].y - p[2].y) < 2.0f && fabsf(p[1].y - p[3].y) < 2.0f &&
                                       fabsf(p[0].x - p[1].x) < 2.0f && fabsf(p[2].x - p[3].x) < 2.0f;
+            // Vertical extension to the screen edge stretches a bitmap's
+            // texture (baked-in separators, header bands) away from the
+            // unscaled text laid out on it. Only extend quads with no
+            // layout-aligned content: screen-space blur backdrops and quads
+            // spanning the whole canvas width.
+            const bool blur_backdrop = ((render_data->flags >> 2) & 1) != 0;
+            const bool extend_vertically = blur_backdrop || width >= canvas.width - tol;
             if (axis_aligned && height >= 8.0f * canvas.scale)
             {
-                if (canvas_y0 > 0.5f && p[0].y > 0.0f && p[0].y <= canvas_y0 + tol)
+                if (extend_vertically && canvas_y0 > 0.5f && p[0].y > 0.0f && p[0].y <= canvas_y0 + tol)
                 {
                     effective_bounds.points[0].y = 0.0f;
                     effective_bounds.points[2].y = 0.0f;
                 }
-                if (canvas_y1 < win_h - 0.5f && p[1].y < win_h && p[1].y >= canvas_y1 - tol)
+                if (extend_vertically && canvas_y1 < win_h - 0.5f && p[1].y < win_h && p[1].y >= canvas_y1 - tol)
                 {
                     effective_bounds.points[1].y = win_h;
                     effective_bounds.points[3].y = win_h;
