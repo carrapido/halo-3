@@ -14,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 #include <dispatch/dispatch.h>
+#include <algorithm>
+#include <CoreGraphics/CoreGraphics.h>
 extern "C" {
 #include "../runtime/port_window.h"
 #include "../runtime/port_runtime.h"
@@ -244,38 +246,62 @@ gpu_result metal_wait_slot(MetalBackend &b, uint32_t slot)
     return frame.failed.load(std::memory_order_acquire) ? k_gpu_device_lost : k_gpu_ok;
 }
 
-static void retire_flush(MetalBackend &b, MetalFrame &frame)
+// The frame serial of the last command buffer that may reference something retired now: the frame being recorded,
+// or (outside a frame) the last one submitted. Immediate submissions wait for their command buffer.
+static uint64_t retire_serial(const MetalBackend &b)
 {
-    // destroy() may retire again (a render target's images): swap the list out first
-    std::vector<MetalRetired> list;
-    list.swap(frame.retired);
-    for (const MetalRetired &r : list)
+    return b.recording ? b.frames[b.frame_index].serial : b.frame_serial;
+}
+
+// Completion handlers: frames complete in commit order, but keep the maximum anyway.
+static void note_completed(MetalBackend &b, uint64_t serial)
+{
+    uint64_t current = b.completed_serial.load(std::memory_order_relaxed);
+    while (current < serial &&
+           !b.completed_serial.compare_exchange_weak(current, serial, std::memory_order_release,
+                                                     std::memory_order_relaxed)) {
+    }
+}
+
+// Destroys / releases what was retired up to `done` (every serial when `all`). destroy() may retire again (a render
+// target's images): those go to the back with a serial >= the ones before, so the loop stops at them if still in use.
+static void retire_flush(MetalBackend &b, uint64_t done, bool all)
+{
+    while (!b.retire_calls.empty() && (all || b.retire_calls.front().serial <= done)) {
+        const MetalRetired r = b.retire_calls.front();
+        b.retire_calls.pop_front();
         r.destroy(b, r.object);
-    [frame.retired_objects removeAllObjects];
+    }
+    while (!b.retire_objects.empty() && (all || b.retire_objects.front().serial <= done))
+        b.retire_objects.pop_front();
 }
 
 void metal_retire_call(MetalBackend &b, void (*destroy)(MetalBackend &b, void *object), void *object)
 {
     if (object == nullptr || destroy == nullptr)
         return;
-    b.frames[b.frame_index].retired.push_back(MetalRetired{destroy, object});
+    b.retire_calls.push_back(MetalRetired{destroy, object, retire_serial(b)});
 }
 
 void metal_retire_object(MetalBackend &b, id object)
 {
     if (object != nil)
-        [b.frames[b.frame_index].retired_objects addObject:object];
+        b.retire_objects.push_back(MetalRetiredObject{object, retire_serial(b)});
 }
 
 // The slot's GPU work is done: start over, keeping the regular chunks its last frame reached and dropping the rest
-// (so a burst - a level load's textures - does not stay resident).
-static void ring_reset(MetalRing &r)
+// (so a burst - a level load's textures - does not stay resident). Dropped chunks are retired with the slot's last
+// serial: its command buffer may not have completed yet.
+static void ring_reset(MetalBackend &b, MetalRing &r, uint64_t serial)
 {
     const size_t keep = r.chunks.empty() ? 0 : (size_t)r.current + 1;
     size_t kept = 0;
-    for (size_t i = 0; i < r.chunks.size(); i++)
+    for (size_t i = 0; i < r.chunks.size(); i++) {
         if (i < keep && r.chunks[i].length == r.chunk_size)
             r.chunks[kept++] = r.chunks[i];
+        else
+            b.retire_objects.push_back(MetalRetiredObject{r.chunks[i], serial});
+    }
     r.chunks.resize(kept);
     r.current = 0;
     r.cursor = 0;
@@ -353,6 +379,251 @@ extern "C" int metal_gpu_frame_timings(const s_gpu_backend *gpu, s_metal_frame_t
 static float ms_between(uint64_t from_ns, uint64_t to_ns) { return to_ns > from_ns ? (float)(to_ns - from_ns) * 1e-6f : 0.0f; }
 static float average(float avg, float value) { return avg <= 0.0f ? value : avg + (value - avg) * (1.0f / 16.0f); }
 
+// ---- frame-time history (HALO3_METAL_STATS distribution, HALO3_METAL_STATS_FILE CSV) ----
+
+// One frame: the CPU side written on the recording thread, gpu_ms by the completion handler, presented by the
+// drawable's presented handler (CACurrentMediaTime seconds; 0: dropped, < 0: not known yet / no drawable).
+struct MetalFrameRecord {
+    uint64_t serial = 0;
+    float interval_ms = -1.0f;      // frame_begin of this frame .. frame_begin of the next (the frame period)
+    float record_ms = -1.0f;        // frame_begin .. frame_end
+    float wait_ms = -1.0f;          // frame_begin's wait for the slot
+    float acquire_ms = -1.0f;       // swapchain_acquire's nextDrawable
+    std::atomic<float> gpu_ms{-1.0f};
+    std::atomic<double> presented{-1.0};
+    uint32_t has_drawable = 0;
+};
+
+struct MetalFrameHistory {
+    static constexpr uint32_t k_size = 2048;     // > the 1200-frame 1% low window + the CSV lag
+    static constexpr uint32_t k_lag = 8;         // frames before a record is final (GPU and presentation done)
+    MetalFrameRecord records[k_size];
+    FILE *csv = nullptr;
+    uint64_t emitted = 0;                        // last serial whose record was finalized (CSV, present stats)
+    double last_presented = 0.0;                 // presented time of the last presented finalized frame
+    float present_interval[k_size];              // per serial % k_size: present interval (ms, < 0 none)
+    float acquire_pending = -1.0f;               // swapchain_acquire's time, for the frame being recorded
+    std::vector<float> scratch;
+    MetalFrameRecord &at(uint64_t serial) { return records[serial % k_size]; }
+};
+
+static MetalFrameHistory *history_create(MetalBackend &b, bool log)
+{
+    const char *path = getenv("HALO3_METAL_STATS_FILE");
+    if (!log && (path == nullptr || path[0] == '\0'))
+        return nullptr;
+    MetalFrameHistory *h = new (std::nothrow) MetalFrameHistory{};
+    if (h == nullptr)
+        return nullptr;
+    for (float &v : h->present_interval)
+        v = -1.0f;
+    h->scratch.reserve(MetalFrameHistory::k_size);
+    if (path != nullptr && path[0] != '\0') {
+        h->csv = fopen(path, "a");
+        if (h->csv == nullptr)
+            metal_log(b, "metal: HALO3_METAL_STATS_FILE %s cannot be opened", path);
+        else
+            fprintf(h->csv, "frame,cpu_ms,gpu_ms,present_interval_ms,record_ms,wait_ms,acquire_ms,presented\n");
+    }
+    return h;
+}
+
+static void history_destroy(MetalFrameHistory *h)
+{
+    if (h == nullptr)
+        return;
+    if (h->csv != nullptr)
+        fclose(h->csv);
+    delete h;
+}
+
+// Finalizes the records up to `last` (their GPU time and presentation are known by now): present intervals, CSV.
+static void history_finalize(MetalFrameHistory &h, uint64_t last)
+{
+    if (h.emitted == 0 && last > 0)
+        h.emitted = last > MetalFrameHistory::k_size / 2 ? last - MetalFrameHistory::k_size / 2 : 0;
+    for (uint64_t s = h.emitted + 1; s <= last; s++) {
+        MetalFrameRecord &r = h.at(s);
+        if (r.serial != s)
+            continue;
+        const double presented = r.presented.load(std::memory_order_acquire);
+        float interval = -1.0f;
+        if (presented > 0.0) {
+            if (h.last_presented > 0.0 && presented > h.last_presented)
+                interval = (float)((presented - h.last_presented) * 1000.0);
+            h.last_presented = presented;
+        }
+        h.present_interval[s % MetalFrameHistory::k_size] = interval;
+        if (h.csv != nullptr)
+            fprintf(h.csv, "%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d\n", (unsigned long long)s, r.interval_ms,
+                    r.gpu_ms.load(std::memory_order_relaxed), interval, r.record_ms, r.wait_ms, r.acquire_ms,
+                    !r.has_drawable ? -1 : presented > 0.0 ? 1 : presented == 0.0 ? 0 : -1);
+    }
+    if (last > h.emitted)
+        h.emitted = last;
+}
+
+// Mean of the worst 1% (at least one) of `values` (sorted in place, descending).
+static float worst_percent(std::vector<float> &values)
+{
+    if (values.empty())
+        return 0.0f;
+    std::sort(values.begin(), values.end(), [](float a, float b) { return a > b; });
+    const size_t n = values.size() / 100 != 0 ? values.size() / 100 : 1;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++)
+        sum += values[i];
+    return (float)(sum / (double)n);
+}
+
+// The distribution line: the last 120 frame periods (avg, max, > 20 / 33 ms), the 1% low over the last 1200, the
+// present intervals of the last 120 finalized frames, the averages of the CPU record / wait / acquire and GPU time.
+static void history_log(const MetalBackend &b, MetalFrameHistory &h, uint64_t serial)
+{
+    constexpr uint32_t window = 120, low_window = 1200;
+    double sum = 0.0, record = 0.0, wait = 0.0, acquire = 0.0, gpu = 0.0;
+    float worst = 0.0f;
+    uint32_t n = 0, over20 = 0, over33 = 0, gpu_n = 0, acquire_n = 0;
+    for (uint64_t s = serial > window ? serial - window : 1; s < serial; s++) {
+        MetalFrameRecord &r = h.at(s);
+        if (r.serial != s || r.interval_ms < 0.0f)
+            continue;
+        n++;
+        sum += r.interval_ms;
+        worst = std::max(worst, r.interval_ms);
+        over20 += r.interval_ms > 20.0f;
+        over33 += r.interval_ms > 33.4f;
+        record += r.record_ms;
+        wait += r.wait_ms;
+        if (r.acquire_ms >= 0.0f) {
+            acquire += r.acquire_ms;
+            acquire_n++;
+        }
+        const float g = r.gpu_ms.load(std::memory_order_relaxed);
+        if (g >= 0.0f) {
+            gpu += g;
+            gpu_n++;
+        }
+    }
+    if (n == 0)
+        return;
+    h.scratch.clear();
+    for (uint64_t s = serial > low_window ? serial - low_window : 1; s < serial; s++) {
+        MetalFrameRecord &r = h.at(s);
+        if (r.serial == s && r.interval_ms >= 0.0f)
+            h.scratch.push_back(r.interval_ms);
+    }
+    const size_t low_n = h.scratch.size();
+    const float low_ms = worst_percent(h.scratch);
+    // present intervals of the finalized frames
+    double psum = 0.0;
+    float pmax = 0.0f;
+    uint32_t pn = 0, p20 = 0, dropped = 0;
+    for (uint64_t s = h.emitted > window ? h.emitted - window + 1 : 1; s <= h.emitted; s++) {
+        MetalFrameRecord &r = h.at(s);
+        if (r.serial != s || !r.has_drawable)
+            continue;
+        if (r.presented.load(std::memory_order_relaxed) == 0.0)
+            dropped++;
+        const float v = h.present_interval[s % MetalFrameHistory::k_size];
+        if (v < 0.0f)
+            continue;
+        pn++;
+        psum += v;
+        pmax = std::max(pmax, v);
+        p20 += v > 20.0f;
+    }
+    const double avg = sum / n;
+    metal_log(b,
+              "metal: pacing frames %llu-%llu: avg %.1f fps (%.2f ms), 1%% low %.1f fps (%.2f ms, %zu frames), max %.2f ms, "
+              ">20ms %u, >33ms %u | present avg %.2f ms, max %.2f ms, >20ms %u, dropped %u | cpu record %.2f, wait %.2f, "
+              "acquire %.2f ms | gpu %.2f ms | %s %u Hz display, cap %u, min %.1f ms, drawable %ux%u%s",
+              (unsigned long long)(serial - n), (unsigned long long)(serial - 1), 1000.0 / avg, avg,
+              low_ms > 0.0f ? 1000.0f / low_ms : 0.0f, low_ms, low_n, worst, over20, over33,
+              pn != 0 ? psum / pn : 0.0, pmax, p20, dropped, record / n, wait / n,
+              acquire_n != 0 ? acquire / acquire_n : 0.0, gpu_n != 0 ? gpu / gpu_n : -1.0,
+              b.display_sync > 0 ? "sync" : "nosync", b.display_hz, b.paced_rate, b.present_min_duration * 1000.0,
+              b.layer != nil ? (unsigned)b.layer.drawableSize.width : 0u,
+              b.layer != nil ? (unsigned)b.layer.drawableSize.height : 0u,
+              port_window_is_focused() ? "" : ", window unfocused");
+    if (h.csv != nullptr)
+        fflush(h.csv);
+}
+
+// ---- presentation pacing ----
+
+// The frontend's frame rate cap (gpu_device.cpp: halo3.ini fps_cap / HALO3_FPS, the background cap when unfocused;
+// 0 uncapped). Weak: tools that link the backend without the frontend get no pacing.
+extern "C" __attribute__((weak)) uint32_t port_gpu_frame_rate(void) __attribute__((ms_abi));
+
+void metal_present_pacing_configure(MetalBackend &b)
+{
+    const char *pacing = getenv("HALO3_METAL_PACING");
+    b.pacing = pacing != nullptr && pacing[0] == '0' ? 0u : 1u;
+    uint32_t hz = 0;
+    if (const char *forced = getenv("HALO3_METAL_DISPLAY_HZ"))
+        hz = (uint32_t)strtoul(forced, nullptr, 10);
+    if (hz == 0) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if (mode != nullptr) {
+            hz = (uint32_t)(CGDisplayModeGetRefreshRate(mode) + 0.5);
+            CGDisplayModeRelease(mode);
+        }
+    }
+    b.display_hz = hz != 0 ? hz : 60u; // built-in panels report 0: the MacBook Air's is 60 Hz
+    b.paced_rate = 0xffffffffu;        // decided again at the next present
+    b.display_sync = -1;
+}
+
+// Decides the pacing for the cap now in force (it changes live: settings, focus) and sets the layer up for it.
+// A cap that divides the refresh (60 on 60 Hz, 30 on 60 Hz, 60 / 120 on 120 Hz) is paced: display sync on, each
+// frame shown for at least (refreshes per frame - 1/4) refresh periods, so frames never share a refresh and a frame
+// that comes a little late does not cut the previous one short. Any other cap (or uncapped, or pacing off): display
+// sync from the swapchain's vsync and a plain present, as before.
+static void pacing_update(MetalBackend &b)
+{
+    const uint32_t rate = b.pacing && port_gpu_frame_rate != nullptr ? port_gpu_frame_rate() : 0u;
+    if (rate == b.paced_rate && b.display_sync >= 0)
+        return;
+    const uint32_t hz = b.display_hz != 0 ? b.display_hz : 60u;
+    uint32_t refreshes = 0;
+    for (uint32_t n = 1; rate != 0 && n <= 4 && refreshes == 0; n++)
+        if (rate * n + 1 >= hz && rate * n <= hz + 1)
+            refreshes = n;
+    const int32_t sync = refreshes != 0 ? 1 : b.vsync != 0 ? 1 : 0;
+    b.present_min_duration = refreshes != 0 ? ((double)refreshes - 0.25) / (double)hz : 0.0;
+    b.paced_rate = rate;
+    if (b.layer != nil && sync != b.display_sync)
+        b.layer.displaySyncEnabled = sync != 0;
+    b.display_sync = sync;
+    metal_log(b, "metal: pacing: cap %u fps on a %u Hz display: %s", rate, hz,
+              refreshes != 0 ? "display sync, minimum duration per frame"
+                             : sync ? "display sync (vsync), unpaced" : "no display sync, unpaced");
+}
+
+void metal_schedule_present(MetalBackend &b, id<MTLCommandBuffer> commands)
+{
+    if (b.drawable == nil || b.drawable_presented || commands == nil)
+        return;
+    pacing_update(b);
+    if (b.history != nullptr && b.recording) {
+        MetalFrameHistory *h = b.history;
+        const uint64_t serial = b.frames[b.frame_index].serial;
+        MetalFrameRecord &r = h->at(serial);
+        r.has_drawable = 1;
+        [b.drawable addPresentedHandler:^(id<MTLDrawable> drawable) {
+            MetalFrameRecord &record = h->at(serial);
+            if (record.serial == serial)
+                record.presented.store(drawable.presentedTime, std::memory_order_release);
+        }];
+    }
+    if (b.present_min_duration > 0.0)
+        [commands presentDrawable:b.drawable afterMinimumDuration:b.present_min_duration];
+    else
+        [commands presentDrawable:b.drawable];
+    b.drawable_presented = 1;
+}
+
 
 // ---- the backend ops ----
 
@@ -406,13 +677,13 @@ void op_destroy(s_gpu_backend *gpu)
     metal_present_shutdown(*b);
     metal_commands_shutdown(*b);
     metal_pipeline_shutdown(*b);
-    for (bool again = true; again;) { // a destroy may retire more (into the current slot)
-        again = false;
-        for (uint32_t i = 0; i < b->frame_count; i++)
-            if (!b->frames[i].retired.empty() || b->frames[i].retired_objects.count != 0) {
-                retire_flush(*b, b->frames[i]);
-                again = true;
-            }
+    retire_flush(*b, 0, true); // every command buffer has completed (a destroy may retire more: the loop takes them)
+    if (b->history != nullptr) {
+        // presented handlers of the last drawables may still run: the records stay (a one-off at shutdown)
+        history_finalize(*b->history, b->frame_serial);
+        if (b->history->csv != nullptr)
+            fclose(b->history->csv);
+        b->history->csv = nullptr;
     }
     metal_state_caches_destroy(b->state_caches);
     delete b;
@@ -476,9 +747,10 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
     MetalFrame &frame = b.frames[slot];
     const gpu_result waited = metal_wait_slot(b, slot);
     const uint64_t begun = metal_now_ns();
-    retire_flush(b, frame);
-    ring_reset(frame.upload);
-    ring_reset(frame.staging);
+    ring_reset(b, frame.upload, frame.serial);
+    ring_reset(b, frame.staging, frame.serial);
+    // what the completed command buffers referenced (no wait: the rest stays for a later frame_begin)
+    retire_flush(b, b.completed_serial.load(std::memory_order_acquire), false);
     if (waited == k_gpu_ok) {
         metal_commands_frame_begin(b, slot);
         b.command_buffer = [b.queue commandBufferWithDescriptor:b.command_buffer_descriptor];
@@ -502,6 +774,20 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
     if (b.frame_begun_ns != 0) {
         t.cpu_frame_ms = ms_between(b.frame_begun_ns, begun);
         t.avg_cpu_frame_ms = average(t.avg_cpu_frame_ms, t.cpu_frame_ms);
+    }
+    if (MetalFrameHistory *h = b.history) {
+        if (frame.serial > 1) {
+            MetalFrameRecord &previous = h->at(frame.serial - 1);
+            if (previous.serial == frame.serial - 1 && b.frame_begun_ns != 0)
+                previous.interval_ms = t.cpu_frame_ms;
+        }
+        MetalFrameRecord &r = h->at(frame.serial);
+        r.serial = frame.serial;
+        r.interval_ms = r.record_ms = r.acquire_ms = -1.0f;
+        r.wait_ms = t.cpu_wait_ms;
+        r.gpu_ms.store(-1.0f, std::memory_order_relaxed);
+        r.presented.store(-1.0, std::memory_order_relaxed);
+        r.has_drawable = 0;
     }
     b.previous_begin_ns = b.frame_begun_ns;
     b.frame_begun_ns = begun;
@@ -542,13 +828,11 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     b.upload_encoder = nil;
     b.upload_command_buffer = nil;
     id<MTLCommandBuffer> commands = b.command_buffer;
-    if (b.drawable != nil && !b.drawable_presented) {
-        [commands presentDrawable:b.drawable];
-        b.drawable_presented = 1;
-    }
+    metal_schedule_present(b, commands); // when present was not called inside the frame (the frontend's order)
     const uint64_t serial = frame->serial;
     [commands encodeSignalEvent:b.frame_event value:serial];
     MetalBackend *backend = &b;
+    MetalFrameHistory *history = b.history;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
         bool failed = done.status == MTLCommandBufferStatusError;
@@ -573,6 +857,13 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             t.avg_gpu_frame_ms = average(t.avg_gpu_frame_ms, gpu_ms);
             t.gpu_frames++;
         }
+        if (history != nullptr) {
+            MetalFrameRecord &r = history->at(serial);
+            if (r.serial == serial)
+                r.gpu_ms.store(gpu_ms, std::memory_order_relaxed);
+        }
+        // last: what was retired up to this frame may be released from now on (the uploads were committed first)
+        note_completed(*backend, serial);
     }];
     [commands commit];
     frame->submitted = commands;
@@ -586,12 +877,24 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     t.avg_cpu_record_ms = average(t.avg_cpu_record_ms, t.cpu_record_ms);
     t.upload_bytes = frame->upload.used;
     t.staging_bytes = frame->staging.used;
+    if (MetalFrameHistory *h = b.history) {
+        MetalFrameRecord &r = h->at(serial);
+        r.record_ms = t.cpu_record_ms;
+        if (h->acquire_pending >= 0.0f) {
+            r.acquire_ms = h->acquire_pending;
+            h->acquire_pending = -1.0f;
+        }
+        if (serial > MetalFrameHistory::k_lag)
+            history_finalize(*h, serial - MetalFrameHistory::k_lag);
+    }
     if (b.stats_log && t.frames % 120 == 0) {
         size_t rings = 0;
         for (uint32_t i = 0; i < b.frame_count; i++)
             rings += ring_bytes(b.frames[i].upload) + ring_bytes(b.frames[i].staging);
         t.ring_bytes = rings;
         log_timings(b);
+        if (b.history != nullptr)
+            history_log(b, *b.history, serial);
     }
     if (b.autorelease_pool != nullptr) {
         objc_autoreleasePoolPop(b.autorelease_pool);
@@ -642,6 +945,7 @@ gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t heig
     b.layer.maximumDrawableCount = 3; // triple buffering to match 3 frames in flight
     if (width != 0 && height != 0)
         b.layer.drawableSize = CGSizeMake(width, height);
+    metal_present_pacing_configure(b);
     return k_gpu_ok;
 }
 
@@ -652,7 +956,13 @@ gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *index)
     MetalBackend &b = state(gpu);
     if (!b.layer)
         return k_gpu_surface_lost;
+    // the frontend acquires after recording the frame, right before the blit: the latest point (no wait before it)
+    if (!b.presentation_only)
+        metal_present_fit_drawable(b); // a window resize put the backing pixels back: the render size again
+    const uint64_t asked = b.history != nullptr ? metal_now_ns() : 0;
     b.drawable = [b.layer nextDrawable];
+    if (b.history != nullptr)
+        b.history->acquire_pending = ms_between(asked, metal_now_ns());
     if (!b.drawable)
         return k_gpu_not_ready;
     b.drawable_presented = 0;
@@ -667,8 +977,7 @@ gpu_result op_swapchain_present(s_gpu_backend *gpu)
 {
     MetalBackend &b = state(gpu);
     if (b.recording && b.drawable != nil && !b.drawable_presented) {
-        [b.command_buffer presentDrawable:b.drawable];
-        b.drawable_presented = 1;
+        metal_schedule_present(b, b.command_buffer);
         return k_gpu_ok;
     }
     return b.drawable_presented ? k_gpu_ok : k_gpu_error;
@@ -814,13 +1123,16 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     b.queue.label = @"halo3";
     b.frame_event.label = @"halo3 frames";
     for (uint32_t i = 0; i < frames; i++) {
-        b.frames[i].retired_objects = [NSMutableArray array];
         b.frames[i].upload.chunk_size = k_metal_upload_chunk;   // chunks made on first use
         b.frames[i].staging.chunk_size = k_metal_staging_chunk;
     }
     b.functions = [NSMutableDictionary dictionary];
     const char *stats = getenv("HALO3_METAL_STATS");
     b.stats_log = stats != nullptr && stats[0] != '\0' && stats[0] != '0' ? 1u : 0u;
+    b.history = history_create(b, b.stats_log != 0);
+    b.pacing = 1;
+    b.display_hz = 60;
+    b.display_sync = -1;
 
     s_gpu_caps &caps = b.base.caps;
     caps.kind = k_gpu_backend_metal;

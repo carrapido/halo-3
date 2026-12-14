@@ -12,9 +12,12 @@
 // out-of-range destination writes are dropped (robust storage writes) by explicit checks, since Metal leaves
 // both undefined; one texel per thread everywhere (display_gamma's SPIR-V build does two per thread for occupancy).
 //
-// Presentation (S9): CAMetalLayer with 3 drawables, displaySyncEnabled from the vsync setting, framebufferOnly, opaque,
+// Presentation (S9): CAMetalLayer with 3 drawables, displaySyncEnabled from the vsync setting unless the frame rate
+// cap is paced (metal_schedule_present: display sync and a minimum duration per frame), framebufferOnly, opaque,
 // BGRA8Unorm (the display image already holds display-gamma values: no sRGB encode: a UNORM drawable),
-// drawableSize the window's backing pixels (not the render resolution: the blit scales). cmd_blit_to_swapchain draws
+// drawableSize the render size widened to the window's aspect (metal_present_fit_drawable: 2560x1600 in a 3360x2100
+// backing, so the blit is 1:1 and only the compositor scales, once; capped at the window's pixels;
+// HALO3_METAL_DRAWABLE=window: the backing pixels as before). cmd_blit_to_swapchain draws
 // the final image into the drawable with a full-screen triangle (linear filter, as a LINEAR
 // blit) inside a viewport letterboxed / pillarboxed to the image's aspect (9:5 shown as 16:9), black bars from the
 // pass's clear (free on a tile GPU). The drawable is taken by swapchain_acquire, which the frontend calls right before
@@ -668,7 +671,8 @@ uint32_t op_cmd_pack_depth_stencil(s_gpu_backend *gpu, s_gpu_image *source, s_gp
     id<MTLTexture> target = pass_destination(b, name, d);
     if (target == nil)
         return 0;
-    // The stencil aspect: an X32_Stencil8 view, kept until the frame is done (frame command buffers do not retain).
+    // The stencil aspect: an X32_Stencil8 view, kept until the frame's command buffer has completed (frame command
+    // buffers do not retain; metal_retire_object releases it only after completion, never on the frame event).
     id<MTLTexture> stencil = [s->texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
     if (stencil == nil)
         return 0;
@@ -753,9 +757,57 @@ void op_surface_destroy(s_gpu_backend *gpu)
     b.layer = nil;
 }
 
-// The drawable is the window's backing pixels (the layer's bounds x contentsScale, as window_macos.mm keeps them on
-// resize), not the render size asked for: cmd_blit_to_swapchain scales the image into it, so a 2560x1600 Retina
-// window gets 2560x1600 drawables whatever the game renders at. Outside a window (0 extent) the size asked for.
+} // namespace
+
+// The drawable size for a render size in a window of `ww` x `wh` backing pixels: the window's aspect, scaled so the
+// render image fits at 1:1 (s = max(rw / ww, rh / wh), at most 1): a 2560x1600 image in a 3360x2100 backing (the
+// MacBook Air's default "looks like 1680x1050" mode) gets 2560x1600 drawables, which the compositor scales once to
+// the backing, instead of the blit upscaling to 3360x2100 and the display mode scaling back to the 2560x1600 panel
+// (less blit work, 3 x 12 MB fewer drawable bytes). The aspect stays the window's: the layer stretches nothing and
+// present_rect letterboxes as before. Outside a window (0 extent) the render size.
+void metal_present_fit_drawable(MetalBackend &b)
+{
+    if (b.layer == nil)
+        return;
+    unsigned int ww = 0, wh = 0;
+    unsigned long revision = 0;
+    port_window_extent(&ww, &wh, &revision);
+    if (b.drawable_fitted && revision == b.drawable_revision)
+        return;
+    b.drawable_fitted = 1;
+    b.drawable_revision = revision;
+    const uint32_t rw = b.render_width, rh = b.render_height;
+    uint32_t w = ww, h = wh;
+    if (ww == 0 || wh == 0) {
+        w = rw;
+        h = rh;
+    } else if (b.drawable_fit && rw != 0 && rh != 0) {
+        double s = (double)rw / ww > (double)rh / wh ? (double)rw / ww : (double)rh / wh;
+        if (s < 1.0) {
+            w = (uint32_t)(ww * s + 0.5);
+            h = (uint32_t)(wh * s + 0.5);
+            w = w < rw ? rw : w; // rounding never cuts the image
+            h = h < rh ? rh : h;
+        }
+    }
+    if (w == 0 || h == 0)
+        return;
+    const CGSize size = b.layer.drawableSize;
+    if ((uint32_t)size.width != w || (uint32_t)size.height != h)
+        b.layer.drawableSize = CGSizeMake(w, h);
+    MetalPresentState *s = present_start(b);
+    if (s->swapchain_width != w || s->swapchain_height != h) {
+        s->swapchain_width = w;
+        s->swapchain_height = h;
+        metal_log(b, "metal: swapchain %ux%u (window pixels %ux%u, render %ux%u), %u drawables, vsync %s", w, h, ww, wh,
+                  rw, rh, (unsigned)b.layer.maximumDrawableCount, b.vsync ? "on" : "off");
+    }
+}
+
+namespace {
+
+// The drawable: metal_present_fit_drawable (the render size at the window's aspect), kept so across window resizes
+// (swapchain_acquire calls it again: window_macos.mm resets drawableSize to the backing pixels on resize).
 gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
 {
     MetalBackend &b = metal(gpu);
@@ -765,19 +817,13 @@ gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t heig
     b.drawable = nil;
     b.layer.displaySyncEnabled = vsync != 0;
     b.layer.maximumDrawableCount = 3;
-    unsigned int window_width = 0, window_height = 0;
-    port_window_extent(&window_width, &window_height, nullptr);
-    const uint32_t w = window_width != 0 && window_height != 0 ? window_width : width;
-    const uint32_t h = window_width != 0 && window_height != 0 ? window_height : height;
-    if (w != 0 && h != 0)
-        b.layer.drawableSize = CGSizeMake(w, h);
-    MetalPresentState *s = present_start(b);
-    if (s->swapchain_width != w || s->swapchain_height != h) {
-        s->swapchain_width = w;
-        s->swapchain_height = h;
-        metal_log(b, "metal: swapchain %ux%u (window pixels; render %ux%u), %u drawables, vsync %s", w, h, width, height,
-                  (unsigned)b.layer.maximumDrawableCount, vsync ? "on" : "off");
-    }
+    const char *mode = getenv("HALO3_METAL_DRAWABLE");
+    b.drawable_fit = mode != nullptr && strcmp(mode, "window") == 0 ? 0u : 1u;
+    b.render_width = width;
+    b.render_height = height;
+    b.drawable_fitted = 0;
+    metal_present_fit_drawable(b);
+    metal_present_pacing_configure(b); // the next present decides display sync / minimum duration for the cap
     return k_gpu_ok;
 }
 
