@@ -186,15 +186,11 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 	did_opt := false
 	if !opts.xenos_no_opt {
 		spirv_opt := ""
-		when ODIN_OS == .Windows {
-			opt_exe := "spirv-opt.exe"
-		} else {
-			opt_exe := "spirv-opt"
-		}
+		opt_exe := "spirv-opt"
 		// Prefer spirv-opt bundled next to shaderpack, else on PATH; skip gracefully on end-user PCs without spirv-tools.
 		if len(os.args) > 0 {
 			exe := os.args[0]
-			if slash := strings.last_index_any(exe, "/\\"); slash >= 0 {
+			if slash := strings.last_index_byte(exe, '/'); slash >= 0 {
 				cand := strings.concatenate({exe[:slash + 1], opt_exe}, context.temp_allocator)
 				if os.exists(cand) {spirv_opt = strings.clone(cand)}
 			}
