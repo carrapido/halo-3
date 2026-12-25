@@ -750,8 +750,6 @@ struct s_gpu_backend_ops {
     void (*cmd_bind_index_buffer)(s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t offset, uint32_t index_type);
     void (*cmd_xenos_bind_memory)(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, s_gpu_buffer *const *streams,
                                   s_gpu_buffer *const *exports);
-    void (*cmd_xenos_vertex_input)(s_gpu_backend *gpu, const struct xe_vertex_fetch *fetch, uint32_t generation,
-                                   s_gpu_buffer *const *streams);
     void (*cmd_draw)(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                      uint32_t first_instance);
     void (*cmd_draw_indexed)(s_gpu_backend *gpu, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
@@ -792,6 +790,8 @@ struct s_gpu_backend_ops {
     gpu_result (*swapchain_acquire)(s_gpu_backend *gpu, uint32_t *out_image_index);
     void (*cmd_blit_to_swapchain)(s_gpu_backend *gpu, s_gpu_render_target *target);
     gpu_result (*swapchain_present)(s_gpu_backend *gpu);
+    void (*cmd_xenos_vertex_input)(s_gpu_backend *gpu, const struct xe_vertex_fetch *fetch, uint32_t generation,
+                                   s_gpu_buffer *const *streams);
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */

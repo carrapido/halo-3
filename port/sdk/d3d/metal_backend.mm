@@ -1059,12 +1059,12 @@ void report_missing_ops(const MetalBackend &b, const s_gpu_backend_ops &ops)
         "render_target_read", "cmd_begin_rendering", "cmd_end_rendering", "cmd_clear_attachments", "cmd_copy_image",
         "cmd_copy_depth", "cmd_copy_rects", "cmd_set_viewport", "cmd_set_scissor", "cmd_bind_pipeline",
         "cmd_bind_group", "cmd_bind_group_pair", "cmd_bind_vertex_buffer", "cmd_bind_index_buffer",
-        "cmd_xenos_bind_memory", "cmd_xenos_vertex_input", "cmd_draw", "cmd_draw_indexed", "cmd_dispatch", "cmd_memory_barrier",
+        "cmd_xenos_bind_memory", "cmd_draw", "cmd_draw_indexed", "cmd_dispatch", "cmd_memory_barrier",
         "cmd_copy_buffer", "cmd_copy_buffer_to_image", "cmd_copy_image_to_buffer", "cmd_readback", "cmd_checkpoint",
         "cmd_reinterpret_7e3", "cmd_convert_pwl", "cmd_downscale_image", "cmd_pack_depth_stencil",
         "cmd_apply_display_gamma", "cmd_scale_image_rect", "occlusion_begin", "occlusion_end", "occlusion_result",
         "surface_create", "surface_destroy", "swapchain_create", "swapchain_destroy", "swapchain_acquire",
-        "cmd_blit_to_swapchain", "swapchain_present",
+        "cmd_blit_to_swapchain", "swapchain_present", "cmd_xenos_vertex_input",
     };
     static_assert(sizeof(k_names) / sizeof(k_names[0]) == sizeof(s_gpu_backend_ops) / sizeof(void *),
                   "a name per op of s_gpu_backend_ops");
