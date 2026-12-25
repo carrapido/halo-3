@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Translate a Xenos SPIR-V shader pack (H3SP v3, ABI 5) to Metal Shading Language and, optionally, a metallib.
+"""Translate SPIR-V shader packs (H3SP) to Metal Shading Language and, optionally, a metallib.
+
+--pack takes the Xenos pack (version 3, ABI 5) or the pack built by DXC (version 2, port/shaders/shader_pack.h) and is
+repeatable: one archive then holds every module of every pack, a module hash once, with the source CRC of the first
+pack. --module needs a single --pack.
 
 Outputs (pick one):
   --msl-archive FILE   H3MS archive of per-module MSL source (what first-run setup produces; the game compiles
@@ -39,11 +43,19 @@ Runtime binding model (spirv-cross --msl-argument-buffers, tier 1; checked again
     drawn with drawPatches after the backend's factor kernel (port/sdk/d3d/metal_commands.mm draw_patches).
   * Geometry (rect-list expansion) and tessellation-control modules are not translated: Metal has no such stage
     (the backend's factor kernel does the tessellation helpers' work).
+
+Version 2 modules follow the same rules with their own resources: argument buffers at [[buffer(0)]] (set 0: vertex or
+compute) and [[buffer(1)]] (set 1: pixel) with [[id(n)]] = pack binding, and vertex inputs as [[stage_in]] attributes.
+Vertex stream s is [[buffer(2 + s)]], so a vertex or tessellation-evaluation module that uses buffer 2 to 17 for
+anything else is refused. DXC does not mark positions invariant, so their vertex functions' [[position]] becomes
+[[position, invariant]]: passes that draw the same geometry with different modules must agree on its depth.
 """
 import argparse
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -56,6 +68,18 @@ D3D = Path(__file__).resolve().parents[2] / "sdk" / "d3d"
 STAGES = {0: "vert", 1: "tesc", 2: "tese", 3: "geom", 4: "frag", 5: "comp"}
 SKIPPED_STAGES = {"geom": "geometry (rect-list)", "tesc": "tessellation control"}
 XENOS_ABI = 5
+PACK_MAGIC = 0x50533348
+PackLayout = namedtuple("PackLayout",
+                        "header_words xenos_abi module_count module_offset blob_size blob_offset table_crc "
+                        "adds_invariance")
+PACK_LAYOUTS = {
+    2: PackLayout(header_words=24, xenos_abi=None, module_count=4, module_offset=5, blob_size=12, blob_offset=13,
+                  table_crc=15, adds_invariance=True),
+    3: PackLayout(header_words=22, xenos_abi=4, module_count=5, module_offset=6, blob_size=19, blob_offset=20,
+                  table_crc=21, adds_invariance=False),
+}
+VERTEX_FUNCTION_STAGES = ("vert", "tese")
+VERTEX_STREAM_BUFFERS = range(2, 18)
 HELPERS = ("depth_gather", "depth_pack", "display_gamma", "edram_7e3", "edram_decode_7e3",
            "pwl_convert", "resolve_downscale", "resolve_scale")
 # Keep identical to kSpirvCrossFlags in port/packaging/macos/launcher_macos.m.
@@ -73,15 +97,15 @@ MSL_MAGIC, MSL_VERSION, MSL_HEADER, MSL_ENTRY = 0x534D3348, 1, 64, 32
 
 def modules(path, selection):
     data = path.read_bytes()
-    h = struct.unpack_from("<22I", data)
-    if (h[0], h[1]) != (0x50533348, 3):
-        raise ValueError("expected an H3SP v3 SPIR-V pack (rebuild DXIL packs as SPIR-V)")
-    if h[4] != XENOS_ABI:
-        raise ValueError(f"Xenos ABI {h[4]} is not supported by Metal (need ABI {XENOS_ABI}: shaderpack --xenos-abi 5)")
-    header, length, count, table, blob = h[2], h[3], h[5], h[6], h[20]
-    if length != len(data) or not (88 <= header <= table <= table + count * 24 <= blob <= length):
+    layout, h = pack_header(data)
+    if layout.xenos_abi is not None and h[layout.xenos_abi] != XENOS_ABI:
+        raise ValueError(f"Xenos ABI {h[layout.xenos_abi]} is not supported by Metal "
+                         f"(need ABI {XENOS_ABI}: shaderpack --xenos-abi 5)")
+    header, length = h[2], h[3]
+    count, table, blob = h[layout.module_count], h[layout.module_offset], h[layout.blob_offset]
+    if length != len(data) or not (layout.header_words * 4 <= header <= table <= table + count * 24 <= blob <= length):
         raise ValueError("invalid pack offsets")
-    if h[19] != length - blob or zlib.crc32(memoryview(data)[header:blob]) != h[21]:
+    if h[layout.blob_size] != length - blob or zlib.crc32(memoryview(data)[header:blob]) != h[layout.table_crc]:
         raise ValueError("invalid pack table CRC or blob length")
     for i in range(count) if selection is None else dict.fromkeys(selection):
         if not 0 <= i < count:
@@ -92,7 +116,17 @@ def modules(path, selection):
         spv = zlib.decompress(data[blob + start:blob + start + compressed])
         if len(spv) != size or zlib.crc32(spv) != crc or spv[:4] != b'\x03\x02\x23\x07':
             raise ValueError(f"invalid SPIR-V module {i}")
-        yield i, (hi << 32) | lo, spv
+        yield i, (hi << 32) | lo, spv, layout.adds_invariance
+
+
+def pack_header(data):
+    magic, version = struct.unpack_from("<2I", data)
+    if magic != PACK_MAGIC:
+        raise ValueError("expected an H3SP SPIR-V shader pack")
+    layout = PACK_LAYOUTS.get(version)
+    if not layout:
+        raise ValueError(f"unsupported H3SP pack version {version} (need a SPIR-V pack of version 2 or 3)")
+    return layout, struct.unpack_from(f"<{layout.header_words}I", data)
 
 
 def entry_point(spv):
@@ -111,7 +145,7 @@ def entry_point(spv):
     raise ValueError("SPIR-V has no supported entry point")
 
 
-def postprocess(msl):
+def postprocess(msl, adds_invariance):
     """Text fix-ups applied to spirv-cross output (keep in sync with the launcher).
 
     SPIRV-Cross emits its NoContraction helpers (spvFMul/spvFAdd/spvFSub, ...) as [[clang::optnone]] functions so the
@@ -119,7 +153,12 @@ def postprocess(msl):
     the Xenos fragment shaders ~5x slower on Apple GPUs. The helpers already spell the exact operation (fma(l, r, 0),
     etc.), which the compiler may not contract or fold without fast math, so plain inline keeps the same results.
     """
-    return msl.replace("[[clang::optnone]]", "inline")
+    inlined = msl.replace("[[clang::optnone]]", "inline")
+    return with_invariant_position(inlined) if adds_invariance else inlined
+
+
+def with_invariant_position(msl):
+    return msl.replace("[[position]]", "[[position, invariant]]")
 
 
 def tail(text, lines=6):
@@ -127,8 +166,39 @@ def tail(text, lines=6):
 
 
 class Job:
-    def __init__(self, index, key, stage, name, spv):
-        self.index, self.key, self.stage, self.name, self.spv = index, key, stage, name, spv
+    def __init__(self, index, key, stage, name, spv, pack=None, adds_invariance=False):
+        self.index, self.key, self.stage, self.name, self.spv, self.pack = index, key, stage, name, spv, pack
+        self.adds_invariance = adds_invariance and stage in VERTEX_FUNCTION_STAGES
+
+    def location(self):
+        return f"{self.index} ({self.pack})" if self.pack else str(self.index)
+
+
+def pack_jobs(packs, selection):
+    jobs, skipped, seen = [], {}, set()
+    for path in packs:
+        pack = path.name if len(packs) > 1 else None
+        for index, key, stage, spv, adds_invariance in staged_modules(path, selection):
+            if stage in SKIPPED_STAGES:
+                skipped.setdefault((stage, pack), []).append(index)
+            elif key not in seen:
+                seen.add(key)
+                jobs.append(Job(index, key, stage, f"h3_module_{key:016x}", spv, pack, adds_invariance))
+    return jobs, skipped
+
+
+def staged_modules(path, selection):
+    try:
+        for index, key, spv, adds_invariance in modules(path, selection):
+            stage, _ = entry_point(spv)
+            yield index, key, stage, spv, adds_invariance
+    except (ValueError, struct.error, zlib.error) as error:
+        raise ValueError(f"{path.name}: {error}") from error
+
+
+def table_crc(path):
+    layout, h = pack_header(path.read_bytes())
+    return h[layout.table_crc]
 
 
 def translate(args, job, work):
@@ -147,7 +217,7 @@ def translate(args, job, work):
         return None, ["spirv-cross: " + line for line in tail(r.stderr + r.stdout) or [f"exit {r.returncode}"]]
     out = (cached or work / f"{job.name}.metal")
     tmp = out.with_suffix(".tmp")
-    tmp.write_text(postprocess(raw.read_text()))
+    tmp.write_text(postprocess(raw.read_text(), job.adds_invariance))
     raw.unlink()
     os.replace(tmp, out)
     return out, None
@@ -165,6 +235,19 @@ def compile_air(args, src, work):
         return None, ["metal: " + line.replace(str(src.parent) + "/", "") for line in errors[:6]]
     os.replace(tmp, obj)
     return obj, None
+
+
+def check_vertex_stream_buffers(jobs, sources):
+    collisions = [f"{job.name} (index={job.location()}) uses [[buffer({buffer})]]"
+                  for job in jobs if job.stage in VERTEX_FUNCTION_STAGES
+                  for buffer in bound_buffers(sources[job.name].read_text()) if buffer in VERTEX_STREAM_BUFFERS]
+    if collisions:
+        raise ValueError(f"buffers {VERTEX_STREAM_BUFFERS[0]} to {VERTEX_STREAM_BUFFERS[-1]} belong to the vertex "
+                         "streams: " + "; ".join(collisions))
+
+
+def bound_buffers(msl):
+    return sorted({int(buffer) for buffer in re.findall(r"\[\[buffer\((\d+)\)", msl)})
 
 
 def write_archive(path, entries, source_crc):
@@ -188,7 +271,7 @@ def write_archive(path, entries, source_crc):
 
 def build(args, work):
     started = time.monotonic()
-    failures, skipped, jobs = [], {}, []
+    failures, jobs = [], []
     sources = []  # (name, path) for the metallib
 
     if args.helpers:
@@ -205,19 +288,9 @@ def build(args, work):
                                 *("-D" + d for d in defines), str(D3D / f"{helper}.hlsl"), "-Fo", str(spv)], check=True)
                 jobs.append(Job(-1, 0, "comp", "_".join(("h3", helper, *defines)), spv.read_bytes()))
 
-    source_crc = 0
-    if args.pack:
-        source_crc = struct.unpack_from("<22I", args.pack.open("rb").read(88))[21]
-        seen = set()
-        for index, key, spv in modules(args.pack, args.module):
-            stage, _ = entry_point(spv)
-            if stage in SKIPPED_STAGES:
-                skipped.setdefault(stage, []).append(index)
-                continue
-            if key in seen:
-                continue
-            seen.add(key)
-            jobs.append(Job(index, key, stage, f"h3_module_{key:016x}", spv))
+    packed, skipped = pack_jobs(args.pack, args.module)
+    jobs += packed
+    source_crc = table_crc(args.pack[0]) if args.pack else 0
 
     total = len(jobs)
     done = 0
@@ -241,6 +314,7 @@ def build(args, work):
     translated = time.monotonic()
 
     ok = [job for job in jobs if job.name in results]
+    check_vertex_stream_buffers(ok, results)
     if args.msl_archive:
         model = {v: k for k, v in STAGES.items()}
         write_archive(args.msl_archive, [(job.key, model[job.stage], results[job.name].read_text())
@@ -283,13 +357,14 @@ def build(args, work):
     report = args.failures_report
     lines = [f"# {len(failures)} failures of {total} unique modules"]
     for job, step, error in sorted(failures, key=lambda f: f[0].name):
-        lines.append(f"{job.name}\tindex={job.index}\tstage={job.stage}\tstep={step}")
+        lines.append(f"{job.name}\tindex={job.location()}\tstage={job.stage}\tstep={step}")
         lines += [f"    {line}" for line in error]
     if report:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text("\n".join(lines) + "\n")
-    for stage, indices in skipped.items():
-        print(f"skipped {len(indices)} {SKIPPED_STAGES[stage]} modules: {indices}", file=sys.stderr)
+    for (stage, pack), indices in skipped.items():
+        source = f" in {pack}" if pack else ""
+        print(f"skipped {len(indices)} {SKIPPED_STAGES[stage]} modules{source}: {indices}", file=sys.stderr)
     print(f"modules: {total} unique translated-target, {len(ok)} translated, "
           f"{sum(1 for f in failures if f[1] == 'translate')} spirv-cross failures, "
           f"{sum(1 for f in failures if f[1] == 'compile')} metal compile failures, {skipped_total} skipped; "
@@ -312,8 +387,10 @@ def main():
     parser.add_argument("--msl-only", type=Path, help="write loose .metal sources into a directory")
     parser.add_argument("--validate", action="store_true", help="compile every module with xcrun metal (no metallib)")
     parser.add_argument("--helpers", action="store_true", help="translate the renderer HLSL compute passes (needs dxc)")
-    parser.add_argument("--pack", type=Path, help="translate Xenos shader modules from an H3SP v3 ABI 5 pack")
-    parser.add_argument("--module", type=int, action="append", help="select a module index; repeatable (default: all)")
+    parser.add_argument("--pack", type=Path, action="append", default=[],
+                        help="translate the shader modules of an H3SP pack (version 2, or 3 with ABI 5); repeatable")
+    parser.add_argument("--module", type=int, action="append",
+                        help="select a module index of a single --pack; repeatable (default: all)")
     parser.add_argument("--cache", type=Path, help="per-module cache directory (incremental re-runs)")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--max-failures", type=int, default=0, help="exit non-zero when failures exceed this")
@@ -324,6 +401,8 @@ def main():
     args = parser.parse_args()
     if args.module and not args.pack:
         parser.error("--module requires --pack")
+    if args.module and len(args.pack) > 1:
+        parser.error("--module needs a single --pack: module indices are per pack")
     target = args.output or args.msl_archive or args.msl_only
     if not target:
         parser.error("one of --output, --msl-archive or --msl-only is required")
