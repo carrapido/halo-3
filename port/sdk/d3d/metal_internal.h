@@ -208,6 +208,7 @@ struct MetalBuffer {
     uint32_t memory_usage;      // e_gpu_memory_usage
     void *contents;             // buffer.contents (always valid: shared storage)
     uint64_t gpu_address;       // buffer.gpuAddress (Metal 3 argument buffers / caps.buffer_device_address)
+    uint64_t content_serial;
 };
 
 // One entry of the gpu_view table.
