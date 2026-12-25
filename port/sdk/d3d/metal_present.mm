@@ -116,6 +116,16 @@ kernel void h3_edram_7e3(texture2d<float, access::read> source [[texture(0)]],
 }
 
 // pwl_convert.hlsl (PWL_ENCODE 0 / 1)
+static float4 pwl_decoded(float4 color)
+{
+    return float4(pwl_to_linear(color.r), pwl_to_linear(color.g), pwl_to_linear(color.b), color.a);
+}
+
+static float4 pwl_encoded(float4 color)
+{
+    return float4(linear_to_pwl(color.r), linear_to_pwl(color.g), linear_to_pwl(color.b), color.a);
+}
+
 static bool pwl_in_range(texture2d<float, access::read> source, texture2d<float, access::write> destination, uint2 id)
 {
     const uint2 extent = min(uint2(destination.get_width(), destination.get_height()),
@@ -129,9 +139,7 @@ kernel void h3_pwl_decode(texture2d<float, access::read> source [[texture(0)]],
 {
     if (!pwl_in_range(source, destination, id))
         return;
-    float4 color = source.read(id);
-    color.rgb = float3(pwl_to_linear(color.r), pwl_to_linear(color.g), pwl_to_linear(color.b));
-    destination.write(color, id);
+    destination.write(pwl_decoded(source.read(id)), id);
 }
 
 kernel void h3_pwl_encode(texture2d<float, access::read> source [[texture(0)]],
@@ -140,9 +148,7 @@ kernel void h3_pwl_encode(texture2d<float, access::read> source [[texture(0)]],
 {
     if (!pwl_in_range(source, destination, id))
         return;
-    float4 color = source.read(id);
-    color.rgb = float3(linear_to_pwl(color.r), linear_to_pwl(color.g), linear_to_pwl(color.b));
-    destination.write(color, id);
+    destination.write(pwl_encoded(source.read(id)), id);
 }
 
 // resolve_downscale.hlsl
@@ -303,6 +309,32 @@ fragment float4 h3_present_fs(present_varyings in [[stage_in]], texture2d<float>
     constexpr sampler linear_clamp(filter::linear, address::clamp_to_edge);
     return source.sample(linear_clamp, in.uv * uv_scale);
 }
+
+struct color_load_out {
+    float4 slot0 [[color(0)]];
+    float4 slot1 [[color(1)]];
+    float4 slot2 [[color(2)]];
+    float4 slot3 [[color(3)]];
+};
+
+static color_load_out in_every_slot(float4 color) { return { color, color, color, color }; }
+
+fragment color_load_out h3_load_copy(float4 position [[position]], texture2d<float, access::read> source [[texture(0)]])
+{
+    return in_every_slot(source.read(uint2(position.xy)));
+}
+
+fragment color_load_out h3_load_pwl_decode(float4 position [[position]],
+                                           texture2d<float, access::read> source [[texture(0)]])
+{
+    return in_every_slot(pwl_decoded(source.read(uint2(position.xy))));
+}
+
+fragment color_load_out h3_load_pwl_encode(float4 position [[position]],
+                                           texture2d<float, access::read> source [[texture(0)]])
+{
+    return in_every_slot(pwl_encoded(source.read(uint2(position.xy))));
+}
 )MSL";
 
 enum e_kernel : uint32_t {
@@ -321,6 +353,8 @@ const char *const k_kernel_names[k_kernel_count] = {
     "h3_edram_7e3",       "h3_pwl_decode",         "h3_pwl_encode",    "h3_resolve_downscale",
     "h3_depth_pack_20e4", "h3_depth_pack_unorm24", "h3_display_gamma", "h3_resolve_scale",
 };
+
+NSString *const k_color_load_names[] = { @"h3_load_copy", @"h3_load_pwl_decode", @"h3_load_pwl_encode" };
 
 // Threads per threadgroup (Apple GPUs: SIMD width 32): 8x8 tiles, 16x8 for the per-texel-cheap passes.
 MTLSize kernel_group(uint32_t kernel)
@@ -1126,6 +1160,12 @@ static bool metal_present_selftest(MetalBackend &b)
 }
 
 // ---- the sibling entry points ----
+
+MetalColorLoadFunctions metal_color_load_functions(MetalBackend &b, uint32_t mode)
+{
+    const MetalPresentState &s = present_ready(b);
+    return { s.present_vs, [s.library newFunctionWithName:k_color_load_names[mode]] };
+}
 
 void metal_present_fill_ops(s_gpu_backend_ops &o)
 {

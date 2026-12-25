@@ -591,6 +591,18 @@ enum e_gpu_clear_flags {
     k_gpu_untouched_stencil = 32,
 };
 
+enum e_gpu_color_load {
+    k_gpu_color_load_copy,
+    k_gpu_color_load_pwl_decode,
+    k_gpu_color_load_pwl_encode,
+};
+
+struct s_gpu_color_load {
+    s_gpu_image *source;
+    uint32_t slot;
+    uint32_t mode;
+};
+
 struct s_gpu_clear {
     uint32_t flags;            /* e_gpu_clear_flags; attachments not cleared are loaded */
     uint32_t color_mask;       /* the color attachments k_gpu_clear_color clears (bit i: attachment i; D3DCLEAR_TARGET0..3) */
@@ -795,6 +807,11 @@ struct s_gpu_backend_ops {
     int (*copy_readback_prefix)(s_gpu_backend *gpu, s_gpu_buffer *source, s_gpu_buffer *staging, uint32_t bytes);
     int (*wait_readback_prefix)(s_gpu_backend *gpu, uint32_t slot);
     uint32_t (*pipeline_draws_patches)(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline);
+    uint32_t (*loads_color_inside_pass)(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                        s_gpu_image *depth, const struct s_gpu_color_load *load);
+    void (*cmd_begin_rendering_with_load)(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                          s_gpu_image *depth, const struct s_gpu_clear *clear,
+                                          const struct s_gpu_color_load *load);
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */
@@ -1074,6 +1091,13 @@ GPU_INLINE const void *gpu_render_target_read(s_gpu_backend *gpu, s_gpu_render_t
 GPU_INLINE void gpu_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
                                         s_gpu_image *depth, const struct s_gpu_clear *clear)
 { gpu->ops->cmd_begin_rendering(gpu, colors, color_count, depth, clear); }
+GPU_INLINE uint32_t gpu_loads_color_inside_pass(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                                s_gpu_image *depth, const struct s_gpu_color_load *load)
+{ return gpu->ops->loads_color_inside_pass ? gpu->ops->loads_color_inside_pass(gpu, colors, color_count, depth, load) : 0; }
+GPU_INLINE void gpu_cmd_begin_rendering_with_load(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                                  s_gpu_image *depth, const struct s_gpu_clear *clear,
+                                                  const struct s_gpu_color_load *load)
+{ gpu->ops->cmd_begin_rendering_with_load(gpu, colors, color_count, depth, clear, load); }
 GPU_INLINE void gpu_cmd_end_rendering(s_gpu_backend *gpu) { gpu->ops->cmd_end_rendering(gpu); }
 GPU_INLINE void gpu_cmd_clear_attachments(s_gpu_backend *gpu, const struct s_gpu_clear *clear, const int32_t *rects,
                                           uint32_t rect_count)

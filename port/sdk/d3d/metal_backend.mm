@@ -1176,7 +1176,7 @@ void report_missing_ops(const MetalBackend &b, const s_gpu_backend_ops &ops)
         "cmd_apply_display_gamma", "cmd_scale_image_rect", "occlusion_begin", "occlusion_end", "occlusion_result",
         "surface_create", "surface_destroy", "swapchain_create", "swapchain_destroy", "swapchain_acquire",
         "cmd_blit_to_swapchain", "swapchain_present", "cmd_xenos_vertex_input", "copy_readback_prefix",
-        "wait_readback_prefix", "pipeline_draws_patches",
+        "wait_readback_prefix", "pipeline_draws_patches", "loads_color_inside_pass", "cmd_begin_rendering_with_load",
     };
     static_assert(sizeof(k_names) / sizeof(k_names[0]) == sizeof(s_gpu_backend_ops) / sizeof(void *),
                   "a name per op of s_gpu_backend_ops");

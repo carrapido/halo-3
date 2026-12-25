@@ -2939,10 +2939,13 @@ void end_pass()
 }
 
 bool begin_pass(s_gpu_image *const *colors, uint32_t count, const s_target_entry *depth_target,
-                const s_gpu_clear *clear)
+                const s_gpu_clear *clear, const s_gpu_color_load *load = 0)
 {
     s_gpu_image *depth = depth_target != 0 ? depth_target->image : 0;
-    gpu_cmd_begin_rendering(g_gpu, colors, count, depth, clear);
+    if (load != 0)
+        gpu_cmd_begin_rendering_with_load(g_gpu, colors, count, depth, clear, load);
+    else
+        gpu_cmd_begin_rendering(g_gpu, colors, count, depth, clear);
     pass_format_changed();
     clear_pass_attachments();
     if (!gpu_rendering(g_gpu, 0, 0))
@@ -3808,6 +3811,17 @@ void logical_sync(s_target_entry *entry)
     logical_apply_clear(entry);
 }
 
+bool can_exchange_images(const s_target_entry *owner, const s_target_entry *entry)
+{
+    s_gpu_image_desc owner_desc = {}, entry_desc = {};
+    gpu_image_get_desc(g_gpu, owner->image, &owner_desc);
+    gpu_image_get_desc(g_gpu, entry->image, &entry_desc);
+    return !owner->back_buffer && !entry->back_buffer &&
+           !owner->shell_image && !entry->shell_image &&
+           !owner->snapshot_texture && owner->image != entry->image &&
+           memcmp(&owner_desc, &entry_desc, sizeof(owner_desc)) == 0;
+}
+
 void logical_sync_owner(s_target_entry *entry)
 {
     s_target_entry *owner = logical_active_owner(entry);
@@ -3859,14 +3873,7 @@ void logical_sync_owner(s_target_entry *entry)
     gpu_format_block_info(owner->host_format, &owner_bw, &owner_bh, &owner_bytes);
     gpu_format_block_info(entry->host_format, &entry_bw, &entry_bh, &entry_bytes);
     if (owner->host_format == entry->host_format) {
-        s_gpu_image_desc owner_desc = {}, entry_desc = {};
-        gpu_image_get_desc(g_gpu, owner->image, &owner_desc);
-        gpu_image_get_desc(g_gpu, entry->image, &entry_desc);
-        const bool can_exchange = !owner->back_buffer && !entry->back_buffer &&
-            !owner->shell_image && !entry->shell_image &&
-            !owner->snapshot_texture && owner->image != entry->image &&
-            memcmp(&owner_desc, &entry_desc, sizeof(owner_desc)) == 0;
-        if (can_exchange) {
+        if (can_exchange_images(owner, entry)) {
             if (!owner->depth)
                 materialize_pending_7e3_for_owner(owner);
             end_pass();
@@ -3977,18 +3984,19 @@ void logical_discard_contents(s_target_entry *entry)
     }
 }
 
-bool logical_needs_sync(const s_target_entry *entry)
+bool logical_clear_pending(const s_target_entry *entry)
 {
-    if (!has_logical_target(entry))
-        return false;
-    if (logical_active_owner(entry) != 0)
-        return true;
     for (const s_logical_clear &pending : g_logical_clears) {
         if (pending.logical_target == entry->logical_target && pending.serial > entry->content &&
             (pending.depth != 0) == (entry->depth != 0))
             return true;
     }
     return false;
+}
+
+bool logical_needs_sync(const s_target_entry *entry)
+{
+    return has_logical_target(entry) && (logical_active_owner(entry) != 0 || logical_clear_pending(entry));
 }
 
 // If `entry` would need logical_sync_owner via gpu_cmd_reinterpret_7e3 from `owner->image` (and has no pending
@@ -4017,7 +4025,7 @@ s_target_entry *logical_7e3_owner(s_target_entry *entry)
 
 // If `entry` would need logical_sync_owner via gpu_cmd_convert_pwl from `owner->image` (and has no pending
 // logical_apply_clear), returns `owner` and writes `*out_encode`; else NULL. Used by port_gpu_resolve to convert
-// directly into the resolve texture without an intermediate copy through `entry->image`.
+// directly into the resolve texture without an intermediate copy through `entry->image`, and by color_load_source.
 s_target_entry *logical_pwl_owner(s_target_entry *entry, uint32_t *out_encode)
 {
     if (entry == 0 || entry->depth)
@@ -4129,6 +4137,48 @@ uint32_t attached_color_slots(uint32_t written)
 }
 
 bool resolve_dumping();
+bool xe_environment_switch(const char *name, bool otherwise);
+
+bool needs_same_format_copy(const s_target_entry *owner, const s_target_entry *target)
+{
+    return !owner->depth && owner->host_format == target->host_format && owner->msaa == target->msaa &&
+           owner->width == target->width && owner->height == target->height && !can_exchange_images(owner, target);
+}
+
+s_gpu_image *color_load_source(s_target_entry *target, uint32_t *mode)
+{
+    if (!has_logical_target(target) || target->pending_clear_flags || logical_clear_pending(target))
+        return 0;
+    *mode = k_gpu_color_load_copy;
+    s_target_entry *owner = logical_active_owner(target);
+    if (owner == 0)
+        return target->snapshot_texture ? target_read_image(target) : 0;
+    if (owner->pending_clear_flags)
+        return 0;
+    uint32_t encode = 0;
+    if (logical_pwl_owner(target, &encode) != 0)
+        *mode = encode ? k_gpu_color_load_pwl_encode : k_gpu_color_load_pwl_decode;
+    else if (!needs_same_format_copy(owner, target))
+        return 0;
+    return target_read_image(owner);
+}
+
+bool find_color_load(s_target_entry *const *targets, s_gpu_image *const *colors, uint32_t count,
+                     const s_target_entry *depth, s_gpu_color_load *load)
+{
+    if (!xe_environment_switch("HALO3_METAL_COLOR_LOAD", !g_xenos))
+        return false;
+    s_gpu_image *depth_image = depth != 0 ? depth->image : 0;
+    for (load->slot = 0; load->slot < count; load->slot++) {
+        s_target_entry *target = targets[load->slot];
+        if (target == 0 || (depth != 0 && same_logical_target(target, depth)))
+            continue;
+        load->source = color_load_source(target, &load->mode);
+        if (load->source != 0 && xe_layout_call(gpu_loads_color_inside_pass, g_gpu, colors, count, depth_image, load))
+            return true;
+    }
+    return false;
+}
 
 // Makes the bound targets of `slots` (attached_color_slots) the current rendering (begun anew only when they changed);
 // `touches`: whether what is about to be drawn or cleared touches depth or stencil (pass_depth).
@@ -4214,10 +4264,13 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
             }
         }
     }
-    // the targets take up what their logical target holds, then own it
+    s_gpu_color_load load = {};
+    s_target_entry *const loaded = find_color_load(targets, colors, count, depth_target, &load) ? targets[load.slot] : 0;
+    // the targets take up what their logical target holds (the loaded one inside the pass), then own it
     for (uint32_t i = 0; i < 4; i++) {
         materialize_pending_7e3_for_owner(targets[i]);
-        logical_sync(targets[i]);
+        if (targets[i] != loaded)
+            logical_sync(targets[i]);
     }
     materialize_pending_7e3_for_owner(depth_target);
     logical_sync(depth_target);
@@ -4228,7 +4281,7 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
     uint32_t discard_snapshots = 0;
     for (uint32_t i = 0; i < count; ++i) {
         auto *t = targets[i];
-        if (!t || !t->snapshot_texture) continue;
+        if (!t || t == loaded || !t->snapshot_texture) continue;
         bool full_clear = (t->pending_clear_flags & k_gpu_clear_color) &&
             (!depth_target || (depth_target->host_width >= t->host_width && depth_target->host_height >= t->host_height));
         for (uint32_t j = 0; full_clear && j < count; ++j)
@@ -4268,8 +4321,10 @@ bool ensure_pass(bool touches, uint32_t slots, uint32_t written = 0xfu, uint32_t
         }
         depth_target->pending_clear_flags &= ~(k_gpu_clear_depth | k_gpu_clear_stencil);
     }
-    if (!begin_pass(colors, count, depth_target, pass_clear.flags ? &pass_clear : nullptr))
+    if (!begin_pass(colors, count, depth_target, pass_clear.flags ? &pass_clear : nullptr, loaded ? &load : nullptr))
         return false;
+    if (loaded)
+        unlink_color_snapshot(loaded);
     if (extra_clear_mask != 0) {
         for (uint32_t i = 0; i < count; i++) {
             if ((extra_clear_mask & (1u << i)) == 0)
@@ -10914,7 +10969,8 @@ static bool resolve_promote_storage(s_texture_entry *entry)
 // it (a full-resolution RGBA16 copy is 1-1.5 ms on an M1 at 2560x1600): the texture takes the RT's backing, the RT
 // keeps the texture's old image as its spare, and the reciprocal snapshot indices say the RT's pixels now live in the
 // texture. A later full clear of the RT discards the link; a load or a partial write copies the pixels back first
-// (restore_color_snapshot), which is the copy the resolve would have made, so no frame pays more than before. A second
+// (restore_color_snapshot), which is the copy the resolve would have made, so no frame pays more than before, or draws
+// them back inside the pass that loads them (find_color_load). A second
 // resolve of the same unchanged RT into the same texture costs nothing. The texture's image is made once with the RT's
 // own description (attachment usage) so the two can trade places; the pixels are bit-identical to the copy's.
 // HALO3_RESOLVE_HANDOFF=0: always copy (A/B of the handoff).

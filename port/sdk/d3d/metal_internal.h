@@ -39,6 +39,9 @@
 // HALO3_METAL_PASS_TRACE=N prints the GPU time share of every pass of one frame in N (metal_pass_trace.mm).
 // HALO3_METAL_READBACK_SNAPSHOT=1 / =0 forces the snapshot copy of small exports on or off (gpu_device.cpp); unset,
 // it is on for a version 2 pack and off for a version 3 pack, whose shaders read exports by address undeclared.
+// HALO3_METAL_COLOR_LOAD=1 / =0 forces on or off that a target whose pixels live in another image (the other view of a
+// gamma target, the texture a resolve handed them to) gets them from the first draw of the pass that uses it instead of
+// a helper kernel or a copy before that pass (gpu_device.cpp ensure_pass); unset, it is on for a version 2 pack only.
 //
 // Retirement is keyed to command buffer completion, not to the frame event: an object retired while frame S is
 // recorded (or after S was submitted) is released at the first frame_begin after S's command buffer COMPLETED
@@ -511,8 +514,8 @@ id<MTLLibrary> metal_fallback_library(MetalBackend &b);
 // cmd_set_scissor, cmd_bind_pipeline, cmd_bind_group, cmd_bind_group_pair, cmd_bind_vertex_buffer,
 // cmd_bind_index_buffer, cmd_xenos_bind_memory, cmd_draw, cmd_draw_indexed, cmd_dispatch, cmd_memory_barrier,
 // cmd_copy_buffer, cmd_copy_buffer_to_image, cmd_copy_image_to_buffer, cmd_readback, cmd_checkpoint,
-// pipeline_draws_patches, occlusion_begin, occlusion_end, occlusion_result. Owns MetalBackend::render_encoder,
-// rendering*, occlusion_active.
+// pipeline_draws_patches, loads_color_inside_pass, cmd_begin_rendering_with_load, occlusion_begin, occlusion_end,
+// occlusion_result. Owns MetalBackend::render_encoder, rendering*, occlusion_active.
 void metal_commands_fill_ops(s_gpu_backend_ops &ops);        // [weak default]
 void metal_commands_frame_begin(MetalBackend &b, uint32_t slot); // [weak default] after the slot's wait + retire,
                                                                  // before its command buffer is made (pools, queries)
@@ -525,5 +528,9 @@ void metal_commands_shutdown(MetalBackend &b);               // [weak default] f
 // surface_destroy, swapchain_create, swapchain_destroy, swapchain_acquire, swapchain_present.
 void metal_present_fill_ops(s_gpu_backend_ops &ops);         // [weak default]
 void metal_present_shutdown(MetalBackend &b);                // [weak default] free present_state (destroy)
+struct MetalColorLoadFunctions {
+    id<MTLFunction> vertex, fragment;
+};
+MetalColorLoadFunctions metal_color_load_functions(MetalBackend &b, uint32_t mode);
 
 #endif // PORT_D3D_METAL_INTERNAL_H
