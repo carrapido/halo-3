@@ -15591,8 +15591,7 @@ void xe_memexport_streams(const s_shader_pack_xenos &meta, const float *floats, 
                    meta.name);
             break;
         }
-        if (views)
-            views[entries] = target->buffer;
+        views[entries] = target->buffer;
         uint32_t *m = sys->memexport[entries++];
         m[0] = target->gpu_dword;
         m[1] = target->size / 4u;
@@ -16591,7 +16590,7 @@ uint32_t xe_prepare_fetch_block(const s_port_gpu_draw *draw, const s_xe_rows &ro
 // Set 0's blocks into the ring (the memexport table of a shader that exports first) and both sets bound (pipeline's
 // bind point). vs: the vertex, tessellation evaluation or compute shader; rows: what the pipeline reads of each block
 // (xe_pipeline_rows). stream_views: xe_vertex_fetch_fill's (with vertex_fetch), bound with the memexport destinations
-// when the shaders reach them through views rather than device addresses.
+// when the shaders reach them through views rather than device addresses, or when a shader exports by address.
 bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_gpu_draw *draw, const xe_system *sys,
              const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps, const xe_vertex_fetch *vertex_fetch,
              s_gpu_buffer *const *stream_views, const s_xe_draw_textures &textures, const s_xe_rows_memo &live,
@@ -16609,18 +16608,16 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_gpu_draw *draw, const 
     const bool memory_views = !g_xe_device_addresses;
     bool has_memexport = false;
     if (vs != 0 && (vs->flags & k_shader_pack_xenos_memexport) != 0) {
-        if (memory_views)
-            memset(export_views, 0, sizeof(export_views));
+        memset(export_views, 0, sizeof(export_views));
         memexport_sys = *sys;
-        xe_memexport_streams(*vs, g_shadows.vertex_float, &memexport_sys, memory_views ? export_views : 0);
+        xe_memexport_streams(*vs, g_shadows.vertex_float, &memexport_sys, export_views);
         sys = &memexport_sys;
         sys_gen = 0;
         has_memexport = true;
     } else if (ps != 0 && (ps->flags & k_shader_pack_xenos_memexport) != 0) {
-        if (memory_views)
-            memset(export_views, 0, sizeof(export_views));
+        memset(export_views, 0, sizeof(export_views));
         memexport_sys = *sys;
-        xe_memexport_streams(*ps, g_shadows.pixel_float, &memexport_sys, memory_views ? export_views : 0);
+        xe_memexport_streams(*ps, g_shadows.pixel_float, &memexport_sys, export_views);
         sys = &memexport_sys;
         sys_gen = 0;
         has_memexport = true;
@@ -16715,7 +16712,7 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_gpu_draw *draw, const 
     } else {
         gpu_cmd_bind_group_dynamic(g_gpu, pipeline, XE_SET_CONSTANTS, cset, k_xe_block_count, offsets);
     }
-    if (memory_views) {
+    if (memory_views || has_memexport) {
         static s_gpu_buffer *const k_no_streams[XE_D3D12_VERTEX_STREAMS] = {};
         static s_gpu_buffer *const k_no_exports[XE_D3D12_MEMEXPORT_BUFFERS] = {};
         gpu_cmd_xenos_bind_memory(g_gpu, pipeline, vertex_fetch != 0 && stream_views != 0 ? stream_views : k_no_streams,

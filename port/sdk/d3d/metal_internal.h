@@ -36,6 +36,8 @@
 // get_stats reports gpu_frame_ms, metal_gpu_frame_timings the rest, and HALO3_METAL_STATS=1 logs them every 120
 // frames with the frame-time distribution (avg fps, 1% low, max, frames over 20 / 33 ms, present intervals);
 // HALO3_METAL_STATS_FILE=path appends one CSV line per frame (frame, cpu_ms, gpu_ms, present_interval_ms, ...).
+// HALO3_METAL_PASS_TRACE=N prints the GPU time share of every pass of one frame in N (metal_pass_trace.mm).
+// HALO3_METAL_READBACK_SNAPSHOT=0 turns off the snapshot copy of small exports (gpu_device.cpp).
 //
 // Retirement is keyed to command buffer completion, not to the frame event: an object retired while frame S is
 // recorded (or after S was submitted) is released at the first frame_begin after S's command buffer COMPLETED

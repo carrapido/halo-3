@@ -6,7 +6,8 @@
 // set{Vertex,Fragment}Bytes and only when they changed; encoder state (pipeline, depth-stencil, cull, winding, fill,
 // bias, stencil reference, blend color, viewport, scissor) is set only when it differs from the encoder's; textures a
 // texture group references are made resident (useResources) once per group and encoder; buffers the shaders reach by
-// address (vertex streams, memexport) live in one MTLResidencySet (macOS 15+) instead of per-draw useResource calls.
+// address (vertex streams, memexport) live in one MTLResidencySet (macOS 15+) instead of per-draw useResource calls;
+// only the exports a kernel writes are declared (useResource), at its dispatch.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include "metal_bind.h"
@@ -182,6 +183,7 @@ struct MetalCommandState {
     uint32_t version = 0;
     // bound state
     Bound graphics, compute;
+    id<MTLBuffer> kernel_exports[GPU_XENOS_EXPORT_VIEWS];
     MTLViewport viewport = { 0, 0, 0, 0, 0, 1 };
     int32_t scissor[4] = { 0, 0, 0, 0 };
     __unsafe_unretained id<MTLBuffer> index_buffer;
@@ -232,7 +234,7 @@ struct MetalCommandState {
     uint32_t draws_fixed = 0, draws_native = 0;
     uint32_t draws = 0, draws_skipped = 0, passes = 0, passes_skipped = 0, blits = 0, dispatches = 0, clears = 0, copies = 0;
     // reports
-    uint32_t reported_draw = 0, reported_memory = 0, reported_copy = 0, reported_clear = 0;
+    uint32_t reported_draw = 0, reported_copy = 0, reported_clear = 0;
 };
 
 namespace {
@@ -1521,12 +1523,14 @@ void op_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, ui
     c.index_type = type;
 }
 
-// caps.buffer_device_address 1: never called with device addresses (gpu_backend.h).
-void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *, s_gpu_buffer *const *, s_gpu_buffer *const *)
+void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, s_gpu_buffer *const *,
+                              s_gpu_buffer *const *exports)
 {
-    MetalBackend &b = metal(gpu);
-    if (report_once(cstate(b).reported_memory))
-        metal_log(b, "metal: memory views bound for Xenos shaders that read by address (ignored)");
+    if (metal_pipeline(pipeline)->bind_point != k_gpu_bind_compute)
+        return;
+    MetalCommandState &c = cstate(metal(gpu));
+    for (uint32_t i = 0; i < GPU_XENOS_EXPORT_VIEWS; i++)
+        c.kernel_exports[i] = exports[i] != nullptr ? metal_buffer(exports[i])->buffer : nil;
 }
 
 bool vertex_buffer_offset(const MetalVertexInput &input, uint32_t stream, NSUInteger *offset)
@@ -2046,6 +2050,15 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
                      instanceCount:instance_count baseVertex:vertex_offset baseInstance:first_instance];
 }
 
+void declare_exports_written(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder)
+{
+    for (id<MTLBuffer> __strong &exported : c.kernel_exports) {
+        if (exported != nil)
+            [encoder useResource:exported usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        exported = nil;
+    }
+}
+
 void bind_xenos_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder, const MetalPipeline &p)
 {
     ComputeCache &cc = c.computing;
@@ -2066,6 +2079,7 @@ void bind_xenos_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encode
             g->resident_serial = cc.serial;
             g->resident_version = g->version;
         }
+    declare_exports_written(c, encoder);
 }
 
 bool bind_pack_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder, const MetalPipeline &p)

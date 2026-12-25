@@ -1122,7 +1122,8 @@ GPU_INLINE void gpu_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer
 /* Without caps.buffer_device_address: the vertex-stream views t0-t15 space2 (streams[s]: the buffer behind
  * xe_vertex_fetch.stream[s], whose address_lo is the byte offset of vertex 0 in it) and the memexport views u0-u3
  * space2 (exports[e]: the buffer of xe_system.memexport[e], z its byte offset) of the next draws or dispatch with this
- * pipeline; NULL entries are null views. Whole buffers, raw (byte-addressed). Never called with device addresses. */
+ * pipeline; NULL entries are null views. Whole buffers, raw (byte-addressed). With device addresses: called only for
+ * shaders that memexport, so that the backend knows the buffers they write. */
 #define GPU_XENOS_STREAM_VIEWS 16u
 #define GPU_XENOS_EXPORT_VIEWS 4u
 GPU_INLINE void gpu_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline,

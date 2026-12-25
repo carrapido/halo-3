@@ -13,6 +13,7 @@
 #include <time.h>
 #include <vector>
 
+#include "../../sdk/d3d/metal_bind.h"
 #include "../../sdk/d3d/metal_internal.h"
 
 static std::vector<std::string> g_log;
@@ -307,6 +308,202 @@ s_gpu_image *color_target()
     return gpu_image_create(g_gpu, &desc);
 }
 
+constexpr uint32_t k_kernel_stream_register = 0;
+constexpr uint32_t k_rounds_by_address = 20;
+
+struct KernelByAddress {
+    MetalPipeline pipeline;
+    s_shader_pack_file_xenos_def stream_constant;
+    s_shader_pack_xenos shader;
+};
+
+std::vector<std::unique_ptr<KernelByAddress>> g_kernels;
+
+uint64_t address_of_gpu_copy(ExportedMemory &exported)
+{
+    begin_frame();
+    port_gpu_begin_export(0, exported.memory.data(), k_ripple_buffer_bytes, 128);
+    const s_xe_export *copy = xe_export_for(exported.memory.data(), k_ripple_buffer_bytes, 0, exported.endian);
+    port_gpu_end_export(0);
+    return (uint64_t)copy->address[1] << 32 | copy->address[0];
+}
+
+id<MTLComputePipelineState> pipeline_writing(uint64_t address, uint32_t turns, const char *value)
+{
+    NSString *source = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "kernel void write_words(uint i [[thread_position_in_grid]]) {\n"
+         "    device uint *words = reinterpret_cast<device uint *>(0x%llxul);\n"
+         "    uint x = i;\n"
+         "    for (uint turn = 0; turn < %uu; turn++) x = x * 1664525u + 1013904223u;\n"
+         "    const uint one = x == 0xdeadbeefu ? 2u : 1u;\n"
+         "    words[i] = %s;\n}\n",
+        (unsigned long long)address, turns, value];
+    id<MTLDevice> device = metal(g_gpu).device;
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:nil];
+    return [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"write_words"] error:nil];
+}
+
+const KernelByAddress &kernel_writing(ExportedMemory &exported, uint32_t turns, const char *value)
+{
+    static const uint32_t stream_register = k_kernel_stream_register;
+    g_kernels.emplace_back(new KernelByAddress{});
+    KernelByAddress &kernel = *g_kernels.back();
+    kernel.pipeline.bind_point = k_gpu_bind_compute;
+    kernel.pipeline.compute = pipeline_writing(address_of_gpu_copy(exported), turns, value);
+    kernel.stream_constant = {k_kernel_stream_register,
+                              {1u << 30 | xe_gpu_dword(exported.memory.data()), 0x96u << 23,
+                               0x4b0u << 20 | exported.endian, 0x96u << 23}};
+    kernel.shader.name = "readback_test kernel";
+    kernel.shader.flags = k_shader_pack_xenos_memexport;
+    kernel.shader.def_count = 1;
+    kernel.shader.defs = &kernel.stream_constant;
+    kernel.shader.stream_count = 1;
+    kernel.shader.streams = &stream_register;
+    return kernel;
+}
+
+void dispatch_as_a_memexport_draw(const KernelByAddress &kernel)
+{
+    static const xe_system system = {};
+    static const s_xe_rows_memo no_rows = {};
+    const s_gpu_pipeline *pipeline = reinterpret_cast<const s_gpu_pipeline *>(&kernel.pipeline);
+    gpu_cmd_memory_barrier(g_gpu);
+    if (!xe_bind(pipeline, 0, &system, &kernel.shader, 0, 0, 0, {}, no_rows, 0, 0, 0, 0))
+        return;
+    gpu_cmd_dispatch(g_gpu, k_ripple_buffer_bytes / 4u / k_metal_compute_threads, 1, 1);
+    gpu_cmd_memory_barrier(g_gpu);
+}
+
+void export_by_address(ExportedMemory &exported, const KernelByAddress &kernel)
+{
+    port_gpu_begin_export(0, exported.memory.data(), k_ripple_buffer_bytes, 128);
+    dispatch_as_a_memexport_draw(kernel);
+    clear_pass_attachments();
+    port_gpu_end_export(0);
+}
+
+void export_by_address_ending_inside_a_pass(ExportedMemory &exported, const KernelByAddress &kernel, s_gpu_image *target)
+{
+    port_gpu_begin_export(0, exported.memory.data(), k_ripple_buffer_bytes, 128);
+    dispatch_as_a_memexport_draw(kernel);
+    gpu_cmd_begin_rendering(g_gpu, &target, 1, 0, 0);
+    port_gpu_end_export(0);
+    gpu_cmd_end_rendering(g_gpu);
+}
+
+void draw_a_pass(s_gpu_image *target)
+{
+    s_gpu_clear clear = {};
+    clear.flags = k_gpu_clear_color;
+    clear.color_mask = 1;
+    gpu_cmd_begin_rendering(g_gpu, &target, 1, 0, 0);
+    gpu_cmd_clear_attachments(g_gpu, &clear, 0, 0);
+    end_pass();
+    gpu_cmd_end_rendering(g_gpu);
+}
+
+void end_frame_as_present_does()
+{
+#ifndef READBACK_TEST_BASE
+    xe_readback_prefetch();
+#endif
+    end_frame_without_waiting();
+}
+
+bool lock_reads_words(ExportedMemory &exported, uint32_t word)
+{
+    lock_exported(exported, true);
+    const std::vector<uint32_t> expected(k_ripple_buffer_bytes / 4u, word);
+    return memcmp(exported.memory.data(), expected.data(), k_ripple_buffer_bytes) == 0;
+}
+
+uint32_t first_word(const ExportedMemory &exported)
+{
+    uint32_t word;
+    memcpy(&word, exported.memory.data(), sizeof(word));
+    return word;
+}
+
+void expect_no_stale_round(uint32_t stale, const std::string &what)
+{
+    expect(stale == 0, what + " (stale " + std::to_string(stale) + " of " + std::to_string(k_rounds_by_address) + ")");
+}
+
+void test_two_exports_by_address_in_one_frame()
+{
+    ExportedMemory &first = exported_memory(0), &second = exported_memory(0);
+    s_gpu_image *target = color_target();
+    const KernelByAddress &first_kernel = kernel_writing(first, 20000, "words[i] + one");
+    const KernelByAddress &second_kernel = kernel_writing(second, 20000, "words[i] + one");
+    lock_exported(first, true);
+    begin_frame();
+    lock_exported(second, true);
+    end_frame_and_wait();
+    const uint32_t before = first_word(second);
+    uint32_t stale = 0;
+    for (uint32_t round = 1; round <= k_rounds_by_address; round++) {
+        begin_frame();
+        export_by_address(first, first_kernel);
+        export_by_address(second, second_kernel);
+        draw_a_pass(target);
+        end_frame_as_present_does();
+        begin_frame();
+        stale += !lock_reads_words(second, before + round);
+        end_frame_and_wait();
+        gpu_wait_idle(g_gpu);
+    }
+    expect_no_stale_round(stale, "the second export by address of a frame is locked with its own bytes");
+    gpu_image_destroy(g_gpu, target);
+}
+
+void test_export_by_address_copied_in_a_later_frame()
+{
+    ExportedMemory &exported = exported_memory(0);
+    s_gpu_image *target = color_target();
+    const KernelByAddress &kernel = kernel_writing(exported, 20000, "words[i] + one");
+    lock_exported(exported, true);
+    end_frame_and_wait();
+    const uint32_t before = first_word(exported);
+    uint32_t stale = 0;
+    for (uint32_t round = 1; round <= k_rounds_by_address; round++) {
+        begin_frame();
+        export_by_address_ending_inside_a_pass(exported, kernel, target);
+        end_frame_without_waiting();
+        begin_frame();
+        end_frame_as_present_does();
+        begin_frame();
+        stale += !lock_reads_words(exported, before + round);
+        end_frame_and_wait();
+        gpu_wait_idle(g_gpu);
+    }
+    expect_no_stale_round(stale, "an export copied by a later frame's present is locked with its own bytes");
+    gpu_image_destroy(g_gpu, target);
+}
+
+void test_fast_export_after_a_slow_one_of_the_frame_before()
+{
+    ExportedMemory &exported = exported_memory(0);
+    const KernelByAddress &slow = kernel_writing(exported, 200000, "one");
+    const KernelByAddress &fast = kernel_writing(exported, 1, "one + one");
+    lock_exported(exported, true);
+    end_frame_and_wait();
+    uint32_t stale = 0;
+    for (uint32_t round = 1; round <= k_rounds_by_address; round++) {
+        begin_frame();
+        export_by_address(exported, slow);
+        end_frame_as_present_does();
+        begin_frame();
+        export_by_address(exported, fast);
+        end_frame_as_present_does();
+        begin_frame();
+        stale += !lock_reads_words(exported, 2);
+        end_frame_and_wait();
+        gpu_wait_idle(g_gpu);
+    }
+    expect_no_stale_round(stale, "a fast export lands after the slow export of the frame before");
+}
+
 void test_export_ending_inside_a_render_pass()
 {
     ExportedMemory &exported = exported_memory(k_xenos_endian_8in32);
@@ -559,6 +756,7 @@ bool start_device()
         return false;
     g_started = 1;
     g_xenos = true;
+    g_xe_device_addresses = g_gpu->caps.buffer_device_address != 0;
     g_events_outliving_their_frames = [NSMutableArray array];
     return true;
 }
@@ -598,6 +796,9 @@ int main()
             test_pack_switch_reads_back_and_forgets();
             test_gpu_time_covers_both_parts();
             test_statistics_count_every_lock();
+            test_two_exports_by_address_in_one_frame();
+            test_export_by_address_copied_in_a_later_frame();
+            test_fast_export_after_a_slow_one_of_the_frame_before();
             expect(no_frame_failed(), "no frame failed or timed out on the GPU");
             gpu_wait_idle(g_gpu);
         }

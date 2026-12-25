@@ -978,7 +978,8 @@ void commit_readback_prefix(MetalBackend &b)
     id<MTLSharedEvent> event = b.readback_event;
     const uint64_t serial = frame.serial;
     [prefix addCompletedHandler:^(id<MTLCommandBuffer>) {
-        event.signaledValue = serial;
+        if (event.signaledValue < serial)
+            event.signaledValue = serial;
     }];
     prefix.label = @"halo3 frame until a readback";
     [prefix commit];
