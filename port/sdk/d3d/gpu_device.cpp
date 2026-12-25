@@ -648,6 +648,11 @@ bool xe_exported_texture_view(const s_port_gpu_texture *texture, uint32_t image_
 void xe_export_lock(const s_port_d3d_texture_source &source, uint32_t level, uint32_t layer);
 bool xe_buffer_lock(const void *base, uint32_t size, bool read_only);
 void xe_sync_exports_for_pack_switch();
+void xe_readback_prefetch(const void *ended = nullptr);
+void xe_readback_prefetch_failed();
+void xe_readback_slot_reused(uint32_t slot);
+void xe_readback_shutdown();
+void xe_readback_log_statistics();
 void finish_frame();
 uint32_t g_xe_texture_exports; // exports a texture's BeginExport made (0: texture binds skip the export lookup)
 uint32_t g_xe_tex_export_serial = 1; // changes when a texture export (e.texture != 0) changes state/contents
@@ -3056,6 +3061,7 @@ bool begin_frame()
     const long long begun = g_frame_trace.on ? frame_stats_now() : 0;
     if (gpu_frame_begin(g_gpu) != k_gpu_ok)
         return false;
+    xe_readback_slot_reused(gpu_frame_index(g_gpu));
     if (begun != 0) {
         g_frame_trace.frame_begun = begun;
         g_frame_trace.begin_ms = frame_stats_ms(begun, frame_stats_now());
@@ -3151,7 +3157,11 @@ inline void copy_upload_bytes(uint8_t *dst, const uint8_t *src, uint32_t bytes)
 // occlusion query is open (its count must come from one frame).
 gpu_result submit_frame(uint32_t wait)
 {
-    return gpu_frame_end(g_gpu, wait);
+    const gpu_result result = gpu_frame_end(g_gpu, wait);
+    if (result != k_gpu_ok)
+        xe_readback_prefetch_failed();
+    xe_readback_log_statistics();
+    return result;
 }
 
 void ring_ensure_headroom()
@@ -11786,6 +11796,7 @@ void PORT_MS_ABI port_gpu_present(const void *front_buffer)
         }
     }
     const long long submit_start = g_frame_stats_window != 0 ? frame_stats_now() : 0;
+    xe_readback_prefetch();
     submit_frame(capture || g_resolve_dump_count != 0 ? 1u : 0u);
     g_frame_open = 0;
     if (acquired) {
@@ -14130,6 +14141,7 @@ bool xenos_startup()
 
 void xenos_shutdown()
 {
+    xe_readback_shutdown();
     for (uint32_t i = 0; i < g_xe_pipelines.count; i++)
         gpu_pipeline_destroy(g_gpu, g_xe_pipelines.items[i].pipeline);
     for (uint32_t i = 0; i < g_xe_compute.count; i++)
@@ -15065,19 +15077,224 @@ bool xe_exported_texture_view(const s_port_gpu_texture *texture, uint32_t image_
     return true;
 }
 
-// A lock consumes the bytes immediately: each range is downloaded from its export's buffer.
+// A lock consumes the bytes immediately: each range is downloaded from its export's buffer, unless a snapshot taken
+// when the export ended already holds them (xe_readback_prefetch).
 struct s_xe_readback_range {
     s_xe_export *exported;
     uint32_t from, to, endian;
     bool take_ownership;
 };
 
+bool xe_environment_switch(const char *name, bool otherwise)
+{
+    const char *setting = getenv(name);
+    return setting != 0 && setting[0] != '\0' ? setting[0] != '0' : otherwise;
+}
+
+bool xe_readback_prefetch_enabled()
+{
+    static const bool wanted = xe_environment_switch("HALO3_METAL_READBACK_SNAPSHOT", true);
+    return wanted && g_gpu->caps.kind == k_gpu_backend_metal;
+}
+
+const uint32_t k_xe_prefetch_bytes = 16u << 10;
+const uint32_t k_xe_prefetch_frames_since_lock = 120u;
+struct s_xe_readback_snapshot {
+    const void *base;
+    s_gpu_buffer *staging;
+    uint32_t locked_frame, copied_frame, slot, written;
+    bool prefix, pending;
+};
+s_xe_readback_snapshot g_xe_snapshots[4];
+
+s_xe_readback_snapshot *xe_readback_snapshot(const void *base)
+{
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
+        if (snapshot.base == base)
+            return &snapshot;
+    return 0;
+}
+
+bool xe_readback_fits_snapshot(const s_xe_export &e)
+{
+    return e.texture == 0 && e.size != 0 && e.size <= k_xe_prefetch_bytes && (e.size & 3u) == 0;
+}
+
+void xe_readback_track(const s_xe_export &e)
+{
+    if (!xe_readback_fits_snapshot(e))
+        return;
+    s_xe_readback_snapshot *snapshot = xe_readback_snapshot(e.base);
+    if (snapshot == 0) {
+        snapshot = &g_xe_snapshots[0];
+        for (s_xe_readback_snapshot &candidate : g_xe_snapshots)
+            if (candidate.base == 0 ||
+                g_frame_serial - candidate.locked_frame > g_frame_serial - snapshot->locked_frame)
+                snapshot = &candidate;
+        snapshot->base = e.base;
+        snapshot->copied_frame = 0;
+    }
+    snapshot->locked_frame = g_frame_serial;
+}
+
+const s_xe_export *xe_readback_export_to_copy(const s_xe_readback_snapshot &snapshot)
+{
+    uint32_t offset;
+    const s_xe_export *e = xe_export_containing(snapshot.base, &offset);
+    if (e == 0 || offset != 0 || e->cpu_current || !xe_readback_fits_snapshot(*e))
+        return 0;
+    const bool current = snapshot.copied_frame != 0 && e->written == snapshot.written;
+    return current ? 0 : e;
+}
+
+bool xe_readback_copy(const s_xe_export &e, s_xe_readback_snapshot &snapshot, bool prefix)
+{
+    if (snapshot.staging == 0)
+        snapshot.staging = gpu_buffer_create(g_gpu, k_xe_prefetch_bytes, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
+    if (snapshot.staging == 0)
+        return false;
+    if (prefix)
+        return gpu_copy_readback_prefix(g_gpu, e.buffer, snapshot.staging, e.size) != 0;
+    gpu_cmd_copy_buffer(g_gpu, e.buffer, 0, snapshot.staging, 0, e.size);
+    if (!gpu_rendering(g_gpu, 0, 0))
+        clear_pass_attachments();
+    return true;
+}
+
+void xe_readback_prefetch(const void *ended)
+{
+    if (!xe_readback_prefetch_enabled() || !g_frame_open || gpu_occlusion_active(g_gpu))
+        return;
+    const bool prefix = ended != nullptr;
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots) {
+        if (!snapshot.base || (ended && ended != snapshot.base) ||
+            g_frame_serial - snapshot.locked_frame > k_xe_prefetch_frames_since_lock)
+            continue;
+        const s_xe_export *e = xe_readback_export_to_copy(snapshot);
+        if (e == 0 || !xe_readback_copy(*e, snapshot, prefix))
+            continue;
+        snapshot.prefix = prefix;
+        snapshot.pending = true;
+        snapshot.written = e->written;
+        snapshot.copied_frame = g_frame_serial;
+        snapshot.slot = gpu_frame_index(g_gpu);
+    }
+}
+
+void xe_readback_prefetch_failed()
+{
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
+        if (snapshot.copied_frame == g_frame_serial)
+            snapshot.copied_frame = 0;
+}
+
+void xe_readback_slot_reused(uint32_t slot)
+{
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
+        if (snapshot.slot == slot)
+            snapshot.pending = false;
+}
+
+void xe_readback_shutdown()
+{
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots)
+        if (snapshot.staging != 0)
+            gpu_buffer_destroy(g_gpu, snapshot.staging);
+    memset(g_xe_snapshots, 0, sizeof(g_xe_snapshots));
+}
+
+bool xe_readback_snapshot_ready(const s_xe_readback_snapshot &snapshot)
+{
+    if (!snapshot.pending)
+        return true;
+    return snapshot.prefix ? gpu_wait_readback_prefix(g_gpu, snapshot.slot) != 0
+                           : gpu_frame_wait(g_gpu, snapshot.slot) == k_gpu_ok;
+}
+
+const uint32_t k_xe_readback_statistics_frames = 120u;
+struct s_xe_readback_locked_buffer {
+    const void *base;
+    uint32_t size, locks;
+};
+struct s_xe_readback_statistics {
+    uint32_t frames_submitted;
+    uint32_t locks_from_snapshot, locks_stopping_frame;
+    double waited_ms;
+    s_xe_readback_locked_buffer buffers[4];
+    uint32_t locks_of_other_buffers;
+};
+s_xe_readback_statistics g_xe_readback_statistics;
+
+void xe_readback_count_locked_buffer(const s_xe_export &e)
+{
+    for (s_xe_readback_locked_buffer &buffer : g_xe_readback_statistics.buffers) {
+        if (buffer.locks != 0 && (buffer.base != e.base || buffer.size != e.size))
+            continue;
+        buffer.base = e.base;
+        buffer.size = e.size;
+        buffer.locks++;
+        return;
+    }
+    g_xe_readback_statistics.locks_of_other_buffers++;
+}
+
+void xe_readback_count_lock(const s_xe_export &e, bool from_snapshot)
+{
+    uint32_t &locks = from_snapshot ? g_xe_readback_statistics.locks_from_snapshot
+                                    : g_xe_readback_statistics.locks_stopping_frame;
+    locks++;
+    xe_readback_count_locked_buffer(e);
+}
+
+double xe_readback_ms_since(long long started)
+{
+    long long ticks_per_second = 0;
+    QueryPerformanceFrequency(&ticks_per_second);
+    return ticks_per_second > 0 ? (double)(frame_stats_now() - started) * 1000.0 / (double)ticks_per_second : 0.0;
+}
+
+struct s_xe_readback_wait {
+    long long started = frame_stats_now();
+    ~s_xe_readback_wait() { g_xe_readback_statistics.waited_ms += xe_readback_ms_since(started); }
+};
+
+void xe_readback_write_statistics(const s_xe_readback_statistics &statistics)
+{
+    char text[512];
+    int length = snprintf(text, sizeof(text),
+                          "metal: frame %u: export locks: %u from a snapshot, %u stopped the frame, %.2f ms waited |",
+                          statistics.frames_submitted, statistics.locks_from_snapshot, statistics.locks_stopping_frame,
+                          statistics.waited_ms);
+    for (const s_xe_readback_locked_buffer &buffer : statistics.buffers)
+        if (buffer.locks != 0)
+            length += snprintf(text + length, sizeof(text) - length, " %p+%u x%u", buffer.base, buffer.size, buffer.locks);
+    snprintf(text + length, sizeof(text) - length, " others x%u\n", statistics.locks_of_other_buffers);
+    port_write_error(text);
+}
+
+void xe_readback_log_statistics()
+{
+    static const bool logged = xe_environment_switch("HALO3_METAL_STATS", false);
+    s_xe_readback_statistics &statistics = g_xe_readback_statistics;
+    if (++statistics.frames_submitted % k_xe_readback_statistics_frames != 0)
+        return;
+    if (logged && g_gpu->caps.kind == k_gpu_backend_metal)
+        xe_readback_write_statistics(statistics);
+    const uint32_t frames_submitted = statistics.frames_submitted;
+    statistics = {};
+    statistics.frames_submitted = frames_submitted;
+}
+
 struct s_xe_readbacks {
     bool finished = false;
     bool read_back = false;
     bool texture_lock;
+    bool counted;
+    bool track_prefetch;
+    t_list<s_xe_readback_range> ranges = {};
 
-    explicit s_xe_readbacks(bool texture) : texture_lock(texture) {}
+    explicit s_xe_readbacks(bool texture, bool track = true)
+        : texture_lock(texture), counted(track), track_prefetch(track && !texture && xe_readback_prefetch_enabled()) {}
 
     void apply(const s_xe_readback_range &range, const uint8_t *staged)
     {
@@ -15098,17 +15315,24 @@ struct s_xe_readbacks {
         }
     }
 
+    void finish_frame_for(const s_xe_export &e)
+    {
+        const s_xe_readback_wait wait;
+        if (g_frame_open) {
+            end_pass();
+            gpu_cmd_memory_barrier(g_gpu);
+            if (counted)
+                xe_readback_count_lock(e, false);
+        }
+        finish_frame();
+        finished = true;
+    }
+
     void download(const s_xe_readback_range &range)
     {
-        if (!finished) {
-            if (g_frame_open) {
-                end_pass();
-                gpu_cmd_memory_barrier(g_gpu);
-            }
-            finish_frame();
-            finished = true;
-        }
         const s_xe_export &e = *range.exported;
+        if (!finished)
+            finish_frame_for(e);
         if (gpu_buffer_download(g_gpu, e.buffer, range.from, (uint8_t *)e.base + range.from,
                                 range.to - range.from) == k_gpu_ok)
             apply(range, 0);
@@ -15118,13 +15342,57 @@ struct s_xe_readbacks {
                                 : "a CPU lock of exported memory failed to read it back (the memory keeps what it held)");
     }
 
+    bool prefetched()
+    {
+        if (ranges.count != 1)
+            return false;
+        const s_xe_readback_range &range = ranges.items[0];
+        const s_xe_readback_snapshot *snapshot = xe_readback_snapshot(range.exported->base);
+        if (snapshot == 0 || snapshot->copied_frame == 0 || snapshot->written != range.exported->written)
+            return false;
+        const s_xe_readback_wait wait;
+        if (!xe_readback_snapshot_ready(*snapshot))
+            return false;
+        const uint8_t *mapped = (const uint8_t *)gpu_buffer_mapped(g_gpu, snapshot->staging);
+        if (mapped == 0)
+            return false;
+        gpu_buffer_invalidate(g_gpu, snapshot->staging);
+        apply(range, mapped + range.from);
+        if (counted)
+            xe_readback_count_lock(*range.exported, true);
+        return true;
+    }
+
+    void flush()
+    {
+        if (ranges.count == 0)
+            return;
+        if (!prefetched())
+            for (uint32_t i = 0; i < ranges.count; i++)
+                download(ranges.items[i]);
+        if (track_prefetch)
+            for (uint32_t i = 0; i < ranges.count; i++)
+                xe_readback_track(*ranges.items[i].exported);
+        ranges.count = 0;
+    }
+
     void add(s_xe_export &e, uint32_t from, uint32_t to, uint32_t endian, bool take_ownership)
     {
-        download({ &e, from, to, endian, take_ownership });
+        const s_xe_readback_range range = { &e, from, to, endian, take_ownership };
+        if (!texture_lock && xe_readback_prefetch_enabled()) {
+            if (s_xe_readback_range *slot = ranges.push()) {
+                *slot = range;
+                return;
+            }
+            flush();
+        }
+        download(range);
     }
 
     bool complete()
     {
+        flush();
+        ranges.release();
         return read_back;
     }
 };
@@ -15216,7 +15484,7 @@ bool xe_buffer_lock(const void *base, uint32_t size, bool read_only)
 void xe_sync_exports_for_pack_switch()
 {
     xe_apply_placements();
-    s_xe_readbacks readbacks(false);
+    s_xe_readbacks readbacks(false, false);
     for (uint32_t i = 0; i < g_xe_exports.count; i++) {
         s_xe_export &e = g_xe_exports.items[i];
         if (e.texture != 0 || e.cpu_current || e.size == 0)
@@ -15225,6 +15493,10 @@ void xe_sync_exports_for_pack_switch()
             readbacks.add(e, 0, e.size, e.endian, true);
     }
     readbacks.complete();
+    for (s_xe_readback_snapshot &snapshot : g_xe_snapshots) {
+        snapshot.copied_frame = 0;
+        snapshot.pending = false;
+    }
 }
 
 // Where byte `offset` of a buffer is for the translated shaders (xe_vertex_stream address_lo / _hi, xe_system.memexport
@@ -18558,6 +18830,8 @@ void PORT_MS_ABI port_gpu_end_export(uint32_t index)
         return record_post([=] { port_gpu_end_export(index); });
     }
     if (index == 0) {
+        if (g_frame_open && g_export.base && !g_export.texture && g_export.size <= k_xe_prefetch_bytes)
+            xe_readback_prefetch(g_export.base);
         memset(&g_export, 0, sizeof(g_export));
         if (g_record_worker) {
             s_record_resource_guard guard;

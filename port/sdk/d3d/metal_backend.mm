@@ -28,6 +28,7 @@ __attribute__((weak)) void metal_pipeline_shutdown(MetalBackend &) {}
 __attribute__((weak)) void metal_commands_fill_ops(s_gpu_backend_ops &) {}
 __attribute__((weak)) void metal_commands_frame_begin(MetalBackend &, uint32_t) {}
 __attribute__((weak)) void metal_commands_frame_end(MetalBackend &, uint32_t) {}
+__attribute__((weak)) void metal_commands_split_frame(MetalBackend &) {}
 __attribute__((weak)) void metal_commands_shutdown(MetalBackend &) {}
 __attribute__((weak)) void metal_present_fill_ops(s_gpu_backend_ops &) {}
 __attribute__((weak)) void metal_present_shutdown(MetalBackend &) {}
@@ -176,7 +177,8 @@ id<MTLComputeCommandEncoder> metal_compute_encoder(MetalBackend &b)
 }
 
 // The frame's uploads: one command buffer with one blit encoder, made on the first upload of the frame and committed
-// by frame_end ahead of the frame's own command buffer.
+// by frame_end ahead of the frame's own command buffer (a readback prefix commits it ahead of the frame's first part,
+// and the next upload makes another).
 id<MTLBlitCommandEncoder> metal_upload_blit_encoder(MetalBackend &b)
 {
     if (!b.recording)
@@ -211,22 +213,22 @@ gpu_result metal_submit_immediate(MetalBackend &b, void (^record)(id<MTLCommandB
     }
 }
 
-// Whether frame_event reached `value` (waiting up to k_metal_wait_timeout_ms). waitUntilSignaledValue is macOS 14:
+// Whether `event` reached `value` (waiting up to k_metal_wait_timeout_ms). waitUntilSignaledValue is macOS 14:
 // probed with respondsToSelector (no @available here: the stage-1 link lacks __isPlatformVersionAtLeast), else a
 // listener notification and a semaphore.
-static bool event_reached(MetalBackend &b, uint64_t value)
+static bool event_reached(MetalBackend &b, id<MTLSharedEvent> event, uint64_t value)
 {
-    if (value == 0 || b.frame_event.signaledValue >= value)
+    if (value == 0 || event.signaledValue >= value)
         return true;
-    if ([b.frame_event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
+    if ([event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability"
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
-        return [b.frame_event waitUntilSignaledValue:value timeoutMS:k_metal_wait_timeout_ms];
+        return [event waitUntilSignaledValue:value timeoutMS:k_metal_wait_timeout_ms];
 #pragma clang diagnostic pop
     }
     dispatch_semaphore_t reached = dispatch_semaphore_create(0);
-    [b.frame_event notifyListener:b.event_listener atValue:value block:^(id<MTLSharedEvent>, uint64_t) {
+    [event notifyListener:b.event_listener atValue:value block:^(id<MTLSharedEvent>, uint64_t) {
         dispatch_semaphore_signal(reached);
     }];
     return dispatch_semaphore_wait(reached, dispatch_time(DISPATCH_TIME_NOW,
@@ -238,7 +240,7 @@ gpu_result metal_wait_slot(MetalBackend &b, uint32_t slot)
     if (slot >= b.frame_count)
         return k_gpu_error;
     MetalFrame &frame = b.frames[slot];
-    if (!event_reached(b, frame.serial)) {
+    if (!event_reached(b, b.frame_event, frame.serial)) {
         metal_log(b, "metal: frame %llu (slot %u) not finished after %u ms", (unsigned long long)frame.serial, slot,
                   k_metal_wait_timeout_ms);
         return k_gpu_device_lost;
@@ -765,6 +767,8 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
     b.command_buffer.label = @"halo3 frame";
     frame.serial = ++b.frame_serial;
     frame.failed.store(0, std::memory_order_relaxed);
+    frame.readback_prefix = nil;
+    frame.readback_prefix_uploads = nil;
     b.drawable_presented = 0;
     b.recording = 1;
     // CPU timings
@@ -806,6 +810,30 @@ void log_timings(const MetalBackend &b)
               b.stats.deferred_uploads, b.stats.immediate_submits);
 }
 
+id<MTLCommandBuffer> commit_uploads(MetalBackend &b)
+{
+    id<MTLCommandBuffer> uploads = nil;
+    if (b.upload_encoder != nil) {
+        [b.upload_encoder endEncoding];
+        uploads = b.upload_command_buffer;
+        [uploads commit]; // ahead of the frame: textures are hazard-tracked, so its reads wait for these blits
+    }
+    b.upload_encoder = nil;
+    b.upload_command_buffer = nil;
+    return uploads;
+}
+
+void account_earlier_part(id<MTLCommandBuffer> part, double &ms, bool &failed, NSError *__strong &error)
+{
+    if (part.status == MTLCommandBufferStatusCompleted)
+        ms += (part.GPUEndTime - part.GPUStartTime) * 1000.0;
+    if (part.status != MTLCommandBufferStatusError)
+        return;
+    failed = true;
+    if (error == nil)
+        error = part.error;
+}
+
 // Ends the open encoders, commits the frame's uploads, schedules the acquired drawable (when present was not called
 // inside the frame), signals frame_event with the frame's serial and commits. No CPU wait unless `wait`.
 gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
@@ -819,14 +847,9 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     MetalFrame *frame = &b.frames[slot];
     metal_commands_frame_end(b, slot);
     metal_end_encoders(b);
-    id<MTLCommandBuffer> uploads = nil;
-    if (b.upload_encoder != nil) {
-        [b.upload_encoder endEncoding];
-        uploads = b.upload_command_buffer;
-        [uploads commit]; // ahead of the frame: textures are hazard-tracked, so its reads wait for these blits
-    }
-    b.upload_encoder = nil;
-    b.upload_command_buffer = nil;
+    id<MTLCommandBuffer> uploads = commit_uploads(b);
+    id<MTLCommandBuffer> readback_prefix = frame->readback_prefix;
+    id<MTLCommandBuffer> readback_prefix_uploads = frame->readback_prefix_uploads;
     id<MTLCommandBuffer> commands = b.command_buffer;
     metal_schedule_present(b, commands); // when present was not called inside the frame (the frontend's order)
     const uint64_t serial = frame->serial;
@@ -836,14 +859,12 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
         bool failed = done.status == MTLCommandBufferStatusError;
-        if (uploads != nil) {
-            if (uploads.status == MTLCommandBufferStatusCompleted)
-                ms += (uploads.GPUEndTime - uploads.GPUStartTime) * 1000.0;
-            failed = failed || uploads.status == MTLCommandBufferStatusError;
-        }
+        NSError *error = done.error;
+        account_earlier_part(uploads, ms, failed, error);
+        account_earlier_part(readback_prefix, ms, failed, error);
+        account_earlier_part(readback_prefix_uploads, ms, failed, error);
         if (failed) {
             frame->failed.store(1, std::memory_order_release);
-            NSError *error = done.error != nil ? done.error : uploads.error;
             metal_log(*backend, "metal: frame %llu failed: %s", (unsigned long long)serial,
                       error != nil ? error.localizedDescription.UTF8String : "unknown error");
             if (backend->frame_event.signaledValue < serial)
@@ -911,6 +932,65 @@ gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot)
     if (b.recording && slot == b.frame_index)
         return k_gpu_not_ready; // not submitted yet
     return metal_wait_slot(b, slot);
+}
+
+bool frame_can_split(const MetalBackend &b)
+{
+    return b.recording && b.frames[b.frame_index].readback_prefix == nil && !b.rendering && b.render_encoder == nil &&
+           !b.occlusion_active && b.drawable == nil;
+}
+
+void commit_readback_prefix(MetalBackend &b)
+{
+    MetalFrame &frame = b.frames[b.frame_index];
+    metal_commands_split_frame(b);
+    metal_end_encoders(b);
+    frame.readback_prefix_uploads = commit_uploads(b);
+    id<MTLCommandBuffer> prefix = b.command_buffer;
+    id<MTLSharedEvent> event = b.readback_event;
+    const uint64_t serial = frame.serial;
+    [prefix addCompletedHandler:^(id<MTLCommandBuffer>) {
+        event.signaledValue = serial;
+    }];
+    prefix.label = @"halo3 frame until a readback";
+    [prefix commit];
+    frame.readback_prefix = prefix;
+}
+
+void continue_frame_in(MetalBackend &b, id<MTLCommandBuffer> rest)
+{
+    rest.label = @"halo3 frame";
+    b.command_buffer = rest;
+}
+
+int op_copy_readback_prefix(s_gpu_backend *gpu, s_gpu_buffer *source, s_gpu_buffer *staging, uint32_t bytes)
+{
+    MetalBackend &b = state(gpu);
+    if (!frame_can_split(b))
+        return 0;
+    id<MTLCommandBuffer> rest = [b.queue commandBufferWithDescriptor:b.command_buffer_descriptor];
+    if (rest == nil)
+        return 0;
+    gpu_cmd_copy_buffer(gpu, source, 0, staging, 0, bytes);
+    commit_readback_prefix(b);
+    continue_frame_in(b, rest);
+    return 1;
+}
+
+int op_wait_readback_prefix(s_gpu_backend *gpu, uint32_t slot)
+{
+    MetalBackend &b = state(gpu);
+    if (slot >= b.frame_count || (b.recording && slot == b.frame_index))
+        return 0;
+    const MetalFrame &frame = b.frames[slot];
+    if (frame.readback_prefix == nil)
+        return 0;
+    if (!event_reached(b, b.readback_event, frame.serial)) {
+        metal_log(b, "metal: the readback prefix of frame %llu (slot %u) not finished after %u ms",
+                  (unsigned long long)frame.serial, slot, k_metal_wait_timeout_ms);
+        return 0;
+    }
+    return frame.readback_prefix.status == MTLCommandBufferStatusCompleted;
 }
 
 
@@ -1020,6 +1100,8 @@ const s_gpu_backend_ops &operations()
         o.frame_begin = op_frame_begin;
         o.frame_end = op_frame_end;
         o.frame_wait = op_frame_wait;
+        o.copy_readback_prefix = op_copy_readback_prefix;
+        o.wait_readback_prefix = op_wait_readback_prefix;
         // presentation defaults
         o.surface_create = op_surface_create;
         o.surface_destroy = op_surface_destroy;
@@ -1064,7 +1146,8 @@ void report_missing_ops(const MetalBackend &b, const s_gpu_backend_ops &ops)
         "cmd_reinterpret_7e3", "cmd_convert_pwl", "cmd_downscale_image", "cmd_pack_depth_stencil",
         "cmd_apply_display_gamma", "cmd_scale_image_rect", "occlusion_begin", "occlusion_end", "occlusion_result",
         "surface_create", "surface_destroy", "swapchain_create", "swapchain_destroy", "swapchain_acquire",
-        "cmd_blit_to_swapchain", "swapchain_present", "cmd_xenos_vertex_input",
+        "cmd_blit_to_swapchain", "swapchain_present", "cmd_xenos_vertex_input", "copy_readback_prefix",
+        "wait_readback_prefix",
     };
     static_assert(sizeof(k_names) / sizeof(k_names[0]) == sizeof(s_gpu_backend_ops) / sizeof(void *),
                   "a name per op of s_gpu_backend_ops");
@@ -1113,15 +1196,18 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
         b.float32_filtering = [(id)b.device supports32BitFloatFiltering] ? 1u : 0u;
     b.queue = [b.device newCommandQueueWithMaxCommandBufferCount:16];
     b.frame_event = [b.device newSharedEvent];
+    b.readback_event = [b.device newSharedEvent];
     b.event_listener = [[MTLSharedEventListener alloc]
         initWithDispatchQueue:dispatch_queue_create("halo3.metal.frames", DISPATCH_QUEUE_SERIAL)];
     b.command_buffer_descriptor = [MTLCommandBufferDescriptor new];
     b.command_buffer_descriptor.retainedReferences = NO; // lifetimes are the seam's (destroy when done / retire)
     b.state_caches = metal_state_caches_create();
-    if (!b.queue || !b.frame_event || !b.event_listener || !b.command_buffer_descriptor || !b.state_caches)
+    if (!b.queue || !b.frame_event || !b.readback_event || !b.event_listener || !b.command_buffer_descriptor ||
+        !b.state_caches)
         return k_gpu_out_of_memory;
     b.queue.label = @"halo3";
     b.frame_event.label = @"halo3 frames";
+    b.readback_event.label = @"halo3 readback prefixes";
     for (uint32_t i = 0; i < frames; i++) {
         b.frames[i].upload.chunk_size = k_metal_upload_chunk;   // chunks made on first use
         b.frames[i].staging.chunk_size = k_metal_staging_chunk;

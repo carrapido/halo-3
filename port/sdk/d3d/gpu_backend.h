@@ -792,6 +792,8 @@ struct s_gpu_backend_ops {
     gpu_result (*swapchain_present)(s_gpu_backend *gpu);
     void (*cmd_xenos_vertex_input)(s_gpu_backend *gpu, const struct xe_vertex_fetch *fetch, uint32_t generation,
                                    s_gpu_buffer *const *streams);
+    int (*copy_readback_prefix)(s_gpu_backend *gpu, s_gpu_buffer *source, s_gpu_buffer *staging, uint32_t bytes);
+    int (*wait_readback_prefix)(s_gpu_backend *gpu, uint32_t slot);
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */
@@ -1035,6 +1037,10 @@ GPU_INLINE void gpu_bind_write_textures(s_gpu_backend *gpu, gpu_bind_group group
 GPU_INLINE gpu_result gpu_frame_begin(s_gpu_backend *gpu) { return gpu->ops->frame_begin(gpu); }
 GPU_INLINE gpu_result gpu_frame_end(s_gpu_backend *gpu, uint32_t wait) { return gpu->ops->frame_end(gpu, wait); }
 GPU_INLINE gpu_result gpu_frame_wait(s_gpu_backend *gpu, uint32_t slot) { return gpu->ops->frame_wait(gpu, slot); }
+GPU_INLINE int gpu_copy_readback_prefix(s_gpu_backend *gpu, s_gpu_buffer *source, s_gpu_buffer *staging, uint32_t bytes)
+{ return gpu->ops->copy_readback_prefix ? gpu->ops->copy_readback_prefix(gpu, source, staging, bytes) : 0; }
+GPU_INLINE int gpu_wait_readback_prefix(s_gpu_backend *gpu, uint32_t slot)
+{ return gpu->ops->wait_readback_prefix ? gpu->ops->wait_readback_prefix(gpu, slot) : 0; }
 
 /* Offscreen render targets: a color image (also sampled and copyable), optionally the device's depth image
  * (flags: e_gpu_render_target_flags), and a host-visible readback buffer (gpu_cmd_readback; read once the frame has

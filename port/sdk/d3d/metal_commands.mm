@@ -2153,6 +2153,15 @@ void metal_commands_frame_begin(MetalBackend &b, uint32_t slot)
     residency_commit(b, c);
 }
 
+void metal_commands_split_frame(MetalBackend &b)
+{
+    MetalCommandState &c = cstate(b);
+    c.render = RenderCache{};
+    c.computing = ComputeCache{};
+    c.blit = BlitBatch{};
+    residency_commit(b, c);
+}
+
 // HALO3_METAL_CAPTURE_FRAME=N: the drawable of frame N written as a PPM (HALO3_METAL_CAPTURE_PATH, default
 // /tmp/halo3_frame_<N>.ppm) once the GPU is done: a screenshot without screen-recording rights (debugging).
 static void capture_frame(MetalBackend &b, MetalCommandState &c)

@@ -28,8 +28,9 @@
 //     lifetimes are the seam's (destroy once the GPU is done; retire otherwise);
 //   - frames_in_flight 3, paced by one MTLSharedEvent (the frame serial); waitUntilCompleted only off the hot path
 //     (immediate submits outside a frame, wait_idle, destroy);
-//   - image uploads inside a frame go through the staging ring into one blit encoder per frame, on a command buffer
-//     committed ahead of the frame's commands (textures are hazard-tracked, so the frame's reads follow the blits);
+//   - image uploads inside a frame go through the staging ring into one blit encoder per frame (one more after a
+//     readback prefix split the frame), on a command buffer committed ahead of the frame's commands that follow
+//     (textures are hazard-tracked, so the frame's reads follow the blits);
 //   - all buffers are MTLStorageModeShared (zero-copy CPU writes); textures are private.
 // Timing counters (CPU record / wait / frame interval, GPU time from GPUStartTime / GPUEndTime) are kept per frame:
 // get_stats reports gpu_frame_ms, metal_gpu_frame_timings the rest, and HALO3_METAL_STATS=1 logs them every 120
@@ -313,6 +314,8 @@ struct MetalFrame {
     MetalRing upload;                   // metal_upload_alloc
     MetalRing staging;                  // metal_staging_alloc (in-frame image uploads)
     std::atomic<float> gpu_ms{-1.0f};   // GPU time of the slot's last frame (uploads + frame), < 0 unknown
+    id<MTLCommandBuffer> readback_prefix;
+    id<MTLCommandBuffer> readback_prefix_uploads;
 };
 
 // Per-frame timings (CPU from clock_gettime_nsec_np(CLOCK_UPTIME_RAW), GPU from GPUStartTime / GPUEndTime).
@@ -355,6 +358,7 @@ struct MetalBackend {
     uint32_t recording;                 // between frame_begin and frame_end
     MetalFrame frames[GPU_FRAMES_MAX];  // the ring
     id<MTLSharedEvent> frame_event;     // signalled with a frame's serial at the end of its command buffer
+    id<MTLSharedEvent> readback_event;
     MTLSharedEventListener *event_listener; // for waits where waitUntilSignaledValue is missing (macOS 13)
     std::atomic<uint64_t> completed_serial{0}; // highest frame serial whose command buffer completed (handler)
     std::deque<MetalRetired> retire_calls;     // in nondecreasing serial order (recording thread)
@@ -453,8 +457,9 @@ struct MetalUploadAllocation {
 bool metal_upload_alloc(MetalBackend &b, size_t size, size_t alignment, MetalUploadAllocation *out);
 // The same from the slot's staging ring (image upload sources for metal_upload_blit_encoder).
 bool metal_staging_alloc(MetalBackend &b, size_t size, size_t alignment, MetalUploadAllocation *out);
-// The frame's one upload blit encoder, on a command buffer committed before the frame's commands (so blits from the
-// staging ring land before any of the frame's draws); nil outside a frame. Counts stats.deferred_uploads.
+// The frame's upload blit encoder, on a command buffer committed before the frame's commands (so blits from the
+// staging ring land before the frame's draws, except those of a part a readback prefix already committed, which keeps
+// the uploads made until then ahead of it); nil outside a frame. Counts stats.deferred_uploads.
 id<MTLBlitCommandEncoder> metal_upload_blit_encoder(MetalBackend &b);
 // CPU clock for the timings (ns).
 uint64_t metal_now_ns();
@@ -505,6 +510,7 @@ void metal_commands_fill_ops(s_gpu_backend_ops &ops);        // [weak default]
 void metal_commands_frame_begin(MetalBackend &b, uint32_t slot); // [weak default] after the slot's wait + retire,
                                                                  // before its command buffer is made (pools, queries)
 void metal_commands_frame_end(MetalBackend &b, uint32_t slot);   // [weak default] before encoders end and commit
+void metal_commands_split_frame(MetalBackend &b);
 void metal_commands_shutdown(MetalBackend &b);               // [weak default] free command_state (destroy)
 
 // metal_present.mm (T8d). Fills: cmd_reinterpret_7e3, cmd_convert_pwl, cmd_downscale_image, cmd_pack_depth_stencil,
