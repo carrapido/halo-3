@@ -280,16 +280,6 @@ std::vector<uint8_t> every_16_bit_value()
     return std::vector<uint8_t>(bytes, bytes + values.size() * 2);
 }
 
-std::vector<uint8_t> every_half_float_but_nan()
-{
-    std::vector<uint8_t> bytes = every_16_bit_value();
-    uint16_t *values = (uint16_t *)bytes.data();
-    for (size_t i = 0; i < bytes.size() / 2; i++)
-        if ((values[i] & 0x7c00u) == 0x7c00u && (values[i] & 0x3ffu) != 0)
-            values[i] = 0x3c00u;
-    return bytes;
-}
-
 using Scene = Outcome (*)();
 
 Outcome with_switch(const char *value, Scene scene)
@@ -458,6 +448,17 @@ void test_snapshot_of_another_format_is_copied()
     const Outcome outcome = with_switch(nullptr, drawn_over_after_a_resolve);
     expect(copies(outcome) == 1 && passes_saying(outcome, "h3_load_") == 0,
            "a snapshot of a format the pass cannot restore bit for bit is copied as before");
+}
+
+void test_half_float_snapshot_is_copied_with_its_nans()
+{
+    g_snapshot_format = k_xenos_format_16_16_16_16_float;
+    g_snapshot_texels = every_16_bit_value();
+    const Outcome copied = with_switch("0", drawn_over_after_a_resolve);
+    const Outcome outcome = with_switch(nullptr, drawn_over_after_a_resolve);
+    expect(copies(outcome) == 1 && passes_saying(outcome, "h3_load_") == 0,
+           "a half-float snapshot is copied as before: a draw would not keep the bits of a NaN");
+    expect_same_pixels(outcome.pixels, copied.pixels, "half-float snapshot: every bit pattern is the copy's");
 }
 
 const char k_blended_shaders[] = R"(
@@ -681,11 +682,10 @@ void test_all()
     test_snapshot_restored_inside_the_pass(k_xenos_format_8_8_8_8 | k_gamma, every_16_bit_value(), "r16g16b16a16_unorm");
     test_snapshot_restored_inside_the_pass(k_xenos_format_8_8_8_8, every_gamma_code(), "b8g8r8a8_unorm");
     test_snapshot_restored_inside_the_pass(k_xenos_format_2_10_10_10, every_gamma_code(), "a2b10g10r10_unorm");
-    test_snapshot_restored_inside_the_pass(k_xenos_format_16_16_16_16_float, every_half_float_but_nan(),
-                                           "r16g16b16a16_sfloat");
     test_pixels_lent_to_a_texture_reach_a_second_surface();
     test_surfaces_that_can_swap_images_still_do();
     test_snapshot_of_another_format_is_copied();
+    test_half_float_snapshot_is_copied_with_its_nans();
     test_draws_after_the_load_keep_their_state();
     test_other_slots_are_left_alone();
     test_pass_without_draws_keeps_the_contents();

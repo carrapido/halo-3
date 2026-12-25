@@ -1236,7 +1236,6 @@ bool keeps_every_bit_when_drawn(uint32_t gpu_format)
     case k_gpu_format_b8g8r8a8_unorm:
     case k_gpu_format_a2b10g10r10_unorm:
     case k_gpu_format_r16g16b16a16_unorm:
-    case k_gpu_format_r16g16b16a16_sfloat:
         return true;
     default:
         return false;
