@@ -13371,6 +13371,7 @@ uint32_t g_xe_ring_address[GPU_FRAMES_MAX][2];
 // The translated shaders reach vertex streams and memexport destinations by device address (caps.buffer_device_address:
 // Metal's gpuAddress), else by byte offsets into the buffers each draw binds as views (xe_location).
 bool g_xe_device_addresses;
+bool g_xe_stream_views;
 s_xe_block_cache *g_xe_blocks; // [k_xe_block_count]
 t_list<s_xe_pipeline_entry> g_xe_pipelines;
 s_map g_xe_pipeline_index;
@@ -14055,6 +14056,7 @@ bool xenos_startup()
     g_xe_set_layout[XE_SET_TEXTURES] = layout.textures;
     g_xe_layout = layout.layout;
     g_xe_device_addresses = caps.buffer_device_address != 0;
+    g_xe_stream_views = !g_xe_device_addresses || caps.kind == k_gpu_backend_metal;
     for (uint32_t i = 0; i < caps.frames_in_flight; i++) {
         g_xe_constant_set[i] = gpu_bind_group_allocate(g_gpu, g_xe_set_layout[XE_SET_CONSTANTS], k_gpu_bind_persistent);
         if (g_xe_constant_set[i] == GPU_NULL_HANDLE)
@@ -15458,7 +15460,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     if (export_slots)
         *export_slots = 0;
     if (meta.element_count == 0) {
-        if (!g_xe_device_addresses)
+        if (g_xe_stream_views)
             memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);
         for (uint32_t r = 0, n; (n = xe_rows_next_run(rows, sizeof(*out) / 16u, &r)) != 0; r += n)
             memset((uint8_t *)out + 16u * r, 0, 16u * n);
@@ -15494,7 +15496,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
                     g_xe_buffers.items[bidx - 1u].last_used_frame = g_presented;
             }
         }
-        if (!g_xe_device_addresses)
+        if (g_xe_stream_views)
             memcpy(views, cached.views, sizeof(cached.views));
         if (out_ptr != 0)
             *out_ptr = &cached.data;
@@ -15582,11 +15584,11 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
             tpl.ring.frame = 0;
             tpl.vf_gen = 0;
             tpl.export_slots = 0;
-            if (!g_xe_device_addresses)
+            if (g_xe_stream_views)
                 memset(tpl.views, 0, sizeof(tpl.views));
             for (uint32_t slot = 0; slot < tpl.slot_count; ++slot)
                 if (!fill_slot(slot)) return false;
-            if (!g_xe_device_addresses)
+            if (g_xe_stream_views)
                 memcpy(views, tpl.views, sizeof(tpl.views));
             // This fill owns a fresh version even when the next draw must refill
             // mutable streams. xe_block can upload its live rows without a CPU mirror.
@@ -15598,7 +15600,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     uint32_t hash = 0;
     const s_xenos_vertex_declaration *declaration = declaration_for(draw.declaration(), &hash);
     if (declaration == 0) {
-        if (!g_xe_device_addresses)
+        if (g_xe_stream_views)
             memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);
         for (uint32_t r = 0, n; (n = xe_rows_next_run(rows, sizeof(*out) / 16u, &r)) != 0; r += n)
             memset((uint8_t *)out + 16u * r, 0, 16u * n);
@@ -15675,7 +15677,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     tpl.be_mask = be_mask;
     tpl.used_streams = used_streams;
     tpl.slot_count = slots;
-    if (!g_xe_device_addresses)
+    if (g_xe_stream_views)
         memcpy(views, tpl.views, sizeof(tpl.views));
     tpl.vf_gen = xe_next_vertex_fetch_gen();
     return finish_fill();
@@ -18250,6 +18252,8 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     if (!xe_bind(graphics.pipeline, draw.packet, sys_ptr, vs, ps, vf_ptr, stream_views, textures, live, vf_gen, sys_gen,
                  linear_gamma_mask, &graphics))
         return;
+    if (g_gpu->caps.kind == k_gpu_backend_metal && sys_ptr->vertex[0] == 0)
+        gpu_cmd_xenos_vertex_input(g_gpu, vf_ptr, vf_gen, stream_views);
     set_viewport_scissor(draw.packet);
     if (indexed || quads || fan) {
         draw_indexed_from(index_binding, index_count, indexed ? base_vertex : 0, 1, 0);

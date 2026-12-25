@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <unistd.h>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -60,6 +61,7 @@ constexpr uint32_t k_msl_magic = 0x534D3348u, k_msl_version = 1, k_msl_header = 
 
 struct PsoKey {
     uint64_t vertex, fragment;          // module hashes (fragment 0: none)
+    uint64_t layout;
     uint32_t variant, alpha_test;       // vertex variant mask (+ bit 31: point size), fragment specialization
     uint32_t topology_class;
     uint32_t color_formats[GPU_MAX_COLOR_ATTACHMENTS];
@@ -79,9 +81,20 @@ constexpr uint32_t k_compute_key = ~0u;
 // A module load alone (the library compiled into the system shader cache ahead of its pipelines): this class.
 constexpr uint32_t k_module_key = ~0u - 1;
 
+enum class VertexFetch { generic, fixed, native };
+
+struct FixedLookup {
+    const MetalPipelineJob *generic = nullptr, *fixed = nullptr;
+    uint32_t generation = 0, vertex_end = 0, native = 0, native_streams = 0;
+};
+constexpr uint32_t k_fixed_lookups = 1024;
+
 // One pipeline being or having been built by the workers (render or compute), shared by every request of its key.
 enum : uint32_t { k_job_queued, k_job_running, k_job_ready, k_job_failed };
-struct PsoJob {
+
+} // namespace
+
+struct MetalPipelineJob {
     PsoKey key = {};                    // variant 0: the worker derives it from the modules' interfaces
     MetalShaderModule *vs = nullptr, *ps = nullptr; // vs: the kernel of a compute job
     std::atomic<uint32_t> state{k_job_queued};
@@ -92,7 +105,10 @@ struct PsoJob {
     dispatch_group_t done = dispatch_group_create(); // entered while not ready / failed
     std::vector<struct MetalPipeline *> waiters;     // pipelines returned without their state (lock)
     uint64_t queued_ns = 0;
+    const MetalVertexLayout *layout = nullptr;
 };
+
+namespace {
 
 // A binary archive file: `lookup` (read by pipeline creation), `record` (written on the archive queue).
 struct ArchiveFile {
@@ -112,6 +128,11 @@ struct MetalPipelineState {
     uint32_t async = 1;                 // HALO3_METAL_ASYNC_PIPELINES
     uint64_t wait_budget_ns = 2000000;  // HALO3_METAL_PIPELINE_WAIT_MS: per frame
     uint32_t key_prewarm = 1;           // HALO3_METAL_KEY_PREWARM
+    VertexFetch vertex_fetch = VertexFetch::native;
+    std::unordered_map<uint64_t, MetalVertexLayout> vertex_layouts;
+    FixedLookup fixed_lookups[k_fixed_lookups];
+    NSURL *vertex_layouts_url;
+    std::unordered_set<uint64_t> vertex_layouts_listed;
     NSString *salt;                     // HALO3_METAL_SHADER_SALT: "// ...\n" prepended to every MSL source
     // the frame's waits (draw thread)
     uint64_t budget_serial = 0, budget_used_ns = 0;
@@ -122,9 +143,9 @@ struct MetalPipelineState {
     };
     std::unordered_map<uint64_t, ModuleLoad *> loads; // by module hash (lock)
     // pipeline jobs and the workers (lock)
-    std::unordered_map<PsoKey, PsoJob *, PsoKeyHash, PsoKeyEqual> jobs;
-    std::unordered_map<const struct MetalPipeline *, PsoJob *> pending; // pipelines waiting for their job
-    std::deque<PsoJob *> urgent_queue, prewarm_queue;
+    std::unordered_map<PsoKey, MetalPipelineJob *, PsoKeyHash, PsoKeyEqual> jobs;
+    std::unordered_map<const struct MetalPipeline *, MetalPipelineJob *> pending; // pipelines waiting for their job
+    std::deque<MetalPipelineJob *> urgent_queue, prewarm_queue;
     uint32_t workers = 0, worker_limit = 3;
     uint32_t demand_outstanding = 0;    // urgent jobs not yet finished
     uint64_t demand_started_ns = 0;     // when demand_outstanding last left 0
@@ -194,6 +215,9 @@ MetalPipelineState &pstate(MetalBackend &b)
             s->wait_budget_ns = (uint64_t)(strtod(wait, nullptr) * 1e6);
         const char *keys = getenv("HALO3_METAL_KEY_PREWARM");
         s->key_prewarm = keys != nullptr && strcmp(keys, "0") == 0 ? 0u : 1u;
+        if (const char *fetch = getenv("HALO3_METAL_VERTEX_FETCH"))
+            s->vertex_fetch = strcmp(fetch, "generic") == 0 ? VertexFetch::generic
+                              : strcmp(fetch, "fixed") == 0 ? VertexFetch::fixed : VertexFetch::native;
         if (const char *salt = getenv("HALO3_METAL_SHADER_SALT"))
             if (salt[0] != '\0')
                 s->salt = [NSString stringWithFormat:@"// h3 salt %s\n", salt];
@@ -501,6 +525,25 @@ void module_interface(MetalBackend &b, MetalShaderModule &m, NSString *source)
         m.writes_point_size = [text rangeOfString:@"[[point_size]]"].location != NSNotFound ? 1u : 0u;
 }
 
+NSString *interface_source(NSString *source, NSString *name, uint32_t mask, uint32_t point_size)
+{
+    NSRange body = struct_body(source, [name stringByAppendingString:@"_out"]);
+    if (body.location == NSNotFound)
+        return nil;
+    NSMutableString *extra = [NSMutableString string];
+    for (uint32_t n = 0; n < 32; n++)
+        if ((mask & (1u << n)) != 0)
+            [extra appendFormat:@"\n    float4 h3_pad_locn%u [[user(locn%u)]];", n, n];
+    if (point_size)
+        [extra appendString:@"\n    float h3_point_size [[point_size]];"];
+    NSMutableString *patched = [source mutableCopy];
+    [patched insertString:extra atIndex:NSMaxRange(body)];
+    if (point_size)
+        [patched replaceOccurrencesOfString:@"return out;" withString:@"out.h3_point_size = 1.0; return out;"
+                                    options:0 range:NSMakeRange(0, patched.length)];
+    return patched;
+}
+
 // A vertex function that also writes (zero) the user(locnN) of `mask` and, with point_size, [[point_size]] 1.
 id<MTLFunction> vertex_variant(MetalBackend &b, MetalShaderModule &m, uint32_t mask, uint32_t point_size)
 {
@@ -517,19 +560,7 @@ id<MTLFunction> vertex_variant(MetalBackend &b, MetalShaderModule &m, uint32_t m
     NSString *source = metal_shader_source_for_hash(b, m.hash);
     id<MTLFunction> function = nil;
     if (source != nil) {
-        NSRange body = struct_body(source, [name stringByAppendingString:@"_out"]);
-        if (body.location != NSNotFound) {
-            NSMutableString *extra = [NSMutableString string];
-            for (uint32_t n = 0; n < 32; n++)
-                if ((mask & (1u << n)) != 0)
-                    [extra appendFormat:@"\n    float4 h3_pad_locn%u [[user(locn%u)]];", n, n];
-            if (point_size)
-                [extra appendString:@"\n    float h3_point_size [[point_size]];"];
-            NSMutableString *patched = [source mutableCopy];
-            [patched insertString:extra atIndex:NSMaxRange(body)];
-            if (point_size)
-                [patched replaceOccurrencesOfString:@"return out;" withString:@"out.h3_point_size = 1.0; return out;"
-                                            options:0 range:NSMakeRange(0, patched.length)];
+        if (NSString *patched = interface_source(source, name, mask, point_size)) {
             NSError *error = nil;
             id<MTLLibrary> library = [b.device newLibraryWithSource:compile_source(s, patched) options:s.options
                                                                error:&error];
@@ -547,6 +578,47 @@ id<MTLFunction> vertex_variant(MetalBackend &b, MetalShaderModule &m, uint32_t m
     return function;
 }
 
+id<MTLLibrary> fixed_library(MetalBackend &b, MetalShaderModule &m, uint32_t mask, uint32_t point_size)
+{
+    MetalPipelineState &s = pstate(b);
+    os_unfair_lock_lock(&s.lock);
+    for (const MetalShaderModule::FixedLibrary &made : m.fixed_libraries)
+        if (made.mask == mask && made.point_size == point_size) {
+            id<MTLLibrary> library = made.library;
+            os_unfair_lock_unlock(&s.lock);
+            return library;
+        }
+    os_unfair_lock_unlock(&s.lock);
+    NSString *name = function_name(m.hash);
+    NSString *source = metal_fixed_vertex_source(metal_shader_source_for_hash(b, m.hash), name).source;
+    if (mask != 0 || point_size != 0)
+        source = interface_source(source, name, mask, point_size);
+    NSError *error = nil;
+    id<MTLLibrary> library = [b.device newLibraryWithSource:compile_source(s, source) options:s.options error:&error];
+    if (library == nil)
+        metal_log_error(b, [name stringByAppendingString:@" (fixed vertex layout)"].UTF8String, error);
+    os_unfair_lock_lock(&s.lock);
+    m.fixed_libraries.push_back({mask, point_size, library});
+    os_unfair_lock_unlock(&s.lock);
+    return library;
+}
+
+id<MTLFunction> fixed_vertex_function(MetalBackend &b, MetalShaderModule &m, const MetalVertexLayout &layout,
+                                      uint32_t mask, uint32_t point_size)
+{
+    const bool fits_module = m.fixed_elements != 0 && layout.elements == m.fixed_elements &&
+                             (layout.native & ~m.native_elements) == 0;
+    if (!fits_module)
+        return nil;
+    id<MTLLibrary> library = fixed_library(b, m, mask, point_size);
+    NSError *error = nil;
+    id<MTLFunction> function = [library newFunctionWithName:function_name(m.hash)
+                                             constantValues:metal_vertex_layout_constants(layout) error:&error];
+    if (function == nil && library != nil)
+        metal_log_error(b, function_name(m.hash).UTF8String, error);
+    return function;
+}
+
 // ---- modules ----
 
 // A module's load record (made with the module).
@@ -559,6 +631,15 @@ MetalPipelineState::ModuleLoad &module_load(MetalPipelineState &s, uint64_t hash
     MetalPipelineState::ModuleLoad *l = load;
     os_unfair_lock_unlock(&s.lock);
     return *l;
+}
+
+void module_vertex_fetch(MetalBackend &b, MetalShaderModule &m, NSString *source)
+{
+    if (m.type != MTLFunctionTypeVertex || m.tess_eval || pstate(b).vertex_fetch == VertexFetch::generic)
+        return;
+    const MetalFixedVertexSource fixed = metal_fixed_vertex_source(source, function_name(m.hash));
+    m.fixed_elements = fixed.elements;
+    m.native_elements = pstate(b).vertex_fetch == VertexFetch::native ? fixed.native_elements : 0;
 }
 
 // Compiles a module's library and its alpha_test_enable false function and reads its stage interface, once (the
@@ -587,6 +668,7 @@ bool module_ensure(MetalBackend &b, MetalShaderModule &m)
                     metal_log(b, "metal: %s is not the stage its archive entry names", name.UTF8String);
                 m.function = function;
                 module_interface(b, m, source);
+                module_vertex_fetch(b, m, source);
             }
             load.state.store(function != nil && function.functionType == m.type ? 1u : 2u, std::memory_order_release);
         }
@@ -716,7 +798,13 @@ NSURL *caches_url()
 }
 
 constexpr uint32_t k_keys_magic = 0x4B503348u; // 'H3PK'
-constexpr uint32_t k_keys_version = 1;
+constexpr uint32_t k_keys_version = 2;
+constexpr uint32_t k_vertex_layouts_magic = 0x4C563348u;
+
+struct VertexLayoutRecord {
+    uint64_t hash;
+    MetalVertexLayout layout;
+};
 
 void archive_file_open(MetalBackend &b, ArchiveFile &a, NSURL *dir, const char *name)
 {
@@ -749,6 +837,7 @@ void archive_open(MetalBackend &b, MetalPipelineState &s)
     if (!made)
         return;
     s.keys_url = [dir URLByAppendingPathComponent:@"metal3-pipeline-keys.bin"];
+    s.vertex_layouts_url = [dir URLByAppendingPathComponent:@"metal3-vertex-layouts.bin"];
     const char *setting = getenv("HALO3_METAL_BINARY_ARCHIVE");
     if (setting != nullptr && strcmp(setting, "0") == 0)
         return;
@@ -906,8 +995,57 @@ FILE *keys_append_file(MetalPipelineState &s)
     return f;
 }
 
+uint64_t vertex_layout_hash(const MetalVertexLayout &layout)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const uint8_t *bytes = (const uint8_t *)&layout;
+    for (size_t i = 0; i < sizeof(layout); i++)
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash;
+}
+
+void vertex_layout_append(MetalPipelineState &s, uint64_t hash, const MetalVertexLayout &layout)
+{
+    if (s.vertex_layouts_url == nil || !s.vertex_layouts_listed.insert(hash).second)
+        return;
+    FILE *f = fopen(s.vertex_layouts_url.fileSystemRepresentation, "ab");
+    if (f == nullptr)
+        return;
+    if (ftell(f) == 0) {
+        const uint32_t header[4] = {k_vertex_layouts_magic, k_keys_version, (uint32_t)sizeof(VertexLayoutRecord), 0};
+        fwrite(header, sizeof(header), 1, f);
+    }
+    const VertexLayoutRecord record = {hash, layout};
+    fwrite(&record, sizeof(record), 1, f);
+    fclose(f);
+}
+
+void vertex_layouts_read(MetalPipelineState &s)
+{
+    NSData *data = s.vertex_layouts_url != nil ? [NSData dataWithContentsOfURL:s.vertex_layouts_url] : nil;
+    if (data == nil)
+        return;
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    if (data.length < 16 || rd32(p) != k_vertex_layouts_magic || rd32(p + 4) != k_keys_version ||
+        rd32(p + 8) != sizeof(VertexLayoutRecord)) {
+        [NSFileManager.defaultManager removeItemAtURL:s.vertex_layouts_url error:nil];
+        return;
+    }
+    const size_t partial = (data.length - 16) % sizeof(VertexLayoutRecord);
+    if (partial != 0)
+        truncate(s.vertex_layouts_url.fileSystemRepresentation, (off_t)(data.length - partial));
+    for (size_t at = 16; at + sizeof(VertexLayoutRecord) <= data.length; at += sizeof(VertexLayoutRecord)) {
+        VertexLayoutRecord record;
+        memcpy(&record, p + at, sizeof(record));
+        if (vertex_layout_hash(record.layout) != record.hash)
+            continue;
+        s.vertex_layouts.emplace(record.hash, record.layout);
+        s.vertex_layouts_listed.insert(record.hash);
+    }
+}
+
 // A made pipeline's key appended to the list (once per key).
-void keys_append(MetalBackend &b, const PsoKey &key)
+void keys_append(MetalBackend &b, const PsoKey &key, const MetalVertexLayout *layout)
 {
     MetalPipelineState &s = pstate(b);
     if (s.queue == nullptr)
@@ -915,6 +1053,8 @@ void keys_append(MetalBackend &b, const PsoKey &key)
     MetalBackend *backend = &b;
     dispatch_async(s.queue, ^{
         MetalPipelineState &q = *backend->pipeline_state;
+        if (layout != nullptr)
+            vertex_layout_append(q, key.layout, *layout);
         if (!q.keys_listed.insert(key).second)
             return;
         if (FILE *f = keys_append_file(q)) {
@@ -1357,7 +1497,7 @@ bool pipeline_writes_color(const PsoKey &key)
 // Builds a render job's state (any thread; the workers, or the draw thread with HALO3_METAL_ASYNC_PIPELINES=0): the
 // modules' libraries and specializations, the vertex variant the stage interface needs, the pipeline (with
 // reflection the first time a module is used: its argument layouts).
-id<MTLRenderPipelineState> build_render(MetalBackend &b, PsoJob &job)
+id<MTLRenderPipelineState> build_render(MetalBackend &b, MetalPipelineJob &job)
 {
     MetalPipelineState &s = pstate(b);
     MetalShaderModule *vs = job.vs, *ps = job.ps;
@@ -1375,11 +1515,14 @@ id<MTLRenderPipelineState> build_render(MetalBackend &b, PsoJob &job)
         variant |= 1u << 31;
     id<MTLFunction> fragment = ps != nullptr ? module_function(b, *ps, key.alpha_test) : nil;
     for (uint32_t attempt = 0; attempt < 2; attempt++) {
-        id<MTLFunction> vertex = variant != 0 ? vertex_variant(b, *vs, variant & 0x7fffffffu, variant >> 31)
-                                              : vs->function;
+        const uint32_t padded = variant & 0x7fffffffu, point_size = variant >> 31;
+        id<MTLFunction> vertex = job.layout != nullptr ? fixed_vertex_function(b, *vs, *job.layout, padded, point_size)
+                                 : variant != 0 ? vertex_variant(b, *vs, padded, point_size) : vs->function;
         if (vertex == nil)
             return nil;
         MTLRenderPipelineDescriptor *d = pso_descriptor(key, vertex, fragment);
+        if (job.layout != nullptr)
+            d.vertexDescriptor = metal_vertex_descriptor(*job.layout);
         if (vs->tess_eval) {
             // the Xenos tessellator as the translated TES declares it (xenos_spirv translate.odin: Triangles,
             // SpacingFractionalEven, VertexOrderCw; Xenia: continuous / adaptive), one factor set a patch from the
@@ -1435,7 +1578,7 @@ id<MTLRenderPipelineState> build_render(MetalBackend &b, PsoJob &job)
     return nil;
 }
 
-id<MTLComputePipelineState> build_compute(MetalBackend &b, PsoJob &job)
+id<MTLComputePipelineState> build_compute(MetalBackend &b, MetalPipelineJob &job)
 {
     MetalPipelineState &s = pstate(b);
     MetalShaderModule *cs = job.vs;
@@ -1472,7 +1615,7 @@ id<MTLComputePipelineState> build_compute(MetalBackend &b, PsoJob &job)
 
 // A waiting pipeline gets its job's state: layouts first, a release fence, then the render state the draw thread
 // tests (metal_commands.mm prepare_draw skips a pipeline whose render is nil). Caller holds the lock.
-void publish(PsoJob &job, MetalPipeline &p)
+void publish(MetalPipelineJob &job, MetalPipeline &p)
 {
     p.layouts[0][0] = layout_of(job.vs, 0);
     p.layouts[0][1] = layout_of(job.vs, 1);
@@ -1483,7 +1626,7 @@ void publish(PsoJob &job, MetalPipeline &p)
     p.render = render;
 }
 
-void run_job(MetalBackend &b, PsoJob &job)
+void run_job(MetalBackend &b, MetalPipelineJob &job)
 {
     MetalPipelineState &s = pstate(b);
     const uint64_t started = metal_now_ns();
@@ -1504,7 +1647,7 @@ void run_job(MetalBackend &b, PsoJob &job)
     if (ok && !module_only) {
         b.pipelines_created.fetch_add(1);
         if (!job.from_list)
-            keys_append(b, job.key);
+            keys_append(b, job.key, job.layout);
     }
     os_unfair_lock_lock(&s.lock);
     for (MetalPipeline *p : job.waiters) {
@@ -1552,21 +1695,28 @@ void run_job(MetalBackend &b, PsoJob &job)
                   (double)(now - s.prewarm_started_ns) * 1e-6);
 }
 
-// A worker: runs urgent jobs first, then the prewarm, until both queues are empty.
+MetalPipelineJob *next_job(MetalPipelineState &s)
+{
+    if (s.prewarm_cancel.load())
+        return nullptr;
+    const bool takes_prewarm = s.workers <= s.worker_limit;
+    std::deque<MetalPipelineJob *> &q = !s.urgent_queue.empty() || !takes_prewarm ? s.urgent_queue : s.prewarm_queue;
+    if (q.empty())
+        return nullptr;
+    MetalPipelineJob *job = q.front();
+    q.pop_front();
+    job->state.store(k_job_running);
+    return job;
+}
+
+// A worker: runs urgent jobs first, then the prewarm, until both queues are empty. The worker past worker_limit, made
+// for an urgent job while the others build, takes no prewarm.
 void worker_loop(MetalBackend &b)
 {
     MetalPipelineState &s = *b.pipeline_state;
     for (;;) {
         os_unfair_lock_lock(&s.lock);
-        PsoJob *job = nullptr;
-        if (!s.prewarm_cancel.load()) {
-            std::deque<PsoJob *> &q = !s.urgent_queue.empty() ? s.urgent_queue : s.prewarm_queue;
-            if (!q.empty()) {
-                job = q.front();
-                q.pop_front();
-                job->state.store(k_job_running);
-            }
-        }
+        MetalPipelineJob *job = next_job(s);
         if (job == nullptr) {
             s.workers--;
             os_unfair_lock_unlock(&s.lock);
@@ -1577,10 +1727,10 @@ void worker_loop(MetalBackend &b)
     }
 }
 
-// Caller holds the lock: one more worker when the pool has room.
-void workers_wake(MetalBackend &b, MetalPipelineState &s)
+// Caller holds the lock: one more worker when the pool has room (an urgent job has room for one past the limit).
+void workers_wake(MetalBackend &b, MetalPipelineState &s, bool urgent)
 {
-    if (s.workers >= s.worker_limit || s.prewarm_cancel.load())
+    if (s.workers >= s.worker_limit + (urgent ? 1u : 0u) || s.prewarm_cancel.load())
         return;
     s.workers++;
     MetalBackend *backend = &b;
@@ -1591,13 +1741,13 @@ void workers_wake(MetalBackend &b, MetalPipelineState &s)
 
 // The job of `key`, made (and queued) when new; an urgent request moves a queued prewarm job to the front. Caller
 // holds the lock.
-PsoJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, MetalShaderModule *vs,
-                MetalShaderModule *ps, bool urgent, bool from_list)
+MetalPipelineJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, MetalShaderModule *vs,
+                          MetalShaderModule *ps, bool urgent, bool from_list)
 {
     auto found = s.jobs.find(key);
-    PsoJob *job = found != s.jobs.end() ? found->second : nullptr;
+    MetalPipelineJob *job = found != s.jobs.end() ? found->second : nullptr;
     if (job == nullptr) {
-        job = new PsoJob{};
+        job = new MetalPipelineJob{};
         job->key = key;
         job->vs = vs;
         job->ps = ps;
@@ -1613,7 +1763,7 @@ PsoJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, Metal
         } else {
             s.prewarm_queue.push_back(job);
         }
-        workers_wake(b, s);
+        workers_wake(b, s, urgent);
     } else if (urgent && !job->urgent) {
         job->urgent = 1;
         if (job->state.load() == k_job_queued) {
@@ -1623,7 +1773,7 @@ PsoJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, Metal
                     s.urgent_queue.push_back(job);
                     if (s.demand_outstanding++ == 0)
                         s.demand_started_ns = metal_now_ns();
-                    workers_wake(b, s);
+                    workers_wake(b, s, true);
                     break;
                 }
         }
@@ -1632,12 +1782,12 @@ PsoJob *job_for(MetalBackend &b, MetalPipelineState &s, const PsoKey &key, Metal
 }
 
 // Runs a job on this thread when no worker has taken it yet; otherwise waits for it. The job is then done.
-void job_finish_here(MetalBackend &b, MetalPipelineState &s, PsoJob *job)
+void job_finish_here(MetalBackend &b, MetalPipelineState &s, MetalPipelineJob *job)
 {
     os_unfair_lock_lock(&s.lock);
     bool mine = false;
     if (job->state.load() == k_job_queued) {
-        std::deque<PsoJob *> &q = job->urgent ? s.urgent_queue : s.prewarm_queue;
+        std::deque<MetalPipelineJob *> &q = job->urgent ? s.urgent_queue : s.prewarm_queue;
         for (auto i = q.begin(); i != q.end(); ++i)
             if (*i == job) {
                 q.erase(i);
@@ -1654,6 +1804,22 @@ void job_finish_here(MetalBackend &b, MetalPipelineState &s, PsoJob *job)
         dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER);
 }
 
+const MetalVertexLayout *listed_layout(const MetalPipelineState &s, const PsoKey &key)
+{
+    const auto found = s.vertex_layouts.find(key.layout);
+    return key.layout != 0 && found != s.vertex_layouts.end() ? &found->second : nullptr;
+}
+
+bool is_wanted_layout(const MetalPipelineState &s, const PsoKey &key)
+{
+    if (key.layout == 0)
+        return true;
+    const MetalVertexLayout *layout = listed_layout(s, key);
+    if (layout == nullptr || s.vertex_fetch == VertexFetch::generic)
+        return false;
+    return layout->native == 0 || s.vertex_fetch == VertexFetch::native;
+}
+
 // The background work queued at start (behind every draw's request; HALO3_METAL_KEY_PREWARM=0: none): the compute
 // pipelines of the archive's kernels (a dispatch always waits for its pipeline), the pipelines of the key list (the
 // last runs' pipelines), then the libraries of the archive's vertex modules (shared by many pipelines).
@@ -1662,6 +1828,7 @@ void prewarm_start(MetalBackend &b, MetalPipelineState &s)
     if (!s.key_prewarm || s.queue == nullptr)
         return;
     std::vector<PsoKey> keys = keys_read(s);
+    vertex_layouts_read(s);
     if (!keys.empty()) {
         // the listed keys are known to the appender (not written again)
         auto *listed = new std::vector<PsoKey>(keys);
@@ -1689,7 +1856,7 @@ void prewarm_start(MetalBackend &b, MetalPipelineState &s)
         os_unfair_lock_lock(&s.lock);
         const bool fresh = s.jobs.find(key) == s.jobs.end();
         if (fresh) {
-            job_for(b, s, key, vs, ps, false, true);
+            job_for(b, s, key, vs, ps, false, true)->layout = listed_layout(s, key);
             s.prewarm_queued++;
         }
         os_unfair_lock_unlock(&s.lock);
@@ -1708,7 +1875,7 @@ void prewarm_start(MetalBackend &b, MetalPipelineState &s)
             continue;
         MetalShaderModule *vs = module_for_hash(b, key.vertex);
         MetalShaderModule *ps = key.fragment != 0 ? module_for_hash(b, key.fragment) : nullptr;
-        if (vs == nullptr || (key.fragment != 0 && ps == nullptr))
+        if (vs == nullptr || (key.fragment != 0 && ps == nullptr) || !is_wanted_layout(s, key))
             continue;
         queued += queue(key, vs, ps) ? 1u : 0u;
     }
@@ -1773,7 +1940,7 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
 
 // Waits for a draw's job within what is left of the frame's wait budget (all of it with HALO3_METAL_ASYNC_PIPELINES=0:
 // then the draw thread builds the pipeline itself when no worker has started it). True when the job is done.
-bool job_wait(MetalBackend &b, MetalPipelineState &s, PsoJob *job)
+bool job_wait(MetalBackend &b, MetalPipelineState &s, MetalPipelineJob *job)
 {
     if (job->state.load(std::memory_order_acquire) >= k_job_ready)
         return true;
@@ -1842,7 +2009,7 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
     key.alpha_test = ps != nullptr && state->fragcoord_offset[0] != 0 ? 1u : 0u;
     pso_key(b, *state, key);
     os_unfair_lock_lock(&s.lock);
-    PsoJob *job = job_for(b, s, key, vs, ps, true, false);
+    MetalPipelineJob *job = job_for(b, s, key, vs, ps, true, false);
     os_unfair_lock_unlock(&s.lock);
     const bool done = job_wait(b, s, job);
     if (done && job->state.load(std::memory_order_acquire) == k_job_failed)
@@ -1855,6 +2022,7 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
     p->tessellated = vs->tess_eval;
     p->hashes[0] = vs->hash;
     p->hashes[1] = ps != nullptr ? ps->hash : 0;
+    p->job = job;
     os_unfair_lock_lock(&s.lock);
     const uint32_t now = job->state.load(std::memory_order_acquire);
     if (now == k_job_ready) {
@@ -1873,6 +2041,55 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
     return reinterpret_cast<s_gpu_pipeline *>(p);
 }
 
+uint32_t native_stream_mask(const MetalVertexLayout &layout)
+{
+    uint32_t streams = 0;
+    for (uint32_t k = 0; k < k_metal_vertex_elements; k++)
+        if ((layout.native & (1u << k)) != 0)
+            streams |= 1u << (layout.element[k].element.stream & 15u);
+    return streams;
+}
+
+const MetalPipelineJob *fixed_job(MetalBackend &b, const MetalPipelineJob &generic, const MetalVertexLayout &layout)
+{
+    MetalPipelineState &s = pstate(b);
+    PsoKey key = generic.key;
+    key.layout = vertex_layout_hash(layout);
+    os_unfair_lock_lock(&s.lock);
+    const MetalVertexLayout &interned = s.vertex_layouts.emplace(key.layout, layout).first->second;
+    MetalPipelineJob *job = nullptr;
+    if (memcmp(&interned, &layout, sizeof(layout)) == 0) {
+        job = job_for(b, s, key, generic.vs, generic.ps, false, false);
+        if (job->layout == nullptr)
+            job->layout = &interned;
+    }
+    os_unfair_lock_unlock(&s.lock);
+    return job;
+}
+
+FixedLookup fixed_lookup(MetalBackend &b, const MetalPipelineJob &generic, const MetalVertexInput &input)
+{
+    const MetalShaderModule &vs = *generic.vs;
+    MetalVertexLayout layout = metal_vertex_layout(*input.fetch, vs.fixed_elements);
+    layout.native = metal_native_elements(layout, *input.fetch, vs.native_elements, input.vertex_end);
+    FixedLookup lookup;
+    lookup.generic = &generic;
+    lookup.fixed = fixed_job(b, generic, layout);
+    lookup.generation = input.generation;
+    lookup.vertex_end = input.vertex_end;
+    lookup.native = layout.native;
+    lookup.native_streams = native_stream_mask(layout);
+    return lookup;
+}
+
+bool is_current_lookup(const FixedLookup &lookup, const MetalPipelineJob &generic, const MetalVertexInput &input)
+{
+    if (lookup.generic != &generic || input.generation == 0 || lookup.generation != input.generation)
+        return false;
+    const bool proves_shorter_draws = input.vertex_end != 0 && lookup.native == generic.vs->native_elements;
+    return lookup.vertex_end == input.vertex_end || (proves_shorter_draws && input.vertex_end < lookup.vertex_end);
+}
+
 // Always waited for (a memexport dispatch skipped would lose the memory it writes): built here when no worker has
 // started it (a prewarmed kernel is ready).
 gpu_pipeline_handle op_compute_pipeline_create_handle(s_gpu_backend *gpu, gpu_shader module, const char *,
@@ -1887,7 +2104,7 @@ gpu_pipeline_handle op_compute_pipeline_create_handle(s_gpu_backend *gpu, gpu_sh
     key.vertex = cs->hash;
     key.topology_class = k_compute_key;
     os_unfair_lock_lock(&s.lock);
-    PsoJob *job = job_for(b, s, key, cs, nullptr, true, false);
+    MetalPipelineJob *job = job_for(b, s, key, cs, nullptr, true, false);
     os_unfair_lock_unlock(&s.lock);
     job_finish_here(b, s, job);
     if (job->state.load(std::memory_order_acquire) != k_job_ready)
@@ -2035,6 +2252,25 @@ void metal_pipeline_fill_ops(s_gpu_backend_ops &o)
     o.pipeline_link_handle = op_pipeline_link_handle;
     o.pipeline_replace = op_pipeline_replace;
     o.graphics_state_static_key = op_graphics_state_static_key;
+}
+
+bool metal_has_native_elements(const MetalPipeline &pipeline)
+{
+    return pipeline.job != nullptr && pipeline.job->vs->native_elements != 0;
+}
+
+MetalFixedPipeline metal_fixed_pipeline(MetalBackend &b, const MetalPipeline &pipeline, const MetalVertexInput &input)
+{
+    const MetalPipelineJob *generic = pipeline.job;
+    if (generic == nullptr || input.fetch == nullptr || generic->vs->fixed_elements == 0)
+        return {};
+    FixedLookup &lookup =
+        pstate(b).fixed_lookups[metal_mixed_hash(input.generation, (uintptr_t)generic) % k_fixed_lookups];
+    if (!is_current_lookup(lookup, *generic, input))
+        lookup = fixed_lookup(b, *generic, input);
+    if (lookup.fixed == nullptr || lookup.fixed->state.load(std::memory_order_acquire) != k_job_ready)
+        return {};
+    return {lookup.fixed->render, lookup.native_streams};
 }
 
 void metal_pipeline_shutdown(MetalBackend &b)
