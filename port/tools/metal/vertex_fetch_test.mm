@@ -168,8 +168,10 @@ std::vector<uint32_t> run(const Stage &stage, NSString *source, const Scene &sce
     [encoder endEncoding];
     [commands commit];
     [commands waitUntilCompleted];
-    if (commands.error != nil)
+    if (commands.error != nil) {
         printf("FAIL command buffer: %s\n", commands.error.localizedDescription.UTF8String);
+        return {};
+    }
     const uint32_t *words = (const uint32_t *)capture.contents;
     return std::vector<uint32_t>(words, words + capture.length / 4);
 }
@@ -270,8 +272,13 @@ void compare(Totals &totals, NSString *name, const char *path, const std::vector
              NSString *source, const Scene &scene, const MetalVertexLayout &layout, uint32_t first_vertex)
 {
     totals.comparisons++;
-    const std::vector<uint32_t> actual = stage.pipeline != nil ? run(stage, source, scene, &layout, first_vertex)
-                                                               : std::vector<uint32_t>(expected.size());
+    const std::vector<uint32_t> actual =
+        stage.pipeline != nil ? run(stage, source, scene, &layout, first_vertex) : std::vector<uint32_t>();
+    if (expected.empty() || actual.empty()) {
+        totals.failures++;
+        printf("FAIL %s: %s was not drawn\n", name.UTF8String, path);
+        return;
+    }
     const size_t at = first_difference(expected, actual);
     if (at == expected.size())
         return;
