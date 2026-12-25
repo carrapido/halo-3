@@ -89,6 +89,7 @@ Each `port/tools/metal/*_test.sh` script compiles one renderer test with `clang+
 | `pack_frontend_test.sh`, `pack_pipeline_test.sh`, `pack_vertex_test.sh`, `readback_test.sh` | none |
 | `pack_fragment_test.sh` | optional: a directory of `.metal` modules to check |
 | `pack_backend_test.sh` | a version 2 pack and an MSL archive (`shaders.py --msl-archive`) |
+| `pack_math_image_test.sh` | none: checks the method on a synthetic pack. With `HALO3_MSL_ARCHIVE` and `HALO3_SHADER_PACK` set, and math modes as arguments, it reports how far each mode moves the pixels of every pixel module from `safe` (a measurement, not a test) |
 | `vertex_fetch_test.sh` | a directory of `.metal` modules (the `msl3` folder of a `shaders.py --cache` directory) |
 
 ## Repository Layout
