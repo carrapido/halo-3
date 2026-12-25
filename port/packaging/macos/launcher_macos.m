@@ -7,8 +7,11 @@
 //   <data>/disc/                          extracted disc (ISO input only; a folder is used in place)
 //   <data>/default.pe                     xex2pe <disc>/default.xex
 //   <data>/shaders/halo3_shaders.pack     shaderpack --xenos --xenos-abi 5 --all
-//   <data>/shaders/halo3_xenos.msl.pack   H3MS archive: MSL per Xenos module (bundled spirv-cross; see below)
-//   <data>/shaders/msl-cache/msl3/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py
+//   <data>/shaders/halo3_shaders_performance.pack   optional, installed by the user: its modules join the archive
+//   <data>/shaders/halo3_xenos.msl.pack   H3MS archive: MSL per shader module (bundled spirv-cross; see below)
+//   <data>/shaders/halo3_xenos.msl.pack.performance   size and date of the Performance pack the archive was built with
+//   <data>/shaders/msl-cache/msl3/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py;
+//                                         msl-work.<pid>.tmp/ in it is the scratch of the launcher that translates
 //   <data>/setup.ready                    "1\n<disc path>\n" (first line is SETUP_VERSION)
 //   <data>/launcher.plist                 { DiscPath, Source, SetupVersion }
 //   <data>/setup.log                      tool output
@@ -18,6 +21,8 @@
 //   Halo3Launcher --setup-only <iso-or-dir> [--data <dir>]   headless setup, exit status 0 on success
 //   Halo3Launcher --print-launch [--data <dir>]  print the game command/environment instead of launching
 //   Halo3Launcher --validate-disc <path>         (test) print iso|folder <resolved path> or invalid <reason>
+//   Halo3Launcher --refresh-shaders [--data <dir>]   (test) update the MSL archive as Play does, without launching;
+//                                                 exit status 0 on success, 1 when the update failed
 // The disc can also be dropped on the setup window or on the app icon (Dock / Finder "Open With";
 // CFBundleDocumentTypes in Info.plist -> application:openURLs:). Every path goes through ValidateDiscInput().
 // HALO3_TOOLS_DIR overrides where xiso, xex2pe and shaderpack are found (default: Contents/MacOS);
@@ -30,9 +35,11 @@
 #import <Cocoa/Cocoa.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -67,7 +74,9 @@ static NSString *ToolsDir(void) {
 
 static NSString *DataPath(NSString *name) { return [g_dataDir stringByAppendingPathComponent:name]; }
 static NSString *PackPath(void) { return DataPath(@"shaders/halo3_shaders.pack"); }
+static NSString *PerformancePackPath(void) { return DataPath(@"shaders/halo3_shaders_performance.pack"); }
 static NSString *MslArchivePath(void) { return DataPath(@"shaders/halo3_xenos.msl.pack"); }
+static NSString *PerformanceStampPath(void) { return [MslArchivePath() stringByAppendingString:@".performance"]; }
 
 static BOOL FileExists(NSString *path) {
     BOOL dir = NO;
@@ -274,10 +283,40 @@ static NSError *InvalidDiscError(void) {
 
 static NSString *ToolPath(NSString *name) { return [ToolsDir() stringByAppendingPathComponent:name]; }
 
-static BOOL ReplaceItem(NSString *from, NSString *to, NSError **error) {
+static BOOL ReplaceFile(NSString *from, NSString *to, NSError **error) {
+    if (rename(from.fileSystemRepresentation, to.fileSystemRepresentation) == 0) return YES;
+    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    return NO;
+}
+
+static BOOL ReplaceDirectory(NSString *from, NSString *to, NSError **error) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:to] && ![fm removeItemAtPath:to error:error]) return NO;
     return [fm moveItemAtPath:from toPath:to error:error];
+}
+
+static NSString *ProcessScratchPath(NSString *path) {
+    return [path stringByAppendingFormat:@".%d.tmp", getpid()];
+}
+
+static pid_t ScratchOwner(NSString *name, NSString *scratchOf) {
+    NSString *prefix = [scratchOf stringByAppendingString:@"."], *suffix = @".tmp";
+    if (name.length <= prefix.length + suffix.length || ![name hasPrefix:prefix] || ![name hasSuffix:suffix]) return 0;
+    NSString *owner = [name substringWithRange:NSMakeRange(prefix.length, name.length - prefix.length - suffix.length)];
+    NSCharacterSet *nonDigits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
+    return [owner rangeOfCharacterFromSet:nonDigits].location == NSNotFound ? owner.intValue : 0;
+}
+
+static BOOL IsProcessGone(pid_t pid) { return kill(pid, 0) != 0 && errno == ESRCH; }
+
+static void RemoveScratchOfDeadProcesses(NSString *path) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *folder = path.stringByDeletingLastPathComponent;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:folder error:nil]) {
+        pid_t owner = ScratchOwner(name, path.lastPathComponent);
+        if (owner <= 0 || !IsProcessGone(owner)) continue;
+        [fm removeItemAtPath:[folder stringByAppendingPathComponent:name] error:nil];
+    }
 }
 
 // Maps each step's progress into an overall range for the UI.
@@ -290,7 +329,8 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 }
 
 // ---------------------------------------------------------------------------------------------
-// Metal shader step: Xenos SPIR-V pack (H3SP v3, ABI 5) -> MSL source archive (H3MS v1).
+// Metal shader step: Xenos SPIR-V pack (H3SP v3, ABI 5), plus the Performance pack (H3SP v2) when the user installed
+// one -> MSL source archive (H3MS v1).
 //
 // End users have neither Xcode nor the Metal toolchain, so setup only translates SPIR-V to MSL with the
 // bundled spirv-cross; the Metal backend compiles each function lazily with -[MTLDevice
@@ -308,7 +348,7 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 //       uint32_t blob_offset;           // entry_offset + entry_count * entry_size
 //       uint32_t xenos_abi;             // 5
 //       uint64_t file_size;
-//       uint32_t source_pack_crc;       // H3SP header word 21 (table CRC) of the pack it was built from
+//       uint32_t source_pack_crc;       // H3SP header word 21 (table CRC) of the Xenos pack it was built from
 //       uint32_t entry_table_crc;       // zlib crc32 of the entry table
 //       uint32_t msl_version;           // 30000 (spirv-cross --msl-version)
 //       uint32_t content_revision;      // kMslArchiveRevision (3: tessellation evaluation modules included;
@@ -327,8 +367,10 @@ static ProgressBlock StageProgress(ProgressBlock progress, NSString *label, doub
 //   };
 // Each text defines exactly one entry function named h3_module_<016llx hash>. Geometry and tessellation
 // control modules are absent (no Metal stage; the game's factor kernel does the tessellation helpers' work);
-// modules spirv-cross could not translate are absent and listed in <archive>.failures.txt.
+// modules spirv-cross could not translate, and Performance vertex functions that bind a vertex stream buffer, are
+// absent and listed in <archive>.failures.txt.
 
+static NSString *const kMetalStageLabel = @"Translating Shaders for Metal";
 static NSString *const kMslCacheTag = @"msl3";   // shaders.py CACHE_TAG (bump when flags or post-processing change)
 static const uint32_t kMslArchiveRevision = 3;   // shaders.py MSL_CONTENT_REVISION (header content_revision)
 // Keep identical to SPIRV_CROSS_FLAGS in port/tools/metal/shaders.py.
@@ -364,14 +406,21 @@ static void PutU32(NSMutableData *d, uint32_t v) { [d appendBytes:&v length:4]; 
 static void PutU64(NSMutableData *d, uint64_t v) { [d appendBytes:&v length:8]; }
 
 @interface MslModule : NSObject
-@property uint32_t index, model;
+@property uint32_t model;
 @property uint64_t key;
-@property(copy) NSString *name, *entry;
+@property BOOL isPerformanceVertexFunction;
+@property(copy) NSString *name, *entry, *location;
 @property(strong) NSData *spirv;
 @property(copy) NSString *error;   // nil on success
+@property BOOL failedOnIo;
 @end
 @implementation MslModule
 @end
+
+static NSString *IoFailure(MslModule *m, NSString *error) {
+    m.failedOnIo = YES;
+    return error;
+}
 
 // SPIR-V OpEntryPoint: execution model and name. NO when the module has none.
 static BOOL SpirvEntryPoint(NSData *spv, uint32_t *model, NSString **name) {
@@ -393,52 +442,120 @@ static BOOL SpirvEntryPoint(NSData *spv, uint32_t *model, NSString **name) {
     return NO;
 }
 
-// Reads and validates an H3SP v3 ABI 5 pack (same checks as shaders.py modules()). nil with *why on error.
-static NSArray<MslModule *> *ReadXenosPack(NSString *path, uint32_t *packCrc, NSUInteger *skipped, NSString **why) {
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+typedef struct {
+    uint32_t version, headerWords, moduleCountWord, moduleOffsetWord, blobSizeWord, blobOffsetWord, tableCrcWord;
+} PackLayout;
+
+enum { kPerformancePackVersion = 2, kXenosPackVersion = 3, kXenosAbiWord = 4, kMaxPackHeaderWords = 24 };
+
+static const PackLayout kPackLayouts[] = {
+    { .version = kPerformancePackVersion, .headerWords = 24, .moduleCountWord = 4, .moduleOffsetWord = 5,
+      .blobSizeWord = 12, .blobOffsetWord = 13, .tableCrcWord = 15 },
+    { .version = kXenosPackVersion, .headerWords = 22, .moduleCountWord = 5, .moduleOffsetWord = 6,
+      .blobSizeWord = 19, .blobOffsetWord = 20, .tableCrcWord = 21 },
+};
+
+enum { kFirstVertexStreamBuffer = 2, kLastVertexStreamBuffer = 17 };
+
+typedef struct {
+    uint32_t version, moduleCount, moduleOffset, blobSize, blobOffset, tableCrc;
+} PackHeader;
+
+@interface ShaderPack : NSObject
+@property uint32_t tableCrc;
+@property NSUInteger skipped;
+@property(strong) NSMutableArray<MslModule *> *modules;
+@end
+@implementation ShaderPack
+@end
+
+static const PackLayout *FindPackLayout(uint32_t version) {
+    for (size_t i = 0; i < sizeof kPackLayouts / sizeof *kPackLayouts; ++i)
+        if (kPackLayouts[i].version == version) return &kPackLayouts[i];
+    return NULL;
+}
+
+static BOOL ReadPackHeader(NSData *data, PackHeader *header, NSString **why) {
+    uint32_t h[kMaxPackHeaderWords] = { 0 };
+    [data getBytes:h length:sizeof h];
+    if (data.length < 8) return *why = @"The shader pack is missing or truncated.", NO;
+    if (h[0] != 0x50533348) return *why = @"Expected an H3SP SPIR-V shader pack.", NO;
+    const PackLayout *layout = FindPackLayout(h[1]);
+    if (!layout)
+        return *why = [NSString stringWithFormat:@"Unsupported H3SP shader pack version %u (need version 2 or 3).", h[1]], NO;
+    uint32_t minimumSize = layout->headerWords * 4;
+    if (data.length < minimumSize) return *why = @"The shader pack is missing or truncated.", NO;
+    if (layout->version == kXenosPackVersion && h[kXenosAbiWord] != (uint32_t)kXenosAbi.intValue)
+        return *why = [NSString stringWithFormat:@"Xenos shader ABI %u is not supported by Metal (need %@).",
+                                                 h[kXenosAbiWord], kXenosAbi], NO;
+    *header = (PackHeader){ .version = layout->version,
+                            .moduleCount = h[layout->moduleCountWord],
+                            .moduleOffset = h[layout->moduleOffsetWord],
+                            .blobSize = h[layout->blobSizeWord],
+                            .blobOffset = h[layout->blobOffsetWord],
+                            .tableCrc = h[layout->tableCrcWord] };
+    uint64_t headerSize = h[2], length = h[3], table = header->moduleOffset, blob = header->blobOffset;
+    uint64_t tableEnd = table + (uint64_t)header->moduleCount * 24;
+    if (length != data.length || !(minimumSize <= headerSize && headerSize <= table && tableEnd <= blob && blob <= length))
+        return *why = @"Invalid shader pack offsets.", NO;
+    if (header->blobSize != length - blob ||
+        Crc((const uint8_t *)data.bytes + headerSize, blob - headerSize) != header->tableCrc)
+        return *why = @"Invalid shader pack table CRC.", NO;
+    return YES;
+}
+
+static MslModule *ReadPackModule(NSData *data, const PackHeader *header, uint32_t index, NSString **why) {
     const uint8_t *p = data.bytes;
-    uint32_t h[22];
-    if (data.length < sizeof h) return *why = @"The shader pack is missing or truncated.", nil;
-    memcpy(h, p, sizeof h);
-    if (h[0] != 0x50533348 || h[1] != 3) return *why = @"Expected an H3SP v3 SPIR-V shader pack.", nil;
-    if (h[4] != (uint32_t)kXenosAbi.intValue)
-        return *why = [NSString stringWithFormat:@"Xenos shader ABI %u is not supported by Metal (need %@).", h[4], kXenosAbi], nil;
-    uint64_t header = h[2], length = h[3], count = h[5], table = h[6], blob = h[20];
-    if (length != data.length || !(88 <= header && header <= table && table + count * 24 <= blob && blob <= length))
-        return *why = @"Invalid shader pack offsets.", nil;
-    if (h[19] != length - blob || Crc(p + header, blob - header) != h[21])
-        return *why = @"Invalid shader pack table CRC.", nil;
-    *packCrc = h[21];
-    NSMutableArray<MslModule *> *mods = [NSMutableArray array];
-    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
-    *skipped = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t r[6];
-        memcpy(r, p + table + i * 24, sizeof r);
-        if ((uint64_t)r[0] + r[1] > length - blob) return *why = [NSString stringWithFormat:@"Module %u exceeds the pack.", i], nil;
-        NSMutableData *spv = [NSMutableData dataWithLength:r[2]];
-        unsigned long size = r[2];
-        if (z_uncompress(spv.mutableBytes, &size, p + blob + r[0], r[1]) != 0 || size != r[2] || Crc(spv.bytes, size) != r[3] ||
-            size < 20 || memcmp(spv.bytes, "\x03\x02\x23\x07", 4) != 0)
-            return *why = [NSString stringWithFormat:@"Invalid SPIR-V module %u.", i], nil;
-        uint32_t model = 0;
-        NSString *entry = nil;
-        if (!SpirvEntryPoint(spv, &model, &entry)) return *why = [NSString stringWithFormat:@"Module %u has no entry point.", i], nil;
-        if (model == 1 || model == 3) {   // tessellation control, geometry: no Metal stage
-            ++*skipped;
+    uint32_t r[6];
+    memcpy(r, p + header->moduleOffset + (uint64_t)index * 24, sizeof r);
+    if ((uint64_t)r[0] + r[1] > header->blobSize)
+        return *why = [NSString stringWithFormat:@"Module %u exceeds the pack.", index], nil;
+    NSMutableData *spv = [NSMutableData dataWithLength:r[2]];
+    unsigned long size = r[2];
+    if (z_uncompress(spv.mutableBytes, &size, p + header->blobOffset + r[0], r[1]) != 0 || size != r[2] ||
+        Crc(spv.bytes, size) != r[3] || size < 20 || memcmp(spv.bytes, "\x03\x02\x23\x07", 4) != 0)
+        return *why = [NSString stringWithFormat:@"Invalid SPIR-V module %u.", index], nil;
+    uint32_t model = 0;
+    NSString *entry = nil;
+    if (!SpirvEntryPoint(spv, &model, &entry))
+        return *why = [NSString stringWithFormat:@"Module %u has no entry point.", index], nil;
+    if (model > 5)
+        return *why = [NSString stringWithFormat:@"Module %u has unsupported execution model %u.", index, model], nil;
+    MslModule *m = [MslModule new];
+    m.model = model, m.entry = entry, m.spirv = spv;
+    m.key = ((uint64_t)r[5] << 32) | r[4];
+    m.name = [NSString stringWithFormat:@"h3_module_%016llx", (unsigned long long)m.key];
+    m.isPerformanceVertexFunction = header->version == kPerformancePackVersion && (model == 0 || model == 2);
+    return m;
+}
+
+static BOOL HasMetalStage(uint32_t model) {
+    return model != 1 && model != 3;   // tessellation control, geometry: no Metal stage
+}
+
+// Reads and validates an H3SP pack (same checks as shaders.py modules()). nil with *why on error.
+static ShaderPack *ReadShaderPack(NSString *path, NSMutableSet<NSNumber *> *seen, NSString **why) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    PackHeader header;
+    if (!ReadPackHeader(data, &header, why)) return nil;
+    ShaderPack *pack = [ShaderPack new];
+    pack.tableCrc = header.tableCrc;
+    pack.modules = [NSMutableArray array];
+    for (uint32_t i = 0; i < header.moduleCount; ++i) {
+        MslModule *m = ReadPackModule(data, &header, i, why);
+        if (!m) return nil;
+        if (!HasMetalStage(m.model)) {
+            ++pack.skipped;
             continue;
         }
-        if (model != 0 && model != 2 && model != 4 && model != 5)
-            return *why = [NSString stringWithFormat:@"Module %u has unsupported execution model %u.", i, model], nil;
-        uint64_t key = ((uint64_t)r[5] << 32) | r[4];
-        if ([seen containsObject:@(key)]) continue;
-        [seen addObject:@(key)];
-        MslModule *m = [MslModule new];
-        m.index = i, m.model = model, m.key = key, m.entry = entry, m.spirv = spv;
-        m.name = [NSString stringWithFormat:@"h3_module_%016llx", (unsigned long long)key];
-        [mods addObject:m];
+        if ([seen containsObject:@(m.key)]) continue;
+        [seen addObject:@(m.key)];
+        m.location = header.version == kPerformancePackVersion
+                         ? [NSString stringWithFormat:@"%u (%@)", i, path.lastPathComponent]
+                         : [NSString stringWithFormat:@"%u", i];
+        [pack.modules addObject:m];
     }
-    return mods;
+    return pack;
 }
 
 static const char *SpirvStageName(uint32_t model) {
@@ -451,18 +568,24 @@ static const char *SpirvStageName(uint32_t model) {
 // spills for every multiply/add (~5x slower Xenos fragment shaders on Apple GPUs). The helpers already spell the
 // exact operation (fma(l, r, 0), ...), which the compiler may not contract or fold without fast math, so plain
 // inline keeps the same results.
-static NSString *PostprocessMsl(NSString *msl) {
-    return [msl stringByReplacingOccurrencesOfString:@"[[clang::optnone]]" withString:@"inline"];
+static NSString *PostprocessMsl(NSString *msl, BOOL addsInvariance) {
+    NSString *inlined = [msl stringByReplacingOccurrencesOfString:@"[[clang::optnone]]" withString:@"inline"];
+    if (!addsInvariance) return inlined;
+    return [inlined stringByReplacingOccurrencesOfString:@"[[position]]" withString:@"[[position, invariant]]"];
+}
+
+static NSString *CachedMslPath(MslModule *m, NSString *cacheDir) {
+    return [cacheDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"metal"]];
 }
 
 // Runs spirv-cross for one module into the cache (atomic). Returns nil on success, else the error text.
 static NSString *TranslateModule(NSString *spirvCross, MslModule *m, NSString *cacheDir, NSString *workDir) {
-    NSString *cached = [cacheDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"metal"]];
+    NSString *cached = CachedMslPath(m, cacheDir);
     if (FileSize(cached) > 0) return nil;
     NSString *spv = [workDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"spv"]];
     NSString *out = [workDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"metal"]];
     NSString *log = [workDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"log"]];
-    if (![m.spirv writeToFile:spv atomically:NO]) return @"cannot write the SPIR-V scratch file";
+    if (![m.spirv writeToFile:spv atomically:NO]) return IoFailure(m, @"cannot write the SPIR-V scratch file");
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:spirvCross, spv, nil];
     [args addObjectsFromArray:SpirvCrossFlags()];
     [args addObjectsFromArray:@[ @"--rename-entry-point", m.entry, m.name, @(SpirvStageName(m.model)), @"--output", out ]];
@@ -479,12 +602,15 @@ static NSString *TranslateModule(NSString *spirvCross, MslModule *m, NSString *c
     free(argv);
     if (rc == 0) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL lostScratch = !FileExists(spv) || !FileExists(log);
     [fm removeItemAtPath:spv error:nil];
     NSString *text = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @"";
     [fm removeItemAtPath:log error:nil];
-    if (rc != 0) return [NSString stringWithFormat:@"cannot start spirv-cross: %s", strerror(rc)];
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || FileSize(out) == 0) {
+    if (rc != 0) return IoFailure(m, [NSString stringWithFormat:@"cannot start spirv-cross: %s", strerror(rc)]);
+    BOOL exitedCleanly = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!exitedCleanly || FileSize(out) == 0) {
         [fm removeItemAtPath:out error:nil];
+        if (lostScratch || exitedCleanly) return IoFailure(m, @"the scratch files of spirv-cross were lost while it ran");
         text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         return text.length ? [@"spirv-cross: " stringByAppendingString:text]
                            : [NSString stringWithFormat:@"spirv-cross: exit status %d", status];
@@ -494,14 +620,32 @@ static NSString *TranslateModule(NSString *spirvCross, MslModule *m, NSString *c
     NSString *msl = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:&fsError];
     if (!msl) {
         [fm removeItemAtPath:out error:nil];
-        return [@"cannot read the spirv-cross output: " stringByAppendingString:fsError.localizedDescription ?: @"?"];
+        NSString *reason = fsError.localizedDescription ?: @"?";
+        return IoFailure(m, [@"cannot read the spirv-cross output: " stringByAppendingString:reason]);
     }
-    NSString *fixed = PostprocessMsl(msl);
+    NSString *fixed = PostprocessMsl(msl, m.isPerformanceVertexFunction);
     if (![fixed isEqualToString:msl] && ![fixed writeToFile:out atomically:NO encoding:NSUTF8StringEncoding error:&fsError]) {
         [fm removeItemAtPath:out error:nil];
-        return fsError.localizedDescription ?: @"cannot write the post-processed shader";
+        return IoFailure(m, fsError.localizedDescription ?: @"cannot write the post-processed shader");
     }
-    if (!ReplaceItem(out, cached, &fsError)) return fsError.localizedDescription ?: @"cannot publish the cache entry";
+    if (!ReplaceFile(out, cached, &fsError))
+        return IoFailure(m, fsError.localizedDescription ?: @"cannot publish the cache entry");
+    return nil;
+}
+
+static NSString *VertexStreamBufferError(MslModule *m, NSString *cacheDir) {
+    if (!m.isPerformanceVertexFunction) return nil;
+    NSString *msl = [NSString stringWithContentsOfFile:CachedMslPath(m, cacheDir) encoding:NSUTF8StringEncoding error:nil];
+    if (!msl) return IoFailure(m, @"cannot read the translated shader");
+    NSRegularExpression *binding = [NSRegularExpression regularExpressionWithPattern:@"\\[\\[buffer\\((\\d+)\\)"
+                                                                             options:0
+                                                                               error:nil];
+    for (NSTextCheckingResult *match in [binding matchesInString:msl options:0 range:NSMakeRange(0, msl.length)]) {
+        NSInteger buffer = [msl substringWithRange:[match rangeAtIndex:1]].integerValue;
+        if (buffer >= kFirstVertexStreamBuffer && buffer <= kLastVertexStreamBuffer)
+            return [NSString stringWithFormat:@"uses [[buffer(%ld)]]: buffers %d to %d belong to the vertex streams",
+                                              (long)buffer, kFirstVertexStreamBuffer, kLastVertexStreamBuffer];
+    }
     return nil;
 }
 
@@ -511,7 +655,7 @@ static BOOL WriteMslArchive(NSString *path, NSArray<MslModule *> *mods, NSString
     }];
     NSMutableData *entries = [NSMutableData data], *blob = [NSMutableData data];
     for (MslModule *m in sorted) {
-        NSString *src = [cacheDir stringByAppendingPathComponent:[m.name stringByAppendingPathExtension:@"metal"]];
+        NSString *src = CachedMslPath(m, cacheDir);
         NSData *text = [NSData dataWithContentsOfFile:src];
         if (!text.length) return *why = [@"Missing translated shader " stringByAppendingString:src], NO;
         unsigned long packed = z_compressBound(text.length);
@@ -536,11 +680,48 @@ static BOOL WriteMslArchive(NSString *path, NSArray<MslModule *> *mods, NSString
     PutU32(file, kMslArchiveRevision), PutU32(file, 0), PutU32(file, 0);
     [file appendData:entries];
     [file appendData:blob];
-    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    NSString *tmp = ProcessScratchPath(path);
     NSError *fsError = nil;
-    if (![file writeToFile:tmp options:0 error:&fsError] || !ReplaceItem(tmp, path, &fsError))
+    if (![file writeToFile:tmp options:0 error:&fsError] || !ReplaceFile(tmp, path, &fsError))
         return *why = fsError.localizedDescription ?: @"cannot write the MSL archive", NO;
     return YES;
+}
+
+static NSString *PerformancePackStamp(void) {
+    struct stat info;
+    if (stat(PerformancePackPath().fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) return @"";
+    return [NSString stringWithFormat:@"%lld %ld.%09ld", (long long)info.st_size, info.st_mtimespec.tv_sec,
+                                      info.st_mtimespec.tv_nsec];
+}
+
+static NSString *ArchivedPerformancePackStamp(void) {
+    return [NSString stringWithContentsOfFile:PerformanceStampPath() encoding:NSUTF8StringEncoding error:nil] ?: @"";
+}
+
+static void RecordPerformancePackStamp(NSString *stamp) {
+    if ([stamp isEqualToString:ArchivedPerformancePackStamp()]) return;
+    NSError *error = nil;
+    BOOL recorded = stamp.length
+                        ? [stamp writeToFile:PerformanceStampPath() atomically:YES encoding:NSUTF8StringEncoding error:&error]
+                        : [[NSFileManager defaultManager] removeItemAtPath:PerformanceStampPath() error:&error];
+    if (!recorded) LogText([NSString stringWithFormat:@"Cannot update %@: %@\n", PerformanceStampPath(), error.localizedDescription]);
+}
+
+static NSUInteger CountIoFailures(NSArray<MslModule *> *mods) {
+    NSUInteger count = 0;
+    for (MslModule *m in mods) count += m.failedOnIo;
+    return count;
+}
+
+static ShaderPack *ReadPerformancePack(NSMutableSet<NSNumber *> *seen, ProgressBlock progress) {
+    NSString *why = nil;
+    ShaderPack *pack = ReadShaderPack(PerformancePackPath(), seen, &why);
+    if (pack) return pack;
+    NSString *warning = [NSString stringWithFormat:@"Ignoring %@: %@", PerformancePackPath(), why];
+    LogText([warning stringByAppendingString:@"\n"]);
+    if (progress) progress(-1, warning);
+    fprintf(stderr, "Halo3Launcher: %s\n", warning.UTF8String);
+    return nil;
 }
 
 // Run after shaderpack produced the Xenos SPIR-V pack: writes <data>/shaders/halo3_xenos.msl.pack.
@@ -561,17 +742,22 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
         *error = SetupError(@"Metal Shader Translation Failed", @"Cannot load the system zlib (/usr/lib/libz.1.dylib).");
         return NO;
     }
-    uint32_t packCrc = 0;
-    NSUInteger skipped = 0;
     NSString *why = nil;
-    NSArray<MslModule *> *mods = ReadXenosPack(spirvPack, &packCrc, &skipped, &why);
-    if (!mods) {
+    NSString *performanceStamp = PerformancePackStamp();
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+    ShaderPack *xenos = ReadShaderPack(spirvPack, seen, &why);
+    if (!xenos) {
         *error = SetupError(@"Metal Shader Translation Failed", why);
         return NO;
     }
+    ShaderPack *performance = performanceStamp.length ? ReadPerformancePack(seen, progress) : nil;
+    NSArray<MslModule *> *mods = [xenos.modules arrayByAddingObjectsFromArray:performance.modules ?: @[]];
+    NSUInteger skipped = xenos.skipped + performance.skipped;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *cacheDir = [DataPath(@"shaders/msl-cache") stringByAppendingPathComponent:kMslCacheTag];
-    NSString *workDir = DataPath(@"shaders/msl-work.tmp");
+    NSString *work = [cacheDir stringByAppendingPathComponent:@"msl-work"], *workDir = ProcessScratchPath(work);
+    RemoveScratchOfDeadProcesses(work);
+    RemoveScratchOfDeadProcesses(MslArchivePath());
     [fm removeItemAtPath:workDir error:nil];
     NSError *fsError = nil;
     if (![fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:&fsError] ||
@@ -579,20 +765,19 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
         *error = SetupError(@"Cannot Create the Shader Cache", fsError.localizedDescription);
         return NO;
     }
-    ProgressBlock stage = StageProgress(progress, @"Translating Shaders for Metal", 0.95, 0.995);
     NSUInteger total = mods.count;
     __block NSUInteger done = 0;
     NSLock *lock = [NSLock new];
     dispatch_apply(total, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         @autoreleasepool {
             MslModule *m = mods[i];
-            m.error = TranslateModule(spirvCross, m, cacheDir, workDir);
+            m.error = TranslateModule(spirvCross, m, cacheDir, workDir) ?: VertexStreamBufferError(m, cacheDir);
             m.spirv = nil;
             [lock lock];
             NSUInteger n = ++done;
             [lock unlock];
             if (n % 64 == 0 || n == total) {
-                if (stage) stage((double)n / total, [NSString stringWithFormat:@"%lu/%lu", (unsigned long)n, (unsigned long)total]);
+                if (progress) progress((double)n / total, [NSString stringWithFormat:@"%lu/%lu", (unsigned long)n, (unsigned long)total]);
                 if (echo) printf("[%lu/%lu] Metal shaders\n", (unsigned long)n, (unsigned long)total), fflush(stdout);
             }
         }
@@ -603,7 +788,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
     NSMutableString *report = [NSMutableString string];
     for (MslModule *m in mods) {
         if (!m.error) [ok addObject:m];
-        else [report appendFormat:@"%@\tindex=%u\tstage=%s\tstep=translate\n    %@\n", m.name, m.index, SpirvStageName(m.model),
+        else [report appendFormat:@"%@\tindex=%@\tstage=%s\tstep=translate\n    %@\n", m.name, m.location, SpirvStageName(m.model),
                                   [m.error stringByReplacingOccurrencesOfString:@"\n" withString:@"\n    "]];
     }
     NSUInteger failed = total - ok.count;
@@ -616,6 +801,14 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
                                                    (unsigned long)skipped, -[start timeIntervalSinceNow]];
     LogText(summary);
     if (echo) fputs(summary.UTF8String, stdout);
+    NSUInteger lost = CountIoFailures(mods);
+    if (lost) {
+        *error = SetupError(@"Metal Shader Translation Failed",
+                            [NSString stringWithFormat:@"%lu of %lu shaders were not translated because their files "
+                                                       @"could not be read or written. Try again. See %@.",
+                                                       (unsigned long)lost, (unsigned long)total, reportPath]);
+        return NO;
+    }
     // Tolerate a few untranslatable modules (those draws are skipped); refuse a mostly broken translation.
     if (!ok.count || failed * 20 > total) {
         *error = SetupError(@"Metal Shader Translation Failed",
@@ -623,10 +816,11 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
                                                        (unsigned long)failed, (unsigned long)total, reportPath]);
         return NO;
     }
-    if (!WriteMslArchive(MslArchivePath(), ok, cacheDir, packCrc, &why)) {
+    if (!WriteMslArchive(MslArchivePath(), ok, cacheDir, xenos.tableCrc, &why)) {
         *error = SetupError(@"Cannot Save the Metal Shaders", why);
         return NO;
     }
+    RecordPerformancePackStamp(performanceStamp);
     return YES;
 }
 
@@ -642,15 +836,23 @@ static uint32_t MslArchiveRevision(void) {
     return magic == 0x534D3348 ? revision : 0;
 }
 
+static BOOL IsMslArchiveCurrent(void) {
+    return MslArchiveRevision() >= kMslArchiveRevision &&
+           [ArchivedPerformancePackStamp() isEqualToString:PerformancePackStamp()];
+}
+
 // An archive from an older setup lacks modules the game now draws (revision 3: the water's tessellation evaluation
-// shaders): it is translated again from the installed SPIR-V pack before launching (seconds, no disc access). On
-// failure the old archive stays and the game runs without those modules.
-static void RefreshMslArchive(void) {
-    if (MslArchiveRevision() >= kMslArchiveRevision || FileSize(PackPath()) == 0) return;
+// shaders), and one built before the Performance pack was installed, replaced or removed does not match it: it is
+// translated again from the installed SPIR-V packs before launching (seconds, no disc access). On failure the old
+// archive stays and the game runs without those modules.
+static BOOL RefreshMslArchive(ProgressBlock progress) {
+    if (IsMslArchiveCurrent() || FileSize(PackPath()) == 0) return YES;
     NSError *error = nil;
-    if (!runMetalShaderStep(nil, nil, PackPath(), nil, NO, &error))
-        fprintf(stderr, "Halo3Launcher: could not update the Metal shaders: %s\n",
-                error.localizedRecoverySuggestion.UTF8String ?: error.localizedDescription.UTF8String ?: "?");
+    ProgressBlock stage = StageProgress(progress, kMetalStageLabel, 0, 1);
+    if (runMetalShaderStep(nil, nil, PackPath(), stage, NO, &error)) return YES;
+    fprintf(stderr, "Halo3Launcher: could not update the Metal shaders: %s\n",
+            error.localizedRecoverySuggestion.UTF8String ?: error.localizedDescription.UTF8String ?: "?");
+    return NO;
 }
 
 // Returns the disc path recorded in setup.ready, or nil with *error set.
@@ -691,7 +893,7 @@ static NSString *PerformSetup(NSString *input, ProgressBlock progress, BOOL echo
             return nil;
         }
         disc = DataPath(@"disc");
-        if (!ReplaceItem(tmp, disc, &fsError)) {
+        if (!ReplaceDirectory(tmp, disc, &fsError)) {
             *error = SetupError(@"Cannot Publish the Disc Folder", fsError.localizedDescription);
             return nil;
         }
@@ -710,7 +912,7 @@ static NSString *PerformSetup(NSString *input, ProgressBlock progress, BOOL echo
     [fm removeItemAtPath:peTmp error:nil];
     ToolResult *r = RunTool(ToolPath(@"xex2pe"), @[ [disc stringByAppendingPathComponent:@"default.xex"], peTmp ],
                             StageProgress(progress, @"Unpacking default.xex", base, base + 0.03), echo);
-    if (r.status != 0 || FileSize(peTmp) == 0 || !ReplaceItem(peTmp, pe, &fsError)) {
+    if (r.status != 0 || FileSize(peTmp) == 0 || !ReplaceFile(peTmp, pe, &fsError)) {
         *error = SetupError(@"XEX Unpack Failed", r.status != 0 && r.tail.length
                                                       ? r.tail
                                                       : @"Failed to unpack a valid retail executable. See setup.log.");
@@ -726,15 +928,15 @@ static NSString *PerformSetup(NSString *input, ProgressBlock progress, BOOL echo
                 @[ @"--xenos", @"--xenos-abi", kXenosAbi, @"--all", @"--progress", @"--executable", pe, @"--maps-dir",
                    [disc stringByAppendingPathComponent:@"maps"], @"--out", packTmp, @"-j", jobs ],
                 StageProgress(progress, @"Compiling Xbox 360 Shaders", base + 0.03, 0.95), echo);
-    if (r.status != 0 || FileSize(packTmp) == 0 || !ReplaceItem(packTmp, pack, &fsError)) {
+    if (r.status != 0 || FileSize(packTmp) == 0 || !ReplaceFile(packTmp, pack, &fsError)) {
         *error = SetupError(@"Shader Compilation Failed",
                             r.status != 0 && r.tail.length ? r.tail
                                                            : @"Could not compile Xbox 360 shaders. See setup.log.");
         return nil;
     }
-    if (FileExists(manifestTmp)) ReplaceItem(manifestTmp, [pack stringByAppendingString:@".tsv"], nil);
+    if (FileExists(manifestTmp)) ReplaceFile(manifestTmp, [pack stringByAppendingString:@".tsv"], nil);
 
-    if (!runMetalShaderStep(disc, pe, pack, progress, echo, error)) return nil;
+    if (!runMetalShaderStep(disc, pe, pack, StageProgress(progress, kMetalStageLabel, 0.95, 0.995), echo, error)) return nil;
 
     NSDictionary *plist = @{ @"DiscPath" : disc, @"Source" : source, @"SetupVersion" : kSetupVersion };
     NSString *ready = [NSString stringWithFormat:@"%@\n%@\n", kSetupVersion, disc];
@@ -977,7 +1179,7 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
         return;
     }
     if (!self.documentDelivered && self.autoLaunch && ReadyDiscPath()) {
-        [self play:nil];   // execs the game; on failure it shows the window with the error
+        [self play:nil];   // execs the game, after a shader update when one is due; on failure shows the window with the error
         return;
     }
     [self showWindow];
@@ -1068,13 +1270,15 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
     [self.log scrollToEndOfDocument:nil];
 }
 
-- (void)runSetup:(NSString *)path {
+- (void)beginWork {
     self.busy = YES;
     self.status.stringValue = @"Preparing…";
     self.bar.doubleValue = 0;
     [self refreshButtons];
-    [self appendLog:[NSString stringWithFormat:@"Source: %@", path]];
-    ProgressBlock progress = ^(double fraction, NSString *message) {
+}
+
+- (ProgressBlock)windowProgress {
+    return ^(double fraction, NSString *message) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (fraction >= 0) {
                 self.bar.doubleValue = fraction;
@@ -1084,6 +1288,12 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
             }
         });
     };
+}
+
+- (void)runSetup:(NSString *)path {
+    [self beginWork];
+    [self appendLog:[NSString stringWithFormat:@"Source: %@", path]];
+    ProgressBlock progress = [self windowProgress];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         NSString *disc = PerformSetup(path, progress, NO, &error);
@@ -1116,8 +1326,26 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
 - (void)play:(id)sender {
     NSString *disc = ReadyDiscPath();
     if (!disc) return;
+    if (IsMslArchiveCurrent()) [self launchGame:disc];
+    else [self refreshShadersThenLaunchGame:disc];
+}
+
+- (void)refreshShadersThenLaunchGame:(NSString *)disc {
+    [self beginWork];
+    [self showWindow];
+    ProgressBlock progress = [self windowProgress];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        RefreshMslArchive(progress);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            [self refreshButtons];
+            [self launchGame:disc];
+        });
+    });
+}
+
+- (void)launchGame:(NSString *)disc {
     [self.window orderOut:nil];
-    RefreshMslArchive();
     NSString *failure = ExecGame(PrepareLaunch(disc, self.gameArgs));
     [self.window makeKeyAndOrderFront:nil];
     [self showError:SetupError(@"Could Not Start Halo 3", failure)];
@@ -1131,7 +1359,8 @@ static int Usage(void) {
     fprintf(stderr, "usage: Halo3Launcher [game args...]\n"
                     "       Halo3Launcher --setup-only <iso-or-disc-dir> [--data <dir>]\n"
                     "       Halo3Launcher --print-launch [--data <dir>] [game args...]\n"
-                    "       Halo3Launcher --validate-disc <iso-or-disc-dir>\n");
+                    "       Halo3Launcher --validate-disc <iso-or-disc-dir>\n"
+                    "       Halo3Launcher --refresh-shaders [--data <dir>]\n");
     return 2;
 }
 
@@ -1139,7 +1368,7 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *all = [NSProcessInfo processInfo].arguments;
         NSString *setupInput = nil, *validateInput = nil;
-        BOOL setupOnly = NO, printLaunch = NO;
+        BOOL setupOnly = NO, printLaunch = NO, refreshShaders = NO;
         NSMutableArray<NSString *> *gameArgs = [NSMutableArray array];
         g_dataDir = DefaultDataDir();
         for (NSUInteger i = 1; i < all.count; ++i) {
@@ -1154,6 +1383,8 @@ int main(int argc, const char *argv[]) {
                 g_dataOverride = YES;
             } else if ([arg isEqualToString:@"--print-launch"]) {
                 printLaunch = YES;
+            } else if ([arg isEqualToString:@"--refresh-shaders"]) {
+                refreshShaders = YES;
             } else if ([arg isEqualToString:@"--validate-disc"]) {
                 if (++i >= all.count) return Usage();
                 validateInput = all[i];
@@ -1184,6 +1415,8 @@ int main(int argc, const char *argv[]) {
             printf("Halo3Launcher: setup complete (disc %s, data %s)\n", disc.UTF8String, g_dataDir.UTF8String);
             return 0;
         }
+
+        if (refreshShaders) return RefreshMslArchive(nil) ? 0 : 1;
 
         BOOL forceSetup = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
         NSString *disc = forceSetup ? nil : ReadyDiscPath();
