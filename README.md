@@ -23,6 +23,13 @@ Settings save automatically to `halo3.ini` under `~/Library/Application Support/
 
 Frame rate (`[display] fps_cap` in `halo3.ini`, **Start Menu > Settings > FPS Cap**, `HALO3_FPS`, `--fps`): the default `0` leaves it unlocked, with vsync `auto` on, so frames come as fast as the GPU and the display allow. `30` locks it: the game's frame clock follows the display's refresh (a display link) and every frame is shown for exactly two refreshes of a 60 Hz panel (33.3 ms), with no judder as long as the GPU keeps each frame under 33.3 ms. A cap that divides the refresh (60 on 60 Hz, 60 or 120 on 120 Hz) is paced the same way. `HALO3_DISPLAY_CLOCK=0` goes back to the software frame clock.
 
+Shader packs: the game draws with the Xenos pack that first-run setup builds (`shaders/halo3_shaders.pack` under `~/Library/Application Support/Halo3/`). An optional **Performance pack** (shader pack version 2) goes in `~/Library/Application Support/Halo3/shaders/halo3_shaders_performance.pack`. The launcher translates it to Metal at the next **Play**, into the same archive as the Xenos shaders (`shaders/halo3_xenos.msl.pack`), and again after the file is replaced or removed. With the Xenos pack installed the game still selects Xenos: the Performance pack draws only when `HALO3_SHADER_PACK` or `[paths] shaders_pack` in `halo3.ini` names its file (a relative path is taken from `halo3.ini`'s folder):
+
+```ini
+[paths]
+shaders_pack = shaders/halo3_shaders_performance.pack
+```
+
 Common CLI flags (pass `--help` for all options):
 
 | Flag | Description |
@@ -60,6 +67,29 @@ odin build port/tools/shaderpack -o:speed -out:build-pc/shaderpack
 build-pc/shaderpack --xenos --xenos-abi 5 --all --executable /path/to/default.pe \
   --maps-dir /path/to/maps --out halo3_shaders_xenos.pack
 ```
+
+Metal shader archive from shader packs (the launcher does this itself at setup and at **Play**). `--pack` is repeatable: one archive then holds the modules of the Xenos pack (version 3, ABI 5) and of a Performance pack (version 2). Needs `spirv-cross` (`brew install spirv-cross`, or `--spirv-cross PATH`):
+
+```bash
+python3 port/tools/metal/shaders.py --pack halo3_shaders_xenos.pack \
+  --pack halo3_shaders_performance.pack --msl-archive halo3_xenos.msl.pack
+```
+
+Tests of the shader tools, on synthetic packs (no game data):
+
+```bash
+python3 port/tools/metal/shaders_test.py               # shaders.py
+python3 port/packaging/macos/launcher_shaders_test.py  # builds the launcher (build-launcher.sh) and runs its shader step
+```
+
+Each `port/tools/metal/*_test.sh` script compiles one renderer test with `clang++` (`CXX` overrides it) and runs it:
+
+| Script | Arguments |
+|---|---|
+| `pack_frontend_test.sh`, `pack_pipeline_test.sh`, `pack_vertex_test.sh`, `readback_test.sh` | none |
+| `pack_fragment_test.sh` | optional: a directory of `.metal` modules to check |
+| `pack_backend_test.sh` | a version 2 pack and an MSL archive (`shaders.py --msl-archive`) |
+| `vertex_fetch_test.sh` | a directory of `.metal` modules (the `msl3` folder of a `shaders.py --cache` directory) |
 
 ## Repository Layout
 
