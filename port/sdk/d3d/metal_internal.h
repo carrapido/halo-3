@@ -313,7 +313,7 @@ struct MetalFrame {
     std::atomic<uint32_t> failed{0};    // the slot's command buffer ended in error (completion handler)
     MetalRing upload;                   // metal_upload_alloc
     MetalRing staging;                  // metal_staging_alloc (in-frame image uploads)
-    std::atomic<float> gpu_ms{-1.0f};   // GPU time of the slot's last frame (uploads + frame), < 0 unknown
+    std::atomic<float> gpu_ms{-1.0f};   // time any command buffer of the slot's last frame ran, < 0 unknown
     id<MTLCommandBuffer> readback_prefix;
     id<MTLCommandBuffer> readback_prefix_uploads;
 };
@@ -325,7 +325,7 @@ struct s_metal_frame_timings {
     float cpu_frame_ms;         // last interval between two frame_begin calls (the frame period)
     float cpu_record_ms;        // last frame_begin .. frame_end (recording, incl. the frontend's work)
     float cpu_wait_ms;          // last time frame_begin blocked on the GPU (GPU-bound when large)
-    float gpu_frame_ms;         // last finished frame's GPU time (upload + frame command buffers)
+    float gpu_frame_ms;         // time any command buffer of the last finished frame ran (overlaps count once)
     float avg_cpu_frame_ms;     // exponential averages (1/16) of the above
     float avg_cpu_record_ms;
     float avg_cpu_wait_ms;
@@ -339,6 +339,7 @@ struct s_metal_frame_timings {
 struct MetalPipelineState;  // metal_pipeline.mm (T8b)
 struct MetalCommandState;   // metal_commands.mm (T8c)
 struct MetalPresentState;   // metal_present.mm (T8d)
+struct MetalPassTrace;
 
 // The backend object (s_gpu_backend * is a MetalBackend *).
 struct MetalBackend {
@@ -386,6 +387,8 @@ struct MetalBackend {
     uint64_t frame_begun_ns;            // CPU time of the last frame_begin (after its wait)
     uint64_t previous_begin_ns;         // CPU time of the frame_begin before it
     uint32_t stats_log;                 // HALO3_METAL_STATS: log the timings every 120 frames
+    uint32_t pass_trace_period;
+    MetalPassTrace *pass_trace;
     MetalFrameHistory *history;         // frame-time distribution / CSV (HALO3_METAL_STATS, _STATS_FILE; else NULL)
     std::atomic<uint32_t> pipelines_created{0}; // gpu_pipelines_created (T8b increments)
     uint32_t occlusion_active;          // an occlusion query is open (T8c sets it)

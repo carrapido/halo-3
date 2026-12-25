@@ -5,6 +5,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Foundation/Foundation.h>
 #include "metal_internal.h"
+#include "metal_pass_trace.h"
 #include "../../shaders/shader_pack.h"
 #include <memory>
 #include <new>
@@ -160,7 +161,7 @@ id<MTLBlitCommandEncoder> metal_blit_encoder(MetalBackend &b)
         return nil;
     if (b.blit_encoder == nil) {
         metal_end_encoders(b);
-        b.blit_encoder = [b.command_buffer blitCommandEncoder];
+        b.blit_encoder = metal_new_blit_encoder(b);
     }
     return b.blit_encoder;
 }
@@ -171,7 +172,7 @@ id<MTLComputeCommandEncoder> metal_compute_encoder(MetalBackend &b)
         return nil;
     if (b.compute_encoder == nil) {
         metal_end_encoders(b);
-        b.compute_encoder = [b.command_buffer computeCommandEncoder];
+        b.compute_encoder = metal_new_compute_encoder(b);
     }
     return b.compute_encoder;
 }
@@ -188,9 +189,10 @@ id<MTLBlitCommandEncoder> metal_upload_blit_encoder(MetalBackend &b)
         if (b.upload_command_buffer == nil)
             return nil;
         b.upload_command_buffer.label = @"halo3 uploads";
-        b.upload_encoder = [b.upload_command_buffer blitCommandEncoder];
+        b.upload_encoder = metal_new_upload_encoder(b);
     }
     __atomic_fetch_add(&b.stats.deferred_uploads, 1u, __ATOMIC_RELAXED);
+    metal_note_upload(b);
     return b.upload_encoder;
 }
 
@@ -676,6 +678,7 @@ void op_destroy(s_gpu_backend *gpu)
         [last commit];
         dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, (int64_t)k_metal_wait_timeout_ms * (int64_t)NSEC_PER_MSEC));
     }
+    delete b->pass_trace;
     metal_present_shutdown(*b);
     metal_commands_shutdown(*b);
     metal_pipeline_shutdown(*b);
@@ -702,8 +705,8 @@ uint32_t op_pipelines_created(const s_gpu_backend *gpu) { return metal(gpu).pipe
 uint32_t op_frame_index(const s_gpu_backend *gpu) { return metal(gpu).frame_index; }
 uint32_t op_view_epoch(const s_gpu_backend *gpu) { return metal(gpu).view_epoch.load(); }
 
-// gpu_frame_ms: the last finished frame's GPU time (GPUEndTime - GPUStartTime of its upload and frame command
-// buffers); the CPU side is in metal_gpu_frame_timings.
+// gpu_frame_ms: how long at least one command buffer of the last finished frame was running (GPUStartTime ..
+// GPUEndTime, overlaps counted once); the CPU side is in metal_gpu_frame_timings.
 void op_get_stats(const s_gpu_backend *gpu, s_gpu_stats *out)
 {
     const MetalBackend &b = metal(gpu);
@@ -769,6 +772,7 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
     frame.failed.store(0, std::memory_order_relaxed);
     frame.readback_prefix = nil;
     frame.readback_prefix_uploads = nil;
+    b.pass_trace = metal_pass_trace_begin(b, frame.serial, b.frames[(slot + b.frame_count - 1) % b.frame_count].submitted);
     b.drawable_presented = 0;
     b.recording = 1;
     // CPU timings
@@ -823,15 +827,36 @@ id<MTLCommandBuffer> commit_uploads(MetalBackend &b)
     return uploads;
 }
 
-void account_earlier_part(id<MTLCommandBuffer> part, double &ms, bool &failed, NSError *__strong &error)
+void account_failure(id<MTLCommandBuffer> part, bool &failed, NSError *__strong &error)
 {
-    if (part.status == MTLCommandBufferStatusCompleted)
-        ms += (part.GPUEndTime - part.GPUStartTime) * 1000.0;
     if (part.status != MTLCommandBufferStatusError)
         return;
     failed = true;
     if (error == nil)
         error = part.error;
+}
+
+NSArray<id<MTLCommandBuffer>> *parts_before_last(const MetalFrame &frame, id<MTLCommandBuffer> uploads)
+{
+    NSMutableArray<id<MTLCommandBuffer>> *parts = [NSMutableArray array];
+    for (id<MTLCommandBuffer> part : {frame.readback_prefix_uploads, frame.readback_prefix, uploads})
+        if (part != nil)
+            [parts addObject:part];
+    return parts;
+}
+
+double covered_ms(NSArray<id<MTLCommandBuffer>> *parts)
+{
+    std::vector<std::pair<double, double>> runs;
+    for (id<MTLCommandBuffer> part in parts)
+        runs.push_back({part.GPUStartTime, part.GPUEndTime});
+    std::sort(runs.begin(), runs.end());
+    double covered = 0.0, covered_until = 0.0;
+    for (const auto &[start, end] : runs) {
+        covered += std::max(0.0, end - std::max(start, covered_until));
+        covered_until = std::max(covered_until, end);
+    }
+    return covered * 1000.0;
 }
 
 // Ends the open encoders, commits the frame's uploads, schedules the acquired drawable (when present was not called
@@ -848,21 +873,22 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     metal_commands_frame_end(b, slot);
     metal_end_encoders(b);
     id<MTLCommandBuffer> uploads = commit_uploads(b);
-    id<MTLCommandBuffer> readback_prefix = frame->readback_prefix;
-    id<MTLCommandBuffer> readback_prefix_uploads = frame->readback_prefix_uploads;
+    NSArray<id<MTLCommandBuffer>> *earlier_parts = parts_before_last(*frame, uploads);
     id<MTLCommandBuffer> commands = b.command_buffer;
     metal_schedule_present(b, commands); // when present was not called inside the frame (the frontend's order)
     const uint64_t serial = frame->serial;
     [commands encodeSignalEvent:b.frame_event value:serial];
     MetalBackend *backend = &b;
     MetalFrameHistory *history = b.history;
+    MetalPassTrace *pass_trace = b.pass_trace;
+    b.pass_trace = nullptr;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
+        NSArray<id<MTLCommandBuffer>> *parts = [earlier_parts arrayByAddingObject:done];
+        const double ms = covered_ms(parts);
         bool failed = done.status == MTLCommandBufferStatusError;
         NSError *error = done.error;
-        account_earlier_part(uploads, ms, failed, error);
-        account_earlier_part(readback_prefix, ms, failed, error);
-        account_earlier_part(readback_prefix_uploads, ms, failed, error);
+        for (id<MTLCommandBuffer> part in earlier_parts.reverseObjectEnumerator)
+            account_failure(part, failed, error);
         if (failed) {
             frame->failed.store(1, std::memory_order_release);
             metal_log(*backend, "metal: frame %llu failed: %s", (unsigned long long)serial,
@@ -883,6 +909,8 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             if (r.serial == serial)
                 r.gpu_ms.store(gpu_ms, std::memory_order_relaxed);
         }
+        if (pass_trace != nullptr)
+            metal_pass_trace_finish(*backend, pass_trace, parts, ms);
         // last: what was retired up to this frame may be released from now on (the uploads were committed first)
         note_completed(*backend, serial);
     }];
@@ -1216,6 +1244,7 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     const char *stats = getenv("HALO3_METAL_STATS");
     b.stats_log = stats != nullptr && stats[0] != '\0' && stats[0] != '0' ? 1u : 0u;
     b.history = history_create(b, b.stats_log != 0);
+    b.pass_trace_period = metal_pass_trace_period(b);
     b.pacing = 1;
     b.display_hz = 60;
     b.display_sync = -1;

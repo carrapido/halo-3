@@ -10,6 +10,7 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include "metal_bind.h"
+#include "metal_pass_trace.h"
 #include "../../shaders/xenos_spirv_abi.h"
 #include <atomic>
 #include <deque>
@@ -430,6 +431,7 @@ id<MTLBlitCommandEncoder> blit_encoder(MetalBackend &b, MetalCommandState &c, id
                                                    : encoder.label;
     }
     c.blits++;
+    metal_note_copy(b, destination);
     return encoder;
 }
 
@@ -787,7 +789,7 @@ id<MTLRenderCommandEncoder> render_encoder(MetalBackend &b, MetalCommandState &c
     c.pass_pending = 0;
     if (!b.rendering || !b.recording || b.command_buffer == nil || b.compute_encoder != nil || b.blit_encoder != nil)
         return nil;
-    id<MTLRenderCommandEncoder> encoder = [b.command_buffer renderCommandEncoderWithDescriptor:c.pass];
+    id<MTLRenderCommandEncoder> encoder = metal_new_render_encoder(b, c.pass, c.color_count != 0 ? "render_pass" : "depth_pass");
     if (encoder == nil) {
         metal_log(b, "metal: no render encoder (%ux%u)", b.rendering_width, b.rendering_height);
         return nil;
@@ -1177,7 +1179,7 @@ bool copy_draw(MetalBackend &b, MetalCommandState &c, MetalImage *source, int32_
     pass.colorAttachments[0].slice = layer;
     pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> encoder = [b.command_buffer renderCommandEncoderWithDescriptor:pass];
+    id<MTLRenderCommandEncoder> encoder = metal_new_render_encoder(b, pass, "copy_draw");
     if (encoder == nil)
         return false;
     if (g_debug_label > 0)
@@ -1199,6 +1201,7 @@ bool copy_draw(MetalBackend &b, MetalCommandState &c, MetalImage *source, int32_
     [encoder setFragmentTexture:source->sampled_texture != nil ? source->sampled_texture : source->texture atIndex:0];
     [encoder setFragmentSamplerState:c.point_sampler atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    metal_note_shader_work(b, 0);
     [encoder endEncoding];
     return true;
 }
@@ -1895,6 +1898,7 @@ bool tess_convert_factors(MetalBackend &b, MetalCommandState &c, const TessSourc
         [encoder updateFence:c.fence];
         c.fence_pending = 1;
         c.dispatches++;
+        metal_note_shader_work(b, 0);
     }
     metal_end_encoders(b);
     c.computing = ComputeCache{};
@@ -1926,6 +1930,7 @@ void draw_patches(MetalBackend &b, MetalCommandState &c, const TessSource &sourc
         return;
     }
     c.draws++;
+    metal_note_shader_work(b, p->hashes[1]);
     c.tess_draws++;
     c.tess_patches += patches;
     if (g_debug_label > 0 && g_debug_text.size() < 2000) {
@@ -1999,6 +2004,7 @@ void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_co
         return;
     }
     c.draws++;
+    metal_note_shader_work(b, c.graphics.pipeline->hashes[1]);
     if (g_debug_label > 0 && g_debug_text.size() < 2000) {
         char t[80]; snprintf(t, sizeof(t), "[%llx/%llx n%u i%u]", (unsigned long long)c.graphics.pipeline->hashes[0] & 0xffff,
                              (unsigned long long)c.graphics.pipeline->hashes[1], vertex_count, instance_count);
@@ -2028,6 +2034,7 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
         return;
     }
     c.draws++;
+    metal_note_shader_work(b, c.graphics.pipeline->hashes[1]);
     const uint32_t size = c.index_type == MTLIndexTypeUInt32 ? 4u : 2u;
     if (g_debug_label > 0 && g_debug_text.size() < 2000) {
         char t[80]; snprintf(t, sizeof(t), "[%llx/%llx x%u i%u]", (unsigned long long)c.graphics.pipeline->hashes[0] & 0xffff,
@@ -2095,6 +2102,7 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
     else if (!bind_pack_kernel(c, encoder, *p))
         return;
     c.dispatches++;
+    metal_note_shader_work(b, p->hashes[0]);
     [encoder dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
             threadsPerThreadgroup:p->threads];
     // memexport writes by address: later encoders wait for them
