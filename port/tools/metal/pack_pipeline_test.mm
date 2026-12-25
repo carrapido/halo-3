@@ -300,8 +300,8 @@ void test_mixed_argument_buffer()
     const Picture picture = render(pipeline.state, ^(id<MTLRenderCommandEncoder> encoder) {
         MetalPackResidency residency;
         metal_pack_begin_encoder(residency);
-        if (expect(metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *bound), "the fragment stage binds"))
-            draw_triangle(encoder);
+        metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *bound);
+        draw_triangle(encoder);
     });
     expect_color(picture.pixel[0][0], {2, 16, 32, 64}, "constant and storage buffers");
     expect_color(picture.pixel[1][0], {6, 7, 8, 1}, "texture array and sampler");
@@ -379,10 +379,9 @@ void test_stages_with_different_layouts()
     const Picture picture = render(pipeline.state, ^(id<MTLRenderCommandEncoder> encoder) {
         MetalPackResidency residency;
         metal_pack_begin_encoder(residency);
-        const bool is_bound = metal_pack_bind_vertex(encoder, residency, pipeline.vertex, *vertex_bound) &&
-                              metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *fragment_bound);
-        if (expect(is_bound, "both stages bind"))
-            draw_triangle(encoder);
+        metal_pack_bind_vertex(encoder, residency, pipeline.vertex, *vertex_bound);
+        metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *fragment_bound);
+        draw_triangle(encoder);
     });
     expect_color(picture.pixel[0][0], {2, 3, 4, 21}, "the vertex stage's bindings");
     expect_color(picture.pixel[1][0], {22, 23, 1, 3}, "the fragment stage's bindings");
@@ -425,8 +424,8 @@ void test_unbound_binding()
     const Picture picture = render(pipeline.state, ^(id<MTLRenderCommandEncoder> encoder) {
         MetalPackResidency residency;
         metal_pack_begin_encoder(residency);
-        if (expect(metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *bound), "the fragment stage binds"))
-            draw_triangle(encoder);
+        metal_pack_bind_fragment(encoder, residency, pipeline.fragment, *bound);
+        draw_triangle(encoder);
     });
     expect_color(picture.pixel[0][0], {2, 22, 30, 40}, "a null texture for the unbound binding");
 }
@@ -475,8 +474,8 @@ void test_group_rewritten_between_draws()
         metal_pack_group_reset(group);
         for (uint32_t draw = 0; draw < 2; draw++) {
             const bool is_written = write_buffer(group, 0, tint[draw]) && write_texture(group, 100, image[draw]);
-            if (expect(is_written && metal_pack_bind_fragment(encoder, residency, pipeline.fragment, group),
-                       "draw " + std::to_string(draw) + " binds"))
+            metal_pack_bind_fragment(encoder, residency, pipeline.fragment, group);
+            if (expect(is_written, "draw " + std::to_string(draw) + " has its bindings"))
                 draw_pixel(encoder, draw);
         }
         metal_pack_group_reset(group);
@@ -967,8 +966,8 @@ void dispatch_threads(id<MTLComputePipelineState> state, const MetalPackLayout &
     MetalPackResidency residency;
     metal_pack_begin_encoder(residency);
     [encoder setComputePipelineState:state];
-    if (expect(metal_pack_bind_kernel(encoder, residency, layout, group), "the kernel binds"))
-        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:threadgroup];
+    metal_pack_bind_kernel(encoder, residency, layout, group);
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:threadgroup];
     [encoder endEncoding];
     finish(commands);
 }

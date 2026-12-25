@@ -337,8 +337,9 @@ void PORT_MS_ABI port_gpu_draw(const struct s_port_gpu_draw *draw, uint64_t dirt
 /* D3DDevice_DrawIndexedTessellatedVertices: `index_count` patches from `start_index` of the draw's index buffer
  * (D3DTM_ADAPTIVE: it holds the per-edge factors, three a triangle patch), numbered from base_patch; mode
  * D3DRS_TESSELLATIONMODE, levels D3DRS_MIN/MAXTESSELLATIONLEVEL. Only adaptive triangle patches are drawn. Version 2
- * pack: Halo 3's water patches (a vertex shader of vertex type water) expanded on the CPU into the vertices Bungie's
- * DX11 water shaders read (gpu_device.cpp, "Halo 3 water"). Version 3 pack: the tessellator, the factors as its
+ * pack: Halo 3's water patches (a vertex shader of vertex type water) packed as the patches Bungie's DX11 hull and
+ * domain shaders read, or, without them or a tessellator, expanded on the CPU into the vertices their water vertex
+ * shaders read (gpu_device.cpp, "Halo 3 water"). Version 3 pack: the tessellator, the factors as its
  * index buffer, the retail vertex shader as the evaluation stage. */
 void PORT_MS_ABI port_gpu_draw_tessellated(const struct s_port_gpu_draw *draw, uint64_t dirty_mask,
                                           uint32_t primitive_type, int base_patch, uint32_t start_index,

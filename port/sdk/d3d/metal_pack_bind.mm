@@ -91,25 +91,22 @@ uint32_t metal_pack_missing_uses(MetalPackResidency &residency, id<MTLResource> 
     return entry.uses;
 }
 
-bool metal_pack_bind_vertex(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_vertex(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
                             const MetalPackLayout &layout, const MetalPackGroup &group)
 {
     bind_stage(encoder, residency, layout, group, k_metal_pack_use_vertex);
-    return true;
 }
 
-bool metal_pack_bind_fragment(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_fragment(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
                               const MetalPackLayout &layout, const MetalPackGroup &group)
 {
     bind_stage(encoder, residency, layout, group, k_metal_pack_use_fragment);
-    return true;
 }
 
-bool metal_pack_bind_kernel(id<MTLComputeCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_kernel(id<MTLComputeCommandEncoder> encoder, MetalPackResidency &residency,
                             const MetalPackLayout &layout, const MetalPackGroup &group)
 {
     bind_stage(encoder, residency, layout, group, k_metal_pack_use_kernel);
-    return true;
 }
 
 void metal_pack_bind_null_vertex_buffer(id<MTLRenderCommandEncoder> encoder, uint32_t buffer_index)

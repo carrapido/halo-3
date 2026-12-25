@@ -43,8 +43,8 @@ prewarmed_count() {
 
 "${CXX:-clang++}" "${game_flags[@]}" -fno-threadsafe-statics -fobjc-arc "$here/pack_backend_test.mm" \
   "$port"/sdk/d3d/metal_*.mm "$port/sdk/d3d/gpu_backend.cpp" "$port/sdk/d3d/xenos_vertex.cpp" \
-  "$port/data/geometry_swap.cpp" "$port/shaders/shader_pack.cpp" -framework Foundation -framework Metal \
-  -framework QuartzCore -framework AppKit -lz -Wl,-dead_strip -Wl,-undefined,dynamic_lookup \
+  "$port/data/geometry_swap.cpp" "$port/shaders/shader_pack.cpp" "$here/pack_inflate.cpp" -framework Foundation \
+  -framework Metal -framework QuartzCore -framework AppKit -lz -Wl,-dead_strip -Wl,-undefined,dynamic_lookup \
   -o "$work/pack_backend_test"
 export HALO3_METAL_MSL_ARCHIVE="$archive" HALO3_METAL_CACHE_DIR="$work/caches" HALO3_DATA="$work/data"
 export HALO3_METAL_BINARY_ARCHIVE=${HALO3_METAL_BINARY_ARCHIVE:-0}
@@ -59,5 +59,5 @@ tear_list
 run_test torn
 [ "$(partial_record_bytes)" -eq 0 ] || fail "a run that appends to a torn list leaves whole records"
 run_test mended
-[ "$(prewarmed_count mended)" -ge "$(prewarmed_count second)" ] ||
+[ "$(prewarmed_count mended)" -eq "$(prewarmed_count second)" ] ||
   fail "the run after a torn list prewarms $(prewarmed_count mended), not the $(prewarmed_count second) of a whole list"

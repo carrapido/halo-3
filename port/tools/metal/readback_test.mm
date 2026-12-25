@@ -12,16 +12,8 @@
 #include <thread>
 #include <time.h>
 #include <vector>
-#include <zlib.h>
 
 #include "../../sdk/d3d/metal_internal.h"
-
-struct PackStream {
-    const uint8_t *next_in;
-    uint32_t avail_in, total_in;
-    uint8_t *next_out;
-    uint32_t avail_out, total_out;
-};
 
 static std::vector<std::string> g_log;
 static std::mutex g_log_lock;
@@ -34,21 +26,6 @@ static void keep_log_line(const char *text)
 }
 
 extern "C" {
-int PORT_MS_ABI z_inflateInit2_(PackStream *stream, int, const char *, int)
-{
-    stream->total_out = 0;
-    return Z_OK;
-}
-int PORT_MS_ABI z_inflate(PackStream *stream, int)
-{
-    uLongf bytes = stream->avail_out;
-    const int result = uncompress(stream->next_out, &bytes, stream->next_in, stream->avail_in);
-    stream->total_out = (uint32_t)bytes;
-    stream->avail_out -= (uint32_t)bytes;
-    stream->avail_in = 0;
-    return result == Z_OK ? Z_STREAM_END : result;
-}
-int PORT_MS_ABI z_inflateEnd(PackStream *) { return Z_OK; }
 int port_window_is_focused(void) { return 1; }
 void port_write_error(const char *text) { keep_log_line(text); }
 unsigned long port_config_revision(void) { return 0; }

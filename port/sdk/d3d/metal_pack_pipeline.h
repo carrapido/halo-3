@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <vector>
+
 #include "gpu_backend.h"
 #include "xenos_vertex.h"
 
@@ -14,6 +16,11 @@ constexpr uint32_t k_metal_stage_locations = 32;
 struct MetalStageInterface {
     uint8_t components[k_metal_stage_locations] = {};
     uint32_t color_outputs = 0;
+};
+
+struct MetalStageAttribute {
+    NSString *name;
+    uint32_t location;
 };
 
 struct MetalPackFragmentConstants {
@@ -36,6 +43,8 @@ NSRange metal_struct_body(NSString *source, NSString *struct_name);
 
 MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_name);
 
+std::vector<MetalStageAttribute> metal_stage_attributes(NSString *source, NSString *struct_name);
+
 NSString *metal_stage_padding_member(uint32_t location, uint32_t components);
 
 NSString *metal_matched_vertex_source(NSString *source, NSString *function_name,
@@ -55,6 +64,8 @@ MetalPackStrides metal_pack_selected_strides(const uint32_t (&strides)[XENOS_VER
 
 MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count, MTLSize fallback,
                                     NSUInteger max_total_threads);
+
+const uint32_t *metal_pack_execution_mode(const uint32_t *spirv, size_t word_count, uint32_t mode);
 
 const MetalMathMode *metal_math_mode(const char *name);
 

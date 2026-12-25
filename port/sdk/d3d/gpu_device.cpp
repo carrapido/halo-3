@@ -620,6 +620,7 @@ bool water_draw(s_draw_geometry draw, const s_shader_pack_shader_info &vs_info, 
 void water_draw_patches(s_draw_geometry draw, uint32_t first, uint32_t patches, const float *factors,
                         float minimum, float maximum, bool gpu_tessellation = false);
 const uint32_t k_water_patch_primitive = 0x10000u; // internal draw of packed control points
+bool g_water_patches_refused;
 const float *water_factors_for(const void *data, uint32_t size);
 s_gpu_buffer *storage_buffer_of(const s_port_gpu_storage *storage, uint32_t *out_size);
 
@@ -6432,6 +6433,8 @@ uint32_t canonical_source_shader(s_shader_pack *pack, uint32_t shader)
 
 uint32_t xe_hash_words(const void *data, size_t size, uint32_t seed = 2166136261u);
 
+bool cpu_can_tessellate_refused_patches() { return g_gpu->caps.kind == k_gpu_backend_metal; }
+
 s_gpu_pipeline *pipeline_for(uint32_t vs, uint32_t ps, const s_xenos_vertex_declaration *declaration,
                              uint32_t declaration_hash, const s_gpu_graphics_state &state, bool reflected = false)
 {
@@ -6463,7 +6466,9 @@ s_gpu_pipeline *pipeline_for(uint32_t vs, uint32_t ps, const s_xenos_vertex_decl
             map_set(&g_pipeline_index, hash, g_pipelines.count - 1u);
     }
     if (pipeline == 0)
-        report(hash, "pipeline creation failed (draws with it are skipped)");
+        report(hash, state.topology == k_gpu_topology_patch_list && cpu_can_tessellate_refused_patches()
+                         ? "patch pipeline creation failed (the CPU tessellates its water)"
+                         : "pipeline creation failed (draws with it are skipped)");
     return pipeline;
 }
 
@@ -8032,18 +8037,14 @@ bool shell_pixel_coordinates(s_shader_entry &entry, const s_shader_pack_xenos &p
 }
 #endif
 
-bool backend_tessellates_source_pack()
-{
-    return g_gpu->caps.tessellation && g_gpu->caps.kind != k_gpu_backend_metal;
-}
-
 // Water uses its CPU tessellator when the device lacks the optional shader stages.
 // Skip their modules during eager loading too, before they reach the backend.
 static bool source_module_needs_missing_stage(s_shader_pack *pack, uint32_t module)
 {
-    // Metal has no geometry stage (rect lists take the fallbacks); its tessellation runs a version 3 pack's TES as a
-    // post-tessellation vertex function with a backend factor kernel in place of the control helper (metal_commands.mm).
-    const bool tessellation = backend_tessellates_source_pack();
+    // Metal has no geometry stage (rect lists take the fallbacks); its tessellation runs a pack's evaluation (domain)
+    // shader as a post-tessellation vertex function with a backend factor kernel in place of the control stage
+    // (metal_commands.mm), which has no module: a version 2 pack's domain shader is loaded with its first pipeline.
+    const bool tessellation = g_gpu->caps.tessellation && g_gpu->caps.kind != k_gpu_backend_metal;
     if (!tessellation || !g_gpu->caps.geometry) {
         size_t bytes = 0;
         const uint32_t *code = shader_pack_module_code(pack, module, &bytes);
@@ -10304,6 +10305,11 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
     if (!g_gpu->caps.extended_dynamic_state)
         pipeline_declaration = declaration_with_bound_strides(draw, declaration, &declaration_hash, &strided_declaration);
     s_gpu_pipeline *pipeline = pipeline_for(vs->shader_index, ps_index, pipeline_declaration, declaration_hash, state);
+    if (topology == k_gpu_topology_patch_list && cpu_can_tessellate_refused_patches() &&
+        (pipeline == 0 || !gpu_pipeline_draws_patches(g_gpu, pipeline))) {
+        g_water_patches_refused = true;
+        return;
+    }
     if (pipeline == 0)
         return;
     const uint32_t used_streams = gpu_pipeline_vertex_streams(g_gpu, pipeline);
@@ -18919,10 +18925,13 @@ void PORT_MS_ABI port_gpu_draw_tessellated(const s_port_gpu_draw *packet, uint64
     if (first < 0)
         return;
     uint32_t patch_shaders[3];
-    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && backend_tessellates_source_pack() &&
+    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && g_gpu->caps.tessellation &&
                                   shader_pack_find_water_patch(g_pack, &vs_info, patch_shaders);
-    water_draw_patches(draw, (uint32_t)first, patches, factors, factors != 0 ? minimum_level : 1.0f,
-                       factors != 0 ? maximum_level : 1.0f, gpu_tessellation);
+    const float minimum = factors != 0 ? minimum_level : 1.0f, maximum = factors != 0 ? maximum_level : 1.0f;
+    g_water_patches_refused = false;
+    water_draw_patches(draw, (uint32_t)first, patches, factors, minimum, maximum, gpu_tessellation);
+    if (g_water_patches_refused)
+        water_draw_patches(draw, (uint32_t)first, patches, factors, minimum, maximum, false);
 }
 
 } // extern "C"

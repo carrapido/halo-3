@@ -18,6 +18,7 @@
 
 #include "metal_internal.h"
 #include "metal_pack_bind.h"
+#include "metal_pack_patch.h"
 #include "metal_pack_pipeline.h"
 #include "metal_pack_vertex.h"
 #include "metal_vertex_fetch.h"
@@ -47,10 +48,11 @@ struct MetalArgLayout {
 struct MetalShaderModule {
     uint64_t hash = 0;
     MTLFunctionType type = MTLFunctionTypeVertex;
-    // tessellation (Halo 3's water, caps.tessellation): tess_eval = a translated Tessellation_Eval module, a Metal
-    // post-tessellation vertex function ([[patch(triangle, 0)]], drawn with drawPatches); tess_helper = the pack's
-    // tessellation control helper (shader_pack_xenos_helper 1), which has no Metal function: the backend's own kernel
-    // (metal_commands.mm h3_tess_factors) does its work and the helper vertex shader's
+    // tessellation (Halo 3's water, caps.tessellation): tess_eval = a Tessellation_Eval module (a version 3 pack's
+    // translated one, a version 2 pack's domain shader), a Metal post-tessellation vertex function drawn with
+    // drawPatches; tess_helper = a version 3 pack's tessellation control helper (shader_pack_xenos_helper 1), which
+    // has no Metal function: the backend's own kernel (metal_commands.mm h3_tess_factors) does its work and the
+    // helper vertex shader's
     uint32_t tess_eval = 0;
     uint32_t tess_helper = 0;
     id<MTLFunction> function;           // alpha_test_enable false (the only one for vertex / kernel functions)
@@ -89,6 +91,7 @@ struct MetalPackInput {
     MetalPackStrides strides;
     uint32_t stream_mask = 0;
     uint32_t null_buffer_index = k_metal_pack_vertex_no_null_buffer;
+    MetalPackEdgeFactors factors;
 };
 
 // s_gpu_pipeline.
@@ -106,8 +109,9 @@ struct MetalPipeline {
     uint32_t stencil_front = 0, stencil_back = 0; // references
     float blend_constants[4] = {};
     uint32_t point_list = 0;
-    uint32_t tessellated = 0;           // a post-tessellation vertex function: cmd_draw_indexed draws patches (the
-                                        // index buffer holds the guest's three float factors a patch)
+    uint32_t tessellated = 0;           // a post-tessellation vertex function: xenos: cmd_draw_indexed draws patches
+                                        // (the index buffer holds the guest's three float factors a patch); else
+                                        // cmd_draw does, a vertex a patch (its factors at pack.factors)
     // argument layouts: [0] vertex (or kernel) function, [1] fragment function; [set]; NULL: none
     const MetalArgLayout *layouts[2][2] = {};
     MTLSize threads = {k_metal_compute_threads, 1, 1};

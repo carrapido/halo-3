@@ -52,6 +52,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -76,7 +77,9 @@ struct PsoKey {
     uint32_t depth_format, stencil_format;
     uint32_t alpha_to_coverage;
     uint32_t is_pack;
+    uint32_t reserved;
 };
+static_assert(std::has_unique_object_representations_v<PsoKey>, "every byte of a key belongs to a field");
 struct PsoKeyHash {
     size_t operator()(const PsoKey &k) const { return gpu_hash_bytes(2166136261u, &k, sizeof(k)); }
 };
@@ -1140,6 +1143,8 @@ std::vector<PackKeyRecord> pack_keys_read(MetalPipelineState &s)
     std::vector<PackKeyRecord> records(data != nil ? (data.length - 16) / sizeof(PackKeyRecord) : 0);
     if (!records.empty())
         memcpy(records.data(), (const uint8_t *)data.bytes + 16, records.size() * sizeof(PackKeyRecord));
+    for (PackKeyRecord &record : records)
+        record.key.reserved = 0;
     return records;
 }
 
@@ -1156,6 +1161,7 @@ std::vector<PsoKey> keys_read(MetalPipelineState &s)
     for (size_t i = 0; i < count; i++) {
         PsoKey key;
         memcpy(&key, p + 16 + i * sizeof(PsoKey), sizeof(key));
+        key.reserved = 0;
         if (key.variant == 0 && key.is_pack == 0 && seen.insert(key).second)
             keys.push_back(key);
     }
@@ -1369,6 +1375,8 @@ NSString *pack_module_source(MetalBackend &b, const MetalShaderModule &m)
     NSString *source = metal_shader_source_for_hash(b, m.hash);
     if (source == nil || !metal_pack_module_is_drawable(source))
         return nil;
+    if (m.tess_eval)
+        return metal_pack_patch_source(source);
     return m.type == MTLFunctionTypeFragment ? metal_pack_fragment_source(source, function_name(m.hash)) : source;
 }
 
@@ -1652,6 +1660,25 @@ const char *reason_of(NSError *error)
     return error != nil ? error.localizedDescription.UTF8String : "unknown error";
 }
 
+// The Xenos tessellator as both packs' shaders declare it (a version 3 pack's translated TES, xenos_spirv translate.odin;
+// a version 2 pack's hull shader, metal_pack_patch.mm: Triangles, SpacingFractionalEven, VertexOrderCw; Xenia:
+// continuous / adaptive), one factor set a patch from the factor kernel (metal_commands.mm), its control points, if
+// any, in patch order.
+// Winding: SPIR-V's VertexOrderCw is clockwise in Vulkan's upper-left (y-down) domain; Metal measures its output
+// winding the other way round (MoltenVK reverses it too), so the shader's Cw is Metal's CounterClockwise. With
+// Clockwise the tessellated triangles came out mirrored against the pipeline's front face: the water's cull mode
+// dropped every patch but the wave faces that flip (thin stripes).
+void describe_tessellator(MTLRenderPipelineDescriptor *d)
+{
+    d.tessellationPartitionMode = MTLTessellationPartitionModeFractionalEven;
+    d.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+    d.tessellationOutputWindingOrder = MTLWindingCounterClockwise;
+    d.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeNone;
+    d.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
+    d.tessellationFactorScaleEnabled = NO;
+    d.maxTessellationFactor = 64; // Apple GPUs on macOS; the Xenos levels stop at 15 + 1
+}
+
 // Builds a render job's state (any thread; the workers, or the draw thread with HALO3_METAL_ASYNC_PIPELINES=0): the
 // modules' libraries and specializations, the vertex variant the stage interface needs, the pipeline (with
 // reflection the first time a module is used: its argument layouts).
@@ -1681,22 +1708,8 @@ id<MTLRenderPipelineState> build_render(MetalBackend &b, MetalPipelineJob &job)
         MTLRenderPipelineDescriptor *d = pso_descriptor(key, vertex, fragment);
         if (job.layout != nullptr)
             d.vertexDescriptor = metal_vertex_descriptor(*job.layout);
-        if (vs->tess_eval) {
-            // the Xenos tessellator as the translated TES declares it (xenos_spirv translate.odin: Triangles,
-            // SpacingFractionalEven, VertexOrderCw; Xenia: continuous / adaptive), one factor set a patch from the
-            // factor kernel (metal_commands.mm), no control points (the shader fetches its corners by patch index).
-            // Winding: SPIR-V's VertexOrderCw is clockwise in Vulkan's upper-left (y-down) domain; Metal measures its
-            // output winding the other way round (MoltenVK reverses it too), so the TES's Cw is Metal's
-            // CounterClockwise. With Clockwise the tessellated triangles came out mirrored against the pipeline's
-            // front face: the water's cull mode dropped every patch but the wave faces that flip (thin stripes).
-            d.tessellationPartitionMode = MTLTessellationPartitionModeFractionalEven;
-            d.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
-            d.tessellationOutputWindingOrder = MTLWindingCounterClockwise;
-            d.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeNone;
-            d.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
-            d.tessellationFactorScaleEnabled = NO;
-            d.maxTessellationFactor = 64; // Apple GPUs on macOS; the Xenos levels stop at 15 + 1
-        }
+        if (vs->tess_eval)
+            describe_tessellator(d);
         d.binaryArchives = s.lookups;
         os_unfair_lock_lock(&s.lock);
         const bool reflect = !vs->layouts_known || (ps != nullptr && !ps->layouts_known);
@@ -1759,14 +1772,20 @@ id<MTLComputePipelineState> build_compute(MetalBackend &b, MetalPipelineJob &job
     return state;
 }
 
-void refuse(MetalBackend &b, const std::string &name, const char *reason)
+void refuse(MetalBackend &b, const std::string &name, const char *reason, bool draws_patches = false)
 {
     MetalPipelineState &s = pstate(b);
     os_unfair_lock_lock(&s.lock);
     const bool is_new = s.refused_names.insert(name).second;
     os_unfair_lock_unlock(&s.lock);
     if (is_new)
-        metal_log(b, "metal: %s is refused (its draws are skipped): %s", name.c_str(), reason);
+        metal_log(b, "metal: %s is refused (%s): %s", name.c_str(),
+                  draws_patches ? "the CPU tessellates it" : "its draws are skipped", reason);
+}
+
+void refuse_job(MetalBackend &b, const MetalPipelineJob &job, const char *reason)
+{
+    refuse(b, job.pack->name, reason, job.vs->tess_eval != 0);
 }
 
 const char *const k_argument_buffer_overflow = "too many bindings for its argument buffer";
@@ -1780,7 +1799,7 @@ id<MTLFunction> pack_function(MetalBackend &b, const MetalPipelineJob &job, cons
                               NSString *source)
 {
     if (source == nil) {
-        refuse(b, job.pack->name, "a module of a shape Metal cannot draw with");
+        refuse_job(b, job, "a module of a shape Metal cannot draw with");
         return nil;
     }
     NSString *name = function_name(m.hash);
@@ -1790,7 +1809,7 @@ id<MTLFunction> pack_function(MetalBackend &b, const MetalPipelineJob &job, cons
         [library newFunctionWithName:name constantValues:metal_pack_constant_values(job.pack->recipe.constants)
                                error:&error];
     if (function == nil)
-        refuse(b, job.pack->name, reason_of(error));
+        refuse_job(b, job, reason_of(error));
     return function;
 }
 
@@ -1864,6 +1883,8 @@ id<MTLRenderPipelineState> build_pack_render(MetalBackend &b, MetalPipelineJob &
         return nil;
     MTLRenderPipelineDescriptor *descriptor = pso_descriptor(job.key, functions.main, functions.fragment);
     descriptor.vertexDescriptor = job.pack->vertex_descriptor;
+    if (job.vs->tess_eval)
+        describe_tessellator(descriptor);
     descriptor.binaryArchives = s.lookups;
     metal_pack_mask_missing_outputs(descriptor, functions.color_outputs);
     const bool reflect = !is_pack_layout_known(s, job);
@@ -1871,7 +1892,7 @@ id<MTLRenderPipelineState> build_pack_render(MetalBackend &b, MetalPipelineJob &
     NSError *error = nil;
     id<MTLRenderPipelineState> state = new_render_state(b, descriptor, reflect, &reflection, &error);
     if (state == nil) {
-        refuse(b, job.pack->name, reason_of(error));
+        refuse_job(b, job, reason_of(error));
         return nil;
     }
     const bool fits = !reflect ||
@@ -1879,7 +1900,7 @@ id<MTLRenderPipelineState> build_pack_render(MetalBackend &b, MetalPipelineJob &
          (job.ps == nullptr ||
           learn_pack_layout(s, *job.ps, reflection.fragmentBindings, k_metal_pack_fragment_arguments)));
     if (!fits) {
-        refuse(b, job.pack->name, k_argument_buffer_overflow);
+        refuse_job(b, job, k_argument_buffer_overflow);
         return nil;
     }
     archive_add(b, writes_color(descriptor) ? 0u : 1u, descriptor);
@@ -1899,11 +1920,11 @@ id<MTLComputePipelineState> build_pack_compute(MetalBackend &b, MetalPipelineJob
     NSError *error = nil;
     id<MTLComputePipelineState> state = new_compute_state(b, descriptor, reflect, &reflection, &error);
     if (state == nil) {
-        refuse(b, job.pack->name, reason_of(error));
+        refuse_job(b, job, reason_of(error));
         return nil;
     }
     if (reflect && !learn_pack_layout(s, *job.vs, reflection.bindings, k_metal_pack_vertex_arguments)) {
-        refuse(b, job.pack->name, k_argument_buffer_overflow);
+        refuse_job(b, job, k_argument_buffer_overflow);
         return nil;
     }
     archive_add(b, 0, descriptor);
@@ -2203,6 +2224,7 @@ struct PackRequest {
     PsoKey key = {};
     PackShader main, pixel;
     MetalPackVertexInput input;
+    MetalPackEdgeFactors factors;
     std::unique_ptr<PackJob> job;
     std::string refusal;
 };
@@ -2219,6 +2241,14 @@ PackShader pack_shader(MetalBackend &b, s_shader_pack *pack, uint32_t index)
     return {pack_module(b, hash), text};
 }
 
+std::vector<s_shader_pack_input> pack_inputs(s_shader_pack *pack, uint32_t shader, uint32_t count)
+{
+    std::vector<s_shader_pack_input> inputs(count);
+    for (uint32_t i = 0; i < count; i++)
+        shader_pack_get_input(pack, shader, i, &inputs[i]);
+    return inputs;
+}
+
 MetalPackVertexInput pack_vertex_input(s_shader_pack *pack, uint32_t shader,
                                        const s_xenos_vertex_declaration &declaration)
 {
@@ -2227,9 +2257,7 @@ MetalPackVertexInput pack_vertex_input(s_shader_pack *pack, uint32_t shader,
     refused.status = MetalPackVertexStatus::no_declaration;
     if (!shader_pack_get_shader(pack, shader, &info))
         return refused;
-    std::vector<s_shader_pack_input> inputs(info.input_count);
-    for (uint32_t i = 0; i < info.input_count; i++)
-        shader_pack_get_input(pack, shader, i, &inputs[i]);
+    const std::vector<s_shader_pack_input> inputs = pack_inputs(pack, shader, info.input_count);
     return metal_pack_vertex_input(declaration, {inputs.data(), info.input_count}, declaration.stream_size);
 }
 
@@ -2265,13 +2293,17 @@ std::string vertex_refusal(s_shader_pack *pack, uint32_t shader, const MetalPack
     return std::string(reason) + ": input " + std::to_string(input.failed_input) + " (" + blamed.semantic + ")";
 }
 
-std::string render_refusal(s_shader_pack *pack, const PackRecipe &wanted, const PackRequest &request)
+const char *const k_no_source = "a module without an MSL source in the archive";
+
+std::string render_refusal(s_shader_pack *pack, const PackRecipe &wanted, const PackRequest &request,
+                           bool draws_patches)
 {
     const bool has_pixel_shader = wanted.pixel_shader != SHADER_PACK_NOT_FOUND;
     const MetalShaderModule *vs = request.main.module, *ps = request.pixel.module;
     if (vs == nullptr || (has_pixel_shader && ps == nullptr))
-        return "a module without an MSL source in the archive";
-    if (vs->type != MTLFunctionTypeVertex || vs->tess_eval || (ps != nullptr && ps->type != MTLFunctionTypeFragment))
+        return k_no_source;
+    if (vs->type != MTLFunctionTypeVertex || (vs->tess_eval != 0) != draws_patches ||
+        (ps != nullptr && ps->type != MTLFunctionTypeFragment))
         return "a module of another stage";
     return vertex_refusal(pack, wanted.vertex_shader, request.input);
 }
@@ -2309,14 +2341,67 @@ void finish_request(PackRequest &request, const PackRecipe &recipe)
         request.job->name += " / " + request.pixel.name;
 }
 
-PackRequest render_request(MetalBackend &b, s_shader_pack *pack, const PackRecipe &wanted)
+bool is_hull_supported(s_shader_pack *pack, uint32_t hull_shader)
+{
+    s_shader_pack_shader_info info;
+    size_t bytes = 0;
+    const uint32_t *code = shader_pack_get_shader(pack, hull_shader, &info)
+                               ? shader_pack_module_code(pack, info.module_index, &bytes) : nullptr;
+    return code != nullptr && metal_pack_hull_is_supported(code, bytes / sizeof(uint32_t));
+}
+
+std::string patch_refusal(const MetalPackPatchInput &input)
+{
+    const char *reason = input.refusal != nullptr ? input.refusal : vertex_refusal(input.vertex.status);
+    return reason != nullptr ? reason : "";
+}
+
+void request_patches(MetalBackend &b, s_shader_pack *pack, const PackRecipe &wanted, PackRequest &request)
+{
+    s_shader_pack_shader_info surface, patch_vertex;
+    uint32_t patch_shaders[3];
+    if (!shader_pack_get_shader(pack, wanted.vertex_shader, &surface) ||
+        !shader_pack_find_water_patch(pack, &surface, patch_shaders) ||
+        !shader_pack_get_shader(pack, patch_shaders[0], &patch_vertex)) {
+        request.refusal = "no patch shaders in the pack";
+        return;
+    }
+    request.main = pack_shader(b, pack, patch_shaders[2]);
+    const uint64_t hash = request.main.module != nullptr ? request.main.module->hash : 0;
+    NSString *source = request.main.module != nullptr ? metal_shader_source_for_hash(b, hash) : nil;
+    if (source == nil) {
+        request.refusal = k_no_source;
+        return;
+    }
+    if (!is_hull_supported(pack, patch_shaders[1])) {
+        request.refusal = "a hull stage of other execution modes";
+        return;
+    }
+    const std::vector<s_shader_pack_input> inputs = pack_inputs(pack, patch_shaders[0], patch_vertex.input_count);
+    const MetalPackPatchInput input = metal_pack_patch_input(
+        source, function_name(hash), {inputs.data(), patch_vertex.input_count}, wanted.declaration);
+    request.input = input.vertex;
+    request.factors = input.factors;
+    request.refusal = patch_refusal(input);
+}
+
+void request_vertices(MetalBackend &b, s_shader_pack *pack, const PackRecipe &wanted, PackRequest &request)
+{
+    request.main = pack_shader(b, pack, wanted.vertex_shader);
+    request.input = pack_vertex_input(pack, wanted.vertex_shader, wanted.declaration);
+}
+
+PackRequest render_request(MetalBackend &b, s_shader_pack *pack, const PackRecipe &wanted, bool draws_patches)
 {
     PackRequest request;
-    request.main = pack_shader(b, pack, wanted.vertex_shader);
+    if (draws_patches)
+        request_patches(b, pack, wanted, request);
+    else
+        request_vertices(b, pack, wanted, request);
     if (wanted.pixel_shader != SHADER_PACK_NOT_FOUND)
         request.pixel = pack_shader(b, pack, wanted.pixel_shader);
-    request.input = pack_vertex_input(pack, wanted.vertex_shader, wanted.declaration);
-    request.refusal = render_refusal(pack, wanted, request);
+    if (request.refusal.empty())
+        request.refusal = render_refusal(pack, wanted, request, draws_patches);
     if (!request.refusal.empty())
         return request;
     PackRecipe recipe = wanted;
@@ -2371,7 +2456,8 @@ void prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack,
                            metal_pack_vertex_declaration_is_in_bounds(record.recipe.declaration);
     if (!is_intact || record.key.topology_class == k_compute_key)
         return;
-    PackRequest request = render_request(b, pack, record.recipe);
+    const MetalShaderModule *main = pack_module(b, record.key.vertex);
+    PackRequest request = render_request(b, pack, record.recipe, main != nullptr && main->tess_eval != 0);
     if (!request.refusal.empty() || request.key.vertex != record.key.vertex ||
         request.key.fragment != record.key.fragment)
         return;
@@ -2712,13 +2798,15 @@ s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *gpu, s_shader_pack *pac
     recipe.pixel_shader = pixel_shader;
     if (pixel_shader != SHADER_PACK_NOT_FOUND)
         recipe.constants = metal_pack_fragment_constants(*state);
+    const bool draws_patches = state->topology == k_gpu_topology_patch_list;
     if (!choose_declaration(pack, vertex_shader, declaration, recipe.declaration)) {
-        refuse(b, pack_shader(b, pack, vertex_shader).name, vertex_refusal(MetalPackVertexStatus::no_declaration));
+        refuse(b, pack_shader(b, pack, vertex_shader).name, vertex_refusal(MetalPackVertexStatus::no_declaration),
+               draws_patches);
         return nullptr;
     }
-    PackRequest request = render_request(b, pack, recipe);
+    PackRequest request = render_request(b, pack, recipe, draws_patches);
     if (!request.refusal.empty()) {
-        refuse(b, request.main.name + " / " + request.pixel.name, request.refusal.c_str());
+        refuse(b, request.main.name + " / " + request.pixel.name, request.refusal.c_str(), draws_patches);
         return nullptr;
     }
     pso_key(b, *state, request.key);
@@ -2728,6 +2816,7 @@ s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *gpu, s_shader_pack *pac
     p->xenos = 0;
     p->pack.stream_mask = request.input.stream_mask;
     p->pack.null_buffer_index = request.input.null_buffer_index;
+    p->pack.factors = request.factors;
     p->pack.strides = metal_pack_selected_strides(recipe.declaration.stream_size, request.input.stream_mask);
     return reinterpret_cast<s_gpu_pipeline *>(p);
 }

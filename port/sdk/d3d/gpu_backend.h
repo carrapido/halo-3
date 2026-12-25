@@ -794,6 +794,7 @@ struct s_gpu_backend_ops {
                                    s_gpu_buffer *const *streams);
     int (*copy_readback_prefix)(s_gpu_backend *gpu, s_gpu_buffer *source, s_gpu_buffer *staging, uint32_t bytes);
     int (*wait_readback_prefix)(s_gpu_backend *gpu, uint32_t slot);
+    uint32_t (*pipeline_draws_patches)(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline);
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */
@@ -973,6 +974,8 @@ GPU_INLINE gpu_bind_layout gpu_pipeline_bind_layout(const s_gpu_backend *gpu, co
  * input's bindings, the null binding excluded); 0 for compute and Xenos pipelines (they fetch their own vertices). */
 GPU_INLINE uint32_t gpu_pipeline_vertex_streams(const s_gpu_backend *gpu, const s_gpu_pipeline *pipeline)
 { return gpu->ops->pipeline_vertex_streams(gpu, pipeline); }
+GPU_INLINE uint32_t gpu_pipeline_draws_patches(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline)
+{ return gpu->ops->pipeline_draws_patches ? gpu->ops->pipeline_draws_patches(gpu, pipeline) : 0; }
 /* Pipeline library parts (caps.pipeline_library): a Xenos graphics pipeline linked from four parts, each made once and
  * shared: vertex input (topology, restart), pre-rasterization (the vertex stages, polygon mode), fragment shader (none:
  * depth only), fragment output (formats, blending, samples). Any thread. A linked pipeline holds the dynamic state of

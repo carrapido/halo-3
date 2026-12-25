@@ -631,10 +631,25 @@ void op_bind_write_sampler(s_gpu_backend *gpu, gpu_bind_group group, uint32_t bi
     g->version = ++cstate(b).version;
 }
 
+void write_pack_textures(s_gpu_backend *gpu, gpu_bind_group group, uint32_t count, const uint32_t *binding,
+                         const uint64_t *handle, uint32_t first_sampler)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (binding[i] < first_sampler)
+            op_bind_write_image(gpu, group, binding[i], 0, k_gpu_binding_sampled_image, (gpu_view)handle[i]);
+        else
+            op_bind_write_sampler(gpu, group, binding[i], 0, (gpu_sampler)handle[i]);
+    }
+}
+
 void op_bind_write_textures(s_gpu_backend *gpu, gpu_bind_group group, uint32_t count, const uint32_t *binding,
                             const uint64_t *handle, uint32_t first_sampler)
 {
     MetalBackend &b = metal(gpu);
+    if (pack_group_of(group) != nullptr) {
+        write_pack_textures(gpu, group, count, binding, handle, first_sampler);
+        return;
+    }
     MetalBindGroup *g = group_of(group);
     if (g == nullptr)
         return;
@@ -1599,8 +1614,11 @@ bool bind_pack_stage(MetalCommandState &c, id<MTLRenderCommandEncoder> encoder, 
     if (cache.group == group && cache.version == group->version && cache.layout == layout)
         return true;
     cache = {group, layout, group->version};
-    return stage == 0 ? metal_pack_bind_vertex(encoder, c.pack_residency, *layout, group->values)
-                      : metal_pack_bind_fragment(encoder, c.pack_residency, *layout, group->values);
+    if (stage == 0)
+        metal_pack_bind_vertex(encoder, c.pack_residency, *layout, group->values);
+    else
+        metal_pack_bind_fragment(encoder, c.pack_residency, *layout, group->values);
+    return true;
 }
 
 void forget_xenos_arguments(RenderCache &rc)
@@ -1722,7 +1740,8 @@ bool prepare_draw(MetalBackend &b, MetalCommandState &c, id<MTLRenderCommandEnco
 
 // ---- tessellated draws (Halo 3's water) ----
 //
-// The frontend draws the Xenos adaptive triangle patches as Vulkan would (gpu_device.cpp xenos_draw_tessellated):
+// Version 3 packs: the frontend draws the Xenos adaptive triangle patches as Vulkan would (gpu_device.cpp
+// xenos_draw_tessellated):
 // the factor buffer (three float edge factors a patch, in the guest byte order XeSystem.tessellation.z names) bound
 // as 32-bit indices, 3 a patch, behind the helper VS (factor + 1, clamped to XeSystem.tessellation.xy) and TCS (guest
 // edge 0 is v0 -> v1, 1 is v1 -> v2, 2 is v2 -> v0; outer 0 = guest edge 1, outer 1 = edge 2, outer 2 = edge 0;
@@ -1739,23 +1758,24 @@ static uint h3_swap(uint w, uint endian)
     return endian == 1u ? s8in16 : endian == 2u ? (s8in16 << 16) | (s8in16 >> 16)
          : endian == 3u ? (w << 16) | (w >> 16) : w;
 }
-// NClamp(factor + 1, min, max): a NaN factor takes the minimum
-static float h3_level(uint bits, float4 tess)
+struct H3TessInput { uint patches; uint stride_words; float bias; };
+// NClamp(factor + bias, min, max): a NaN factor takes the minimum
+static float h3_level(uint bits, float bias, float4 tess)
 {
-    const float f = as_type<float>(bits) + 1.0f;
+    const float f = as_type<float>(bits) + bias;
     return isnan(f) ? tess.x : min(max(f, tess.x), tess.y);
 }
 kernel void h3_tess_factors(device const uint *factors [[buffer(0)]], device const float4 *tess [[buffer(1)]],
-                            device H3TessFactors *out [[buffer(2)]], constant uint &patches [[buffer(3)]],
+                            device H3TessFactors *out [[buffer(2)]], constant H3TessInput &in [[buffer(3)]],
                             uint i [[thread_position_in_grid]])
 {
-    if (i >= patches)
+    if (i >= in.patches)
         return;
     const float4 t = tess[0];
     const uint endian = as_type<uint>(t.z);
-    const float e0 = h3_level(h3_swap(factors[3 * i + 0], endian), t);
-    const float e1 = h3_level(h3_swap(factors[3 * i + 1], endian), t);
-    const float e2 = h3_level(h3_swap(factors[3 * i + 2], endian), t);
+    const float e0 = h3_level(h3_swap(factors[in.stride_words * i + 0], endian), in.bias, t);
+    const float e1 = h3_level(h3_swap(factors[in.stride_words * i + 1], endian), in.bias, t);
+    const float e2 = h3_level(h3_swap(factors[in.stride_words * i + 2], endian), in.bias, t);
     H3TessFactors f;
     f.edge[0] = half(e1);
     f.edge[1] = half(e2);
@@ -1784,26 +1804,65 @@ id<MTLComputePipelineState> tess_pipeline(MetalBackend &b, MetalCommandState &c)
     return c.tess_factors;
 }
 
-// Converts `patches` patches of guest factors (the bound index buffer from byte `input_offset`) into Metal's factor
-// records at `out`, on a compute encoder ahead of the render encoder that draws them. The rendering stays open: an
-// encoder already recording is ended (its attachments stored) and the next one loads them; the water's draw usually
-// follows its factor pass's memexport dispatch, so no encoder is open yet and this costs no extra pass. The render
-// encoder waits for the fence the kernel updates (the ring chunk is untracked).
-bool tess_convert_factors(MetalBackend &b, MetalCommandState &c, uint32_t patches, NSUInteger input_offset,
-                          MetalUploadAllocation *out)
+struct TessInput {
+    uint32_t patches, stride_words;
+    float bias;
+};
+
+struct TessSource {
+    id<MTLBuffer> factors, levels;
+    NSUInteger factors_offset = 0, levels_offset = 0;
+    TessInput input = {};
+};
+
+TessSource xenos_tess_source(const MetalCommandState &c, uint32_t patches, uint32_t first_index)
 {
-    id<MTLComputePipelineState> pso = tess_pipeline(b, c);
     const MetalBindGroup *g = c.graphics.groups[0];
-    if (pso == nil || g == nullptr || g->buffers[XE_BINDING_SYSTEM] == nil || g->base[XE_BINDING_SYSTEM] == 0)
-        return false;
+    if (c.index_type != MTLIndexTypeUInt32 || g == nullptr || g->buffers[XE_BINDING_SYSTEM] == nil ||
+        g->base[XE_BINDING_SYSTEM] == 0)
+        return {};
     id<MTLBuffer> system = g->buffers[XE_BINDING_SYSTEM];
     uint64_t address = g->base[XE_BINDING_SYSTEM];
     if (g->dynamic_index[XE_BINDING_SYSTEM] != 0xff)
         address += c.graphics.offsets[g->dynamic_index[XE_BINDING_SYSTEM]];
     if (address < system.gpuAddress || address - system.gpuAddress + sizeof(xe_system) > system.length)
-        return false;
-    const NSUInteger system_offset = (NSUInteger)(address - system.gpuAddress) + offsetof(xe_system, tessellation);
-    if (!metal_upload_alloc(b, (size_t)patches * 8u, 256, out))
+        return {};
+    TessSource source;
+    source.factors = c.index_buffer;
+    source.factors_offset = c.index_offset + (NSUInteger)first_index * sizeof(uint32_t);
+    source.levels = system;
+    source.levels_offset = (NSUInteger)(address - system.gpuAddress) + offsetof(xe_system, tessellation);
+    source.input = {patches, 3, 1.0f};
+    return source;
+}
+
+TessSource pack_tess_source(MetalBackend &b, const MetalCommandState &c, const MetalPipeline &p, uint32_t patches)
+{
+    constexpr float k_unclamped_levels[4] = {0.0f, 64.0f, 0.0f, 0.0f};
+    const PackStream &stream = c.pack_streams[p.pack.factors.stream];
+    MetalUploadAllocation levels = {};
+    if (stream.buffer == nil || !metal_upload_alloc(b, sizeof(k_unclamped_levels), sizeof(k_unclamped_levels), &levels))
+        return {};
+    memcpy(levels.cpu, k_unclamped_levels, sizeof(k_unclamped_levels));
+    TessSource source;
+    source.factors = stream.buffer;
+    source.factors_offset = stream.offset + p.pack.factors.offset;
+    source.levels = levels.buffer;
+    source.levels_offset = levels.offset;
+    source.input = {patches, stream.stride / (uint32_t)sizeof(uint32_t), 0.0f};
+    return source;
+}
+
+// Converts a draw's factors into Metal's factor records at `out`, on a compute encoder ahead of the render encoder
+// that draws them. The rendering stays open: an encoder already recording is ended (its attachments stored) and the
+// next one loads them; a version 3 pack's water usually follows its factor pass's memexport dispatch, so no encoder is
+// open yet and this costs no extra pass. The render encoder waits for the fence the kernel updates (the ring chunk is
+// untracked).
+bool tess_convert_factors(MetalBackend &b, MetalCommandState &c, const TessSource &source, MetalUploadAllocation *out)
+{
+    id<MTLComputePipelineState> pso = tess_pipeline(b, c);
+    const uint32_t patches = source.input.patches;
+    if (pso == nil || source.factors == nil || !metal_upload_alloc(b, (size_t)patches * 8u, 256, out))
         return false;
     const uint32_t width = b.rendering_width, height = b.rendering_height;
     if (b.render_encoder != nil) {
@@ -1828,10 +1887,10 @@ bool tess_convert_factors(MetalBackend &b, MetalCommandState &c, uint32_t patche
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [encoder setComputePipelineState:pso];
         c.computing.pso = pso;
-        [encoder setBuffer:c.index_buffer offset:input_offset atIndex:0];
-        [encoder setBuffer:system offset:system_offset atIndex:1];
+        [encoder setBuffer:source.factors offset:source.factors_offset atIndex:0];
+        [encoder setBuffer:source.levels offset:source.levels_offset atIndex:1];
         [encoder setBuffer:out->buffer offset:out->offset atIndex:2];
-        [encoder setBytes:&patches length:sizeof(patches) atIndex:3];
+        [encoder setBytes:&source.input length:sizeof(source.input) atIndex:3];
         [encoder dispatchThreadgroups:MTLSizeMake((patches + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [encoder updateFence:c.fence];
         c.fence_pending = 1;
@@ -1847,16 +1906,15 @@ bool tess_convert_factors(MetalBackend &b, MetalCommandState &c, uint32_t patche
     return encoder != nil;
 }
 
-// cmd_draw_indexed of a tessellated pipeline: index_count / 3 patches from the bound 32-bit "index" (factor) buffer.
-void draw_patches(MetalBackend &b, MetalCommandState &c, uint32_t index_count, uint32_t instance_count,
-                  uint32_t first_index, uint32_t first_instance)
+void draw_patches(MetalBackend &b, MetalCommandState &c, const TessSource &source, uint32_t instance_count,
+                  uint32_t first_instance)
 {
-    const uint32_t patches = index_count / 3u;
+    const uint32_t patches = source.input.patches;
     const MetalPipeline *p = c.graphics.pipeline;
     MetalUploadAllocation factors = {};
     const bool open = b.render_encoder != nil || c.pass_pending;
-    if (patches == 0 || c.index_type != MTLIndexTypeUInt32 || p == nullptr || p->render == nil || !open || !b.rendering ||
-        !tess_convert_factors(b, c, patches, c.index_offset + (NSUInteger)first_index * 4u, &factors)) {
+    if (patches == 0 || p == nullptr || p->render == nil || !open || !b.rendering ||
+        !tess_convert_factors(b, c, source, &factors)) {
         if (report_once(c.reported_tess))
             metal_log(b, "metal: a tessellated draw without its pipeline, factors or rendering (skipped)");
         c.draws_skipped++;
@@ -1876,8 +1934,8 @@ void draw_patches(MetalBackend &b, MetalCommandState &c, uint32_t index_count, u
         g_debug_text += t;
     }
     [encoder setTessellationFactorBuffer:factors.buffer offset:factors.offset instanceStride:0];
-    [encoder drawPatches:0 patchStart:0 patchCount:patches patchIndexBuffer:nil patchIndexBufferOffset:0
-           instanceCount:instance_count baseInstance:first_instance];
+    [encoder drawPatches:p->xenos ? 0 : k_metal_pack_patch_control_points patchStart:0 patchCount:patches
+        patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:instance_count baseInstance:first_instance];
 }
 
 bool needs_vertex_end(const MetalCommandState &c)
@@ -1912,13 +1970,25 @@ uint32_t indexed_vertex_end(MetalCommandState &c, uint32_t count, uint32_t first
     return metal_vertex_end(index_range(c, offset, count), vertex_offset, is_strip);
 }
 
+uint32_t op_pipeline_draws_patches(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline)
+{
+    MetalBackend &b = metal(gpu);
+    const MetalPipeline *p = metal_pipeline(pipeline);
+    return p != nullptr && p->tessellated && p->render != nil && tess_pipeline(b, cstate(b)) != nil ? 1u : 0u;
+}
+
 void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                  uint32_t first_instance)
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
-    if (c.graphics.pipeline != nullptr && c.graphics.pipeline->tessellated) {
-        c.draws_skipped++; // patches come from a factor (index) buffer: cmd_draw_indexed
+    const MetalPipeline *p = c.graphics.pipeline;
+    if (p != nullptr && p->tessellated && !p->xenos && first_vertex == 0) {
+        draw_patches(b, c, pack_tess_source(b, c, *p, vertex_count), instance_count, first_instance);
+        return;
+    }
+    if (p != nullptr && p->tessellated) {
+        c.draws_skipped++; // a version 3 pack's patches come from a factor (index) buffer: cmd_draw_indexed
         return;
     }
     if (needs_vertex_end(c) && first_vertex <= UINT32_MAX - vertex_count)
@@ -1945,7 +2015,7 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
     MetalCommandState &c = cstate(b);
     if (c.graphics.pipeline != nullptr && c.graphics.pipeline->tessellated) {
         if (index_count != 0 && instance_count != 0 && c.index_buffer != nil)
-            draw_patches(b, c, index_count, instance_count, first_index, first_instance);
+            draw_patches(b, c, xenos_tess_source(c, index_count / 3u, first_index), instance_count, first_instance);
         return;
     }
     if (needs_vertex_end(c) && c.index_buffer != nil)
@@ -1997,7 +2067,10 @@ bool bind_pack_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder
     const PackBindGroup *group = c.compute.pack_groups[0];
     if (layout.members.empty())
         return true;
-    return group != nullptr && metal_pack_bind_kernel(encoder, c.pack_residency, layout, group->values);
+    if (group == nullptr)
+        return false;
+    metal_pack_bind_kernel(encoder, c.pack_residency, layout, group->values);
+    return true;
 }
 
 void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
@@ -2282,6 +2355,7 @@ void metal_commands_fill_ops(s_gpu_backend_ops &o)
     o.cmd_xenos_bind_memory = op_cmd_xenos_bind_memory;
     o.cmd_xenos_vertex_input = op_cmd_xenos_vertex_input;
     o.cmd_draw = op_cmd_draw;
+    o.pipeline_draws_patches = op_pipeline_draws_patches;
     o.cmd_draw_indexed = op_cmd_draw_indexed;
     o.cmd_dispatch = op_cmd_dispatch;
     o.cmd_memory_barrier = op_cmd_memory_barrier;

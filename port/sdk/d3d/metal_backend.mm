@@ -1147,7 +1147,7 @@ void report_missing_ops(const MetalBackend &b, const s_gpu_backend_ops &ops)
         "cmd_apply_display_gamma", "cmd_scale_image_rect", "occlusion_begin", "occlusion_end", "occlusion_result",
         "surface_create", "surface_destroy", "swapchain_create", "swapchain_destroy", "swapchain_acquire",
         "cmd_blit_to_swapchain", "swapchain_present", "cmd_xenos_vertex_input", "copy_readback_prefix",
-        "wait_readback_prefix",
+        "wait_readback_prefix", "pipeline_draws_patches",
     };
     static_assert(sizeof(k_names) / sizeof(k_names[0]) == sizeof(s_gpu_backend_ops) / sizeof(void *),
                   "a name per op of s_gpu_backend_ops");
@@ -1227,8 +1227,8 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     caps.api_major = 3;
     caps.api_minor = 0;
     snprintf(caps.device_name, sizeof(caps.device_name), "%s", b.device.name.UTF8String);
-    // The frontend refuses a pack whose module format differs (gpu_device.cpp): Metal takes the ABI 5 Xenos SPIR-V
-    // pack and resolves each module to its h3_module_<hash64> function (metal_shader_function).
+    // The frontend refuses a pack whose module format differs (gpu_device.cpp): Metal takes the SPIR-V packs (version 2
+    // and ABI 5 Xenos) and resolves each module to its h3_module_<hash64> function (metal_pipeline.mm).
     caps.shader_module_format = SHADER_PACK_MODULE_FORMAT_SPIRV;
     caps.pipeline_cache_file = gpu_backend_pipeline_cache_file(k_gpu_backend_metal); // metal3-pipelines.bin
     caps.frames_in_flight = frames;
@@ -1244,8 +1244,9 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     caps.triangle_fans = 0;                 // no MTLPrimitiveTypeTriangleFan: the frontend expands fans to lists
     caps.clip_distance = 1;                 // [[clip_distance]]
     caps.geometry = 0;                      // no geometry stage (rect lists skipped by the frontend for now)
-    // Halo 3's water: a factor kernel + drawPatches with the translated TES as the post-tessellation vertex function
-    // (metal_commands.mm draw_patches); HALO3_METAL_TESSELLATION=0 skips the water as before (A/B measurements)
+    // Halo 3's water: a factor kernel + drawPatches with the pack's evaluation (domain) shader as the
+    // post-tessellation vertex function (metal_commands.mm draw_patches); HALO3_METAL_TESSELLATION=0 (A/B
+    // measurements) skips a version 3 pack's water and tessellates a version 2 pack's on the CPU
     const char *tessellation = getenv("HALO3_METAL_TESSELLATION");
     caps.tessellation = tessellation != nullptr && strcmp(tessellation, "0") == 0 ? 0u : 1u;
     caps.full_draw_index = 1;               // 32-bit indices are not clamped

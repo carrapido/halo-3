@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <math.h>
 #include <string.h>
-#include <vector>
 
 namespace {
 
@@ -11,7 +10,7 @@ constexpr uint32_t k_alpha_enable_constant = 0, k_alpha_control_constant = 0x7e3
 constexpr uint32_t k_color_scale_constant = 0x7e30, k_fragcoord_offset_constant = 0x7e34;
 constexpr uint32_t k_alpha_enable_bit = 0x80, k_alpha_function_and_reference = 0xff07;
 constexpr int32_t k_least_exponent_bias = -32, k_greatest_exponent_bias = 31;
-constexpr uint32_t k_spirv_header_words = 5, k_spirv_local_size_words = 6;
+constexpr uint32_t k_spirv_header_words = 5, k_spirv_execution_mode_words = 3, k_spirv_local_size_words = 6;
 constexpr uint32_t k_spirv_execution_mode = 16, k_spirv_function = 54, k_spirv_local_size = 17;
 
 constexpr MetalMathMode k_math_modes[] = {
@@ -85,6 +84,17 @@ MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_nam
     for (NSTextCheckingResult *match in matches(@"\\[\\[color\\((\\d+)\\)", source, body))
         interface.color_outputs |= 1u << group(source, match, 1).integerValue;
     return interface;
+}
+
+std::vector<MetalStageAttribute> metal_stage_attributes(NSString *source, NSString *struct_name)
+{
+    std::vector<MetalStageAttribute> attributes;
+    const NSRange body = metal_struct_body(source, struct_name);
+    if (body.location == NSNotFound)
+        return attributes;
+    for (NSTextCheckingResult *match in matches(@"(\\w+) \\[\\[attribute\\((\\d+)\\)\\]\\];", source, body))
+        attributes.push_back({group(source, match, 1), (uint32_t)group(source, match, 2).integerValue});
+    return attributes;
 }
 
 NSString *metal_stage_padding_member(uint32_t location, uint32_t components)
@@ -189,6 +199,19 @@ MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count, MT
 {
     const MTLSize declared = declared_threadgroup_size(spirv, word_count);
     return is_within(declared, max_total_threads) ? declared : fallback;
+}
+
+const uint32_t *metal_pack_execution_mode(const uint32_t *spirv, size_t word_count, uint32_t mode)
+{
+    for (size_t at = k_spirv_header_words; at < word_count;) {
+        const uint32_t operation = spirv[at] & 0xffff, words = spirv[at] >> 16;
+        if (words == 0 || at + words > word_count || operation == k_spirv_function)
+            break;
+        if (operation == k_spirv_execution_mode && words >= k_spirv_execution_mode_words && spirv[at + 2] == mode)
+            return spirv + at;
+        at += words;
+    }
+    return nullptr;
 }
 
 const MetalMathMode *metal_math_mode(const char *name)
@@ -356,16 +379,10 @@ NSString *declared_constant(NSString *name, uint32_t index)
 
 MTLSize declared_threadgroup_size(const uint32_t *spirv, size_t word_count)
 {
-    for (size_t at = k_spirv_header_words; at < word_count;) {
-        const uint32_t operation = spirv[at] & 0xffff, words = spirv[at] >> 16;
-        if (words == 0 || at + words > word_count || operation == k_spirv_function)
-            break;
-        if (operation == k_spirv_execution_mode && words == k_spirv_local_size_words &&
-            spirv[at + 2] == k_spirv_local_size)
-            return MTLSizeMake(spirv[at + 3], spirv[at + 4], spirv[at + 5]);
-        at += words;
-    }
-    return MTLSizeMake(0, 0, 0);
+    const uint32_t *size = metal_pack_execution_mode(spirv, word_count, k_spirv_local_size);
+    if (size == nullptr || size[0] >> 16 != k_spirv_local_size_words)
+        return MTLSizeMake(0, 0, 0);
+    return MTLSizeMake(size[3], size[4], size[5]);
 }
 
 bool is_within(MTLSize threadgroup, NSUInteger max_total_threads)

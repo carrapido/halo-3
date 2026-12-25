@@ -70,13 +70,13 @@ void metal_pack_begin_encoder(MetalPackResidency &residency);
 
 uint32_t metal_pack_missing_uses(MetalPackResidency &residency, id<MTLResource> resource, uint32_t uses);
 
-bool metal_pack_bind_vertex(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_vertex(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
                             const MetalPackLayout &layout, const MetalPackGroup &group);
 
-bool metal_pack_bind_fragment(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_fragment(id<MTLRenderCommandEncoder> encoder, MetalPackResidency &residency,
                               const MetalPackLayout &layout, const MetalPackGroup &group);
 
-bool metal_pack_bind_kernel(id<MTLComputeCommandEncoder> encoder, MetalPackResidency &residency,
+void metal_pack_bind_kernel(id<MTLComputeCommandEncoder> encoder, MetalPackResidency &residency,
                             const MetalPackLayout &layout, const MetalPackGroup &group);
 
 void metal_pack_bind_null_vertex_buffer(id<MTLRenderCommandEncoder> encoder, uint32_t buffer_index);

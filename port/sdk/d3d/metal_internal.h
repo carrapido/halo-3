@@ -505,7 +505,8 @@ id<MTLLibrary> metal_fallback_library(MetalBackend &b);
 // cmd_set_scissor, cmd_bind_pipeline, cmd_bind_group, cmd_bind_group_pair, cmd_bind_vertex_buffer,
 // cmd_bind_index_buffer, cmd_xenos_bind_memory, cmd_draw, cmd_draw_indexed, cmd_dispatch, cmd_memory_barrier,
 // cmd_copy_buffer, cmd_copy_buffer_to_image, cmd_copy_image_to_buffer, cmd_readback, cmd_checkpoint,
-// occlusion_begin, occlusion_end, occlusion_result. Owns MetalBackend::render_encoder, rendering*, occlusion_active.
+// pipeline_draws_patches, occlusion_begin, occlusion_end, occlusion_result. Owns MetalBackend::render_encoder,
+// rendering*, occlusion_active.
 void metal_commands_fill_ops(s_gpu_backend_ops &ops);        // [weak default]
 void metal_commands_frame_begin(MetalBackend &b, uint32_t slot); // [weak default] after the slot's wait + retire,
                                                                  // before its command buffer is made (pools, queries)
