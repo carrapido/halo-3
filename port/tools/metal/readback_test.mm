@@ -47,6 +47,7 @@ int PORT_MS_ABI QueryPerformanceFrequency(long long *frequency)
 
 namespace readback_test {
 
+constexpr char k_snapshot_switch[] = "HALO3_METAL_READBACK_SNAPSHOT";
 constexpr uint32_t k_ripple_buffer_bytes = 128u * 128u;
 constexpr uint32_t k_heavy_buffer_bytes = 64u << 20;
 constexpr uint32_t k_heavy_copies = 24;
@@ -744,6 +745,49 @@ void test_statistics_count_every_lock()
            "locks are served from a snapshot only with snapshots on");
 }
 
+void test_default_follows_the_pack()
+{
+    const char *setting = getenv(k_snapshot_switch);
+    const bool was_set = setting != nullptr;
+    const std::string given = was_set ? setting : "";
+    unsetenv(k_snapshot_switch);
+    g_xenos = true;
+    expect(!xe_readback_prefetch_enabled(), "without the switch a version 3 pack keeps the readback that stops the frame");
+    g_xenos = false;
+    expect(xe_readback_prefetch_enabled(), "without the switch a version 2 pack reads back from snapshots");
+    g_xenos = true;
+    if (was_set)
+        setenv(k_snapshot_switch, given.c_str(), 1);
+}
+
+void end_frames_until_destroyed_buffers_are_released()
+{
+    for (uint32_t frame = 0; frame < 6; frame++) {
+        begin_frame();
+        end_frame_and_wait();
+    }
+    gpu_wait_idle(g_gpu);
+}
+
+void test_exports_of_a_skipped_dispatch_are_not_kept()
+{
+    ExportedMemory &exported = exported_memory(0);
+    const KernelByAddress &kernel = kernel_writing(exported, 1, "one");
+    const s_gpu_pipeline *pipeline = reinterpret_cast<const s_gpu_pipeline *>(&kernel.pipeline);
+    begin_frame();
+    s_gpu_buffer *buffer = uploaded_buffer(std::vector<uint8_t>(64));
+    __weak id<MTLBuffer> kept = metal_buffer(buffer)->buffer;
+    s_gpu_buffer *streams[GPU_XENOS_STREAM_VIEWS] = {};
+    s_gpu_buffer *exports[GPU_XENOS_EXPORT_VIEWS] = {buffer};
+    gpu_cmd_xenos_bind_memory(g_gpu, pipeline, streams, exports);
+    gpu_cmd_bind_pipeline(g_gpu, pipeline);
+    gpu_cmd_dispatch(g_gpu, 0, 1, 1);
+    gpu_buffer_destroy(g_gpu, buffer);
+    end_frame_and_wait();
+    end_frames_until_destroyed_buffers_are_released();
+    expect(kept == nil, "the export of a dispatch that did not happen is released with its frame");
+}
+
 void keep_backend_log(void *, const char *text) { keep_log_line(text); }
 
 bool start_device()
@@ -776,11 +820,14 @@ int main()
 {
     using namespace readback_test;
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    const char *setting = getenv("HALO3_METAL_READBACK_SNAPSHOT");
+    const char *setting = getenv(k_snapshot_switch);
     g_snapshots_on = setting == nullptr || setting[0] != '0';
     printf("snapshots %s\n", g_snapshots_on ? "on" : "off");
     @autoreleasepool {
         if (start_device()) {
+#ifndef READBACK_TEST_BASE
+            test_default_follows_the_pack();
+#endif
             test_lock_reads_what_the_gpu_exported(k_xenos_endian_8in32, "version 3 byte order");
             test_lock_reads_what_the_gpu_exported(0, "version 2 byte order");
             test_read_only_locks_repeat();
@@ -799,6 +846,7 @@ int main()
             test_two_exports_by_address_in_one_frame();
             test_export_by_address_copied_in_a_later_frame();
             test_fast_export_after_a_slow_one_of_the_frame_before();
+            test_exports_of_a_skipped_dispatch_are_not_kept();
             expect(no_frame_failed(), "no frame failed or timed out on the GPU");
             gpu_wait_idle(g_gpu);
         }

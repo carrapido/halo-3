@@ -2052,11 +2052,15 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
 
 void declare_exports_written(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder)
 {
-    for (id<MTLBuffer> __strong &exported : c.kernel_exports) {
+    for (id<MTLBuffer> exported : c.kernel_exports)
         if (exported != nil)
             [encoder useResource:exported usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+}
+
+void forget_kernel_exports(MetalCommandState &c)
+{
+    for (id<MTLBuffer> __strong &exported : c.kernel_exports)
         exported = nil;
-    }
 }
 
 void bind_xenos_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder, const MetalPipeline &p)
@@ -2094,7 +2098,7 @@ bool bind_pack_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder
     return true;
 }
 
-void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
+void dispatch_bound_kernel(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
@@ -2122,6 +2126,12 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
     // memexport writes by address: later encoders wait for them
     [encoder updateFence:c.fence];
     c.fence_pending = 1;
+}
+
+void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
+{
+    dispatch_bound_kernel(gpu, groups_x, groups_y, groups_z);
+    forget_kernel_exports(cstate(metal(gpu)));
 }
 
 // ---- occlusion queries (visibility results) ----
@@ -2209,6 +2219,7 @@ int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, ui
 void metal_commands_frame_begin(MetalBackend &b, uint32_t slot)
 {
     MetalCommandState &c = cstate(b);
+    forget_kernel_exports(c);
     // bind groups of the slot's previous frame, and those freed while it was recorded
     for (MetalBindGroup *g : c.frame_groups[slot])
         c.free_groups.push_back(g);

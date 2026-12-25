@@ -15190,8 +15190,7 @@ bool xe_environment_switch(const char *name, bool otherwise)
 
 bool xe_readback_prefetch_enabled()
 {
-    static const bool wanted = xe_environment_switch("HALO3_METAL_READBACK_SNAPSHOT", true);
-    return wanted && g_gpu->caps.kind == k_gpu_backend_metal;
+    return xe_environment_switch("HALO3_METAL_READBACK_SNAPSHOT", !g_xenos) && g_gpu->caps.kind == k_gpu_backend_metal;
 }
 
 const uint32_t k_xe_prefetch_bytes = 16u << 10;
