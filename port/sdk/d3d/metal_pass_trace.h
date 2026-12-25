@@ -38,6 +38,7 @@ id<MTLBlitCommandEncoder> metal_traced_blit_encoder(MetalBackend &b);
 id<MTLBlitCommandEncoder> metal_traced_upload_encoder(MetalBackend &b);
 void metal_traced_shader_work(MetalPassTrace &trace, uint64_t shader);
 void metal_traced_copy(MetalPassTrace &trace, id<MTLResource> destination);
+void metal_traced_helper(MetalPassTrace &trace, const char *kernel, id<MTLTexture> source, id<MTLTexture> destination);
 void metal_traced_upload(MetalPassTrace &trace);
 
 inline id<MTLRenderCommandEncoder> metal_new_render_encoder(MetalBackend &b, MTLRenderPassDescriptor *pass, const char *name)
@@ -71,6 +72,12 @@ inline void metal_note_copy(MetalBackend &b, id<MTLResource> destination)
 {
     if (b.pass_trace != nullptr)
         metal_traced_copy(*b.pass_trace, destination);
+}
+
+inline void metal_note_helper(MetalBackend &b, const char *kernel, id<MTLTexture> source, id<MTLTexture> destination)
+{
+    if (b.pass_trace != nullptr)
+        metal_traced_helper(*b.pass_trace, kernel, source, destination);
 }
 
 inline void metal_note_upload(MetalBackend &b)

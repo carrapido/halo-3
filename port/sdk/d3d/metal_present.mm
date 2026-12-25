@@ -28,7 +28,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Foundation/Foundation.h>
-#include "metal_internal.h"
+#include "metal_pass_trace.h"
 #include <atomic>
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -515,8 +515,10 @@ void present_rect(uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th, uint32_t o
     out[3] = dst_h;
 }
 
+using NewRenderEncoder = id<MTLRenderCommandEncoder> (^)(MTLRenderPassDescriptor *pass);
+
 // Draws the top-left tw x th of `source` into `destination` (cleared black outside the letterboxed rectangle).
-bool encode_present(MetalPresentState &s, id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline,
+bool encode_present(MetalPresentState &s, NewRenderEncoder new_encoder, id<MTLRenderPipelineState> pipeline,
                     id<MTLTexture> source, uint32_t tw, uint32_t th, id<MTLTexture> destination)
 {
     const uint32_t sw = (uint32_t)destination.width, sh = (uint32_t)destination.height;
@@ -527,7 +529,7 @@ bool encode_present(MetalPresentState &s, id<MTLCommandBuffer> commands, id<MTLR
     uint32_t rect[4];
     present_rect(sw, sh, tw, th, rect);
     s.present_pass.colorAttachments[0].texture = destination;
-    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:s.present_pass];
+    id<MTLRenderCommandEncoder> encoder = new_encoder(s.present_pass);
     s.present_pass.colorAttachments[0].texture = nil; // do not keep the drawable alive
     if (encoder == nil)
         return false;
@@ -602,6 +604,7 @@ uint32_t run_kernel(MetalBackend &b, const char *name, uint32_t kernel, id<MTLTe
     if (encoder == nil)
         return 0;
     encode_kernel(encoder, pipeline, kernel, source, destination, extra, parameters, parameters_offset, width, height);
+    metal_note_helper(b, k_kernel_names[kernel], source, destination);
     // The compute encoder stays open so back-to-back helper kernels share it; whatever opens the next encoder closes it.
     return 1;
 }
@@ -843,7 +846,12 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
     id<MTLTexture> drawable = b.drawable.texture;
     id<MTLRenderPipelineState> pipeline = present_pipeline(b, drawable.pixelFormat);
     metal_end_encoders(b);
-    encode_present(*b.present_state, b.command_buffer, pipeline, t->color->texture, t->width, t->height, drawable);
+    MetalBackend *backend = &b;
+    const NewRenderEncoder new_encoder = ^(MTLRenderPassDescriptor *pass) {
+        return metal_new_render_encoder(*backend, pass, "present");
+    };
+    if (encode_present(*b.present_state, new_encoder, pipeline, t->color->texture, t->width, t->height, drawable))
+        metal_note_shader_work(b, 0);
 }
 
 } // namespace
@@ -1013,7 +1021,10 @@ static bool metal_present_selftest(MetalBackend &b)
         run(k_kernel_display_gamma, src_gamma_b, dst_gamma_b, nil, ramps, 4352, 2, 1);
         run(k_kernel_resolve_scale, src_scale, dst_scale, nil, scale_buffer, 0, 2, 2);
         [e endEncoding];
-        encode_present(*state, commands, present, src_present, 2, 2, dst_present);
+        const NewRenderEncoder new_encoder = ^(MTLRenderPassDescriptor *pass) {
+            return [commands renderCommandEncoderWithDescriptor:pass];
+        };
+        encode_present(*state, new_encoder, present, src_present, 2, 2, dst_present);
     });
     if (submitted != k_gpu_ok) {
         t.check("submission", false, "the command buffer failed");

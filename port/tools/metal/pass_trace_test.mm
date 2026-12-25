@@ -28,6 +28,12 @@ int PORT_MS_ABI z_inflateEnd(PackStream *) { return Z_OK; }
 int port_window_is_focused(void) { return 1; }
 }
 
+@interface OffscreenDrawable : NSObject
+@property(nonatomic, strong) id<MTLTexture> texture;
+@end
+@implementation OffscreenDrawable
+@end
+
 namespace pass_trace_test {
 
 constexpr uint32_t k_width = 1600, k_height = 1000;
@@ -108,7 +114,9 @@ void count_counter_buffers(id<MTLDevice> device)
 }
 
 struct Scene {
-    s_gpu_image *color, *depth, *copy, *half_size, *uploaded;
+    s_gpu_image *color, *depth, *copy, *half_size, *uploaded, *gamma_codes, *linear;
+    s_gpu_render_target *presented;
+    OffscreenDrawable *drawable;
     s_gpu_buffer *source, *staging;
     MetalPipeline large, vertex_heavy, kernel;
 };
@@ -136,6 +144,19 @@ id<MTLRenderPipelineState> make_render_state(id<MTLLibrary> library, NSString *v
     return [metal(g_gpu).device newRenderPipelineStateWithDescriptor:descriptor error:nil];
 }
 
+OffscreenDrawable *make_drawable()
+{
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:k_width
+                                                                                         height:k_height
+                                                                                      mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget;
+    descriptor.storageMode = MTLStorageModePrivate;
+    OffscreenDrawable *drawable = [OffscreenDrawable new];
+    drawable.texture = [metal(g_gpu).device newTextureWithDescriptor:descriptor];
+    return drawable;
+}
+
 Scene make_scene()
 {
     const uint32_t color_usage = k_gpu_image_color_attachment | k_gpu_image_sampled | k_gpu_image_transfer_src |
@@ -147,6 +168,11 @@ Scene make_scene()
     scene.uploaded = make_image(k_gpu_format_r8g8b8a8_unorm, 64, 64, k_gpu_image_sampled | k_gpu_image_transfer_dst);
     scene.depth = make_image(gpu_caps(g_gpu)->depth_stencil_format, k_width, k_height,
                              k_gpu_image_depth_stencil_attachment);
+    const uint32_t converted_usage = k_gpu_image_sampled | k_gpu_image_storage;
+    scene.gamma_codes = make_image(k_gpu_format_r8g8b8a8_unorm, k_width, k_height, converted_usage);
+    scene.linear = make_image(k_gpu_format_r16g16b16a16_unorm, k_width, k_height, converted_usage);
+    scene.presented = gpu_render_target_create(g_gpu, k_width, k_height, k_gpu_format_r8g8b8a8_unorm, 0);
+    scene.drawable = make_drawable();
     const uint32_t buffer_usage = k_gpu_buffer_storage | k_gpu_buffer_transfer_src | k_gpu_buffer_transfer_dst;
     scene.source = gpu_buffer_create(g_gpu, k_prefix_bytes, buffer_usage, k_gpu_memory_gpu);
     scene.staging = gpu_buffer_create(g_gpu, k_prefix_bytes, buffer_usage, k_gpu_memory_readback);
@@ -363,9 +389,54 @@ void test_one_frame_a_period_lists_its_passes(const Scene &scene, uint32_t perio
     expect_total_consistent(frame, "the frame");
 }
 
+void decode_gamma(const Scene &scene) { gpu_cmd_convert_pwl(g_gpu, scene.gamma_codes, scene.linear, 0); }
+void encode_gamma(const Scene &scene) { gpu_cmd_convert_pwl(g_gpu, scene.linear, scene.gamma_codes, 1); }
+
+void present(const Scene &scene)
+{
+    MetalBackend &backend = metal(g_gpu);
+    backend.drawable = (id<CAMetalDrawable>)scene.drawable;
+    gpu_cmd_blit_to_swapchain(g_gpu, scene.presented);
+    backend.drawable = nil;
+}
+
+void record_helpers_and_present(const Scene &scene)
+{
+    decode_gamma(scene);
+    large_triangles_pass(scene);
+    encode_gamma(scene);
+    decode_gamma(scene);
+    present(scene);
+}
+
+void test_helper_kernels_and_the_present_are_named(const Scene &scene, uint32_t period)
+{
+    const std::vector<TracedFrame> frames = trace_of_frames(scene, period, record_helpers_and_present);
+    const std::vector<std::string> kinds = {"compute", "render_pass", "compute", "present"};
+    if (!expect(frames.size() == 1 && kinds_of(frames[0]) == kinds,
+                "helper kernels back to back share a pass, and the present has its own"))
+        return;
+    const std::string decode = " h3_pwl_decode 1600x1000 r8g8b8a8_unorm to r16g16b16a16_unorm";
+    const std::string encode = " h3_pwl_encode 1600x1000 r16g16b16a16_unorm to r8g8b8a8_unorm";
+    const TracedFrame &frame = frames[0];
+    expect(says(frame.lines[0], {"compute" + decode + " |", "dispatches=1"}),
+           "a helper kernel's pass names it, its size and its formats");
+    expect(says(frame.lines[2], {"compute" + encode + decode + " |", "dispatches=2"}),
+           "two helper kernels that share a pass are both named, in order");
+    expect(says(frame.lines[3], {"present 1600x1000 b8g8r8a8_unorm[clear/store]", "draws=1", "vertex=", "fragment="}),
+           "the present names its attachment and its draw, and both its stages are timed");
+    expect(frame.unsampled == 0, "the helper kernels and the present are timed");
+}
+
+void record_every_kind_with_helpers(const Scene &scene)
+{
+    record_every_kind_of_pass(scene);
+    record_helpers_and_present(scene);
+}
+
 void test_switched_off_leaves_nothing(const Scene &scene)
 {
-    trace_of_frames(scene, 8, record_every_kind_of_pass);
+    trace_of_frames(scene, 8, record_every_kind_with_helpers);
     expect(trace_lines().empty(), "switched off: no trace line");
     expect(g_counter_buffers == 0, "switched off: no counter buffer is made");
 }
@@ -430,6 +501,7 @@ void test_all(uint32_t period)
     } else {
         test_one_frame_a_period_lists_its_passes(scene, period);
         test_split_frame_is_traced_whole(scene, period);
+        test_helper_kernels_and_the_present_are_named(scene, period);
     }
     test_split_frame_counts_no_moment_twice(scene);
     gpu_wait_idle(g_gpu);

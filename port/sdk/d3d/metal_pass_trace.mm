@@ -244,6 +244,15 @@ void metal_traced_copy(MetalPassTrace &trace, id<MTLResource> destination)
     span.name = "copy" + level_size_text(texture, 0) + " " + format_name(texture.pixelFormat);
 }
 
+void metal_traced_helper(MetalPassTrace &trace, const char *kernel, id<MTLTexture> source, id<MTLTexture> destination)
+{
+    if (trace.open == nullptr)
+        return;
+    trace.open->work++;
+    trace.open->name += std::string(" ") + kernel + level_size_text(destination, 0) + " " +
+                        format_name(source.pixelFormat) + " to " + format_name(destination.pixelFormat);
+}
+
 void metal_traced_upload(MetalPassTrace &trace)
 {
     if (trace.uploads != nullptr)
