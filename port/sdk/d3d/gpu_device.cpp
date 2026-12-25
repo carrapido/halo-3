@@ -5424,6 +5424,31 @@ void scan_pc_members(s_shader_entry *entry)
     }
 }
 
+struct s_shader_spirv {
+    const uint32_t *code;
+    size_t words;
+};
+
+s_shader_spirv shader_spirv(const s_shader_entry *entry)
+{
+    s_shader_pack_shader_info info;
+    size_t size = 0;
+    const uint32_t *code = shader_pack_get_shader(g_pack, entry->shader_index, &info)
+                               ? shader_pack_module_code(g_pack, info.module_index, &size) : 0;
+    return { code, code != 0 ? size / 4u : 0 };
+}
+
+template <typename Visit> void for_each_spirv_instruction(const s_shader_spirv &spirv, Visit visit)
+{
+    for (size_t w = 5; w < spirv.words;) {
+        const uint32_t opcode = spirv.code[w] & 0xffffu, length = spirv.code[w] >> 16;
+        if (length == 0 || w + length > spirv.words)
+            break;
+        visit(opcode, length, spirv.code + w);
+        w += length;
+    }
+}
+
 // Whether a vertex shader's SPIR-V reads SV_InstanceID (OpDecorate (71) <id> BuiltIn (11) InstanceIndex (43)): the DX11
 // GPU-effect render shaders (beam.fx, light_volume.fx, particle_render.hlsl) split the Xbox vertex index into
 // (SV_InstanceID, SV_VertexID) and are drawn instanced (port_gpu_draw).
@@ -5431,21 +5456,85 @@ bool shader_reads_instance(s_shader_entry *entry)
 {
     if (entry->reads_instance == 0) {
         entry->reads_instance = 2;
-        s_shader_pack_shader_info info;
-        size_t size = 0;
-        const uint32_t *code = shader_pack_get_shader(g_pack, entry->shader_index, &info)
-                                   ? shader_pack_module_code(g_pack, info.module_index, &size) : 0;
-        const size_t words = code != 0 ? size / 4u : 0;
-        for (size_t w = 5; w < words;) {
-            const uint32_t opcode = code[w] & 0xffffu, length = code[w] >> 16;
-            if (length == 0 || w + length > words)
-                break;
-            if (opcode == 71u && length >= 4u && code[w + 2] == 11u && code[w + 3] == 43u)
+        for_each_spirv_instruction(shader_spirv(entry), [&](uint32_t opcode, uint32_t length, const uint32_t *op) {
+            if (opcode == 71u && length >= 4u && op[2] == 11u && op[3] == 43u)
                 entry->reads_instance = 1;
-            w += length;
-        }
+        });
     }
     return entry->reads_instance == 1;
+}
+
+uint32_t declared_color_outputs(const s_shader_spirv &spirv);
+
+uint32_t shader_color_outputs(s_shader_entry *entry)
+{
+    if (entry->source_color_outputs == 0) {
+        const uint32_t declared = declared_color_outputs(shader_spirv(entry));
+        entry->source_color_outputs = declared != 0 ? declared : 0xfu;
+    }
+    return entry->source_color_outputs;
+}
+
+struct s_spirv_outputs {
+    enum e_id : uint32_t { k_unknown, k_builtin, k_one_location_type, k_first_location };
+
+    uint32_t *ids;
+    uint32_t bound;
+    uint32_t color_mask;
+    bool has_unknown;
+
+    void visit(uint32_t opcode, uint32_t length, const uint32_t *op)
+    {
+        enum { op_type_int = 21, op_type_vector = 23, op_type_pointer = 32, op_variable = 59, op_decorate = 71,
+               storage_output = 3 };
+        if (length < 3u)
+            return;
+        if (opcode == op_decorate && length >= 4u)
+            note_decoration(id(op[1]), op[2], op[3]);
+        else if (opcode >= op_type_int && opcode <= op_type_vector)
+            id(op[1]) = k_one_location_type;
+        else if (opcode == op_type_pointer && length >= 4u)
+            id(op[1]) = id(op[3]);
+        else if (opcode == op_variable && length >= 4u && op[3] == storage_output)
+            add_output(id(op[1]), id(op[2]));
+    }
+
+    void note_decoration(uint32_t &decorated, uint32_t decoration, uint32_t value)
+    {
+        enum { decoration_builtin = 11, decoration_location = 30 };
+        if (decoration == decoration_builtin)
+            decorated = k_builtin;
+        else if (decoration == decoration_location)
+            decorated = k_first_location + value;
+    }
+
+    void add_output(uint32_t type, uint32_t variable)
+    {
+        if (variable == k_builtin)
+            return;
+        const uint32_t location = variable - k_first_location;
+        if (type == k_one_location_type && location < 4u)
+            color_mask |= 1u << location;
+        else
+            has_unknown = true;
+    }
+
+    uint32_t &id(uint32_t index) { return ids[index < bound ? index : 0u]; }
+};
+
+uint32_t declared_color_outputs(const s_shader_spirv &spirv)
+{
+    const uint32_t bound = spirv.words > 5 && spirv.code[0] == 0x07230203u ? spirv.code[3] : 0u;
+    if (bound == 0 || bound >= (1u << 22))
+        return 0;
+    s_spirv_outputs outputs = { (uint32_t *)calloc(bound, sizeof(uint32_t)), bound, 0, false };
+    if (outputs.ids == 0)
+        return 0;
+    for_each_spirv_instruction(spirv, [&](uint32_t opcode, uint32_t length, const uint32_t *op) {
+        outputs.visit(opcode, length, op);
+    });
+    free(outputs.ids);
+    return outputs.has_unknown ? 0u : outputs.color_mask;
 }
 
 // Whether a shader compares depth through the sampler at (set, binding): MCC's DX11 shadow lookups (shadow_generate.fx
@@ -6312,7 +6401,7 @@ void build_blend_state(const s_port_gpu_render_state &rs, uint32_t slots, s_gpu_
     state.color_attachment_count = count;
 }
 
-// `slots`: the color slots the draw's rendering attaches (attached_color_slots, as given to ensure_pass).
+// `slots`: the color slots the draw's rendering attaches (attached_color_slots, less those ensure_pass left out).
 void build_state(const s_port_gpu_render_state &rs, uint32_t topology, bool restart, uint32_t slots,
                  s_gpu_graphics_state *state)
 {
@@ -6324,7 +6413,8 @@ void build_state(const s_port_gpu_render_state &rs, uint32_t topology, bool rest
     for (uint32_t i = 0; i < 4; i++) {
         const bool bound = g_bound_color[i] != 0 && g_bound_color[i]->image != 0;
         if (bound && (slots & (1u << i)) == 0) {
-            // a slot left out for another bound to the same EDRAM (attached_color_slots): no attachment, no writes
+            // a slot left out for another bound to the same EDRAM (attached_color_slots) or because the draw does not
+            // write it (ensure_pass): no attachment, no writes
             state->color_formats[i] = k_gpu_format_undefined;
             state->color_exp_bias[i] = 0;
             continue;
@@ -10186,11 +10276,12 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
         report(0x6e6f6463u, "a draw without a vertex declaration (skipped)");
         return;
     }
-    const uint32_t written = written_color_slots(draw->state, depth_only ? 0u : 0xfu);
+    const uint32_t written = written_color_slots(draw->state, depth_only ? 0u : shader_color_outputs(ps));
     uint32_t slots = attached_color_slots(written);
     if (!begin_frame())
         return;
-    if (!ensure_pass(touches_depth(draw->state), slots, written))
+    uint32_t *const attached_slots = written != 0 ? &slots : nullptr;
+    if (!ensure_pass(touches_depth(draw->state), slots, written, attached_slots))
         return;
     if (!vs->pack_info_cached)
         return;

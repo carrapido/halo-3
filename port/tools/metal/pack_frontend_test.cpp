@@ -32,9 +32,10 @@ const uint32_t *shader_pack_module_code(s_shader_pack *, uint32_t module, size_t
     *size = g_modules[module].code.size() * sizeof(uint32_t);
     return g_modules[module].code.data();
 }
-int shader_pack_get_shader(const s_shader_pack *, uint32_t, s_shader_pack_shader_info *out)
+int shader_pack_get_shader(const s_shader_pack *, uint32_t shader, s_shader_pack_shader_info *out)
 {
     *out = {};
+    out->module_index = shader;
     out->name = "fake";
     out->vertex_type = g_vertex_type;
     return 1;
@@ -53,6 +54,13 @@ struct Recorded {
     int32_t vertex_offset;
 };
 static Recorded g_recorded;
+
+struct RecordedPasses {
+    std::vector<uint32_t> attached_slots;
+    uint32_t conversions;
+};
+static RecordedPasses g_passes;
+static uint32_t g_is_rendering;
 
 static uint64_t fake_nothing() { return 0; }
 static gpu_shader fake_module(s_gpu_backend *, s_shader_pack *, uint32_t module, const char **)
@@ -85,6 +93,28 @@ static void fake_draw_indexed(s_gpu_backend *, uint32_t indices, uint32_t, uint3
     g_recorded.vertex_offset = vertex_offset;
 }
 
+static void fake_begin_rendering(s_gpu_backend *, s_gpu_image *const *colors, uint32_t count, s_gpu_image *,
+                                 const s_gpu_clear *)
+{
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < count; i++)
+        slots |= colors[i] != nullptr ? 1u << i : 0u;
+    g_passes.attached_slots.push_back(slots);
+    g_is_rendering = 1;
+}
+static void fake_end_rendering(s_gpu_backend *) { g_is_rendering = 0; }
+static uint32_t fake_convert_pwl(s_gpu_backend *, s_gpu_image *, s_gpu_image *, uint32_t)
+{
+    g_passes.conversions++;
+    g_is_rendering = 0;
+    return 1;
+}
+static void fake_image_desc(const s_gpu_backend *, const s_gpu_image *, s_gpu_image_desc *desc)
+{
+    *desc = {};
+    desc->usage = k_gpu_image_storage;
+}
+
 static s_gpu_backend g_fake_gpu;
 static std::vector<uint8_t> g_ring_memory(4u << 20);
 static int g_vertex_shader;
@@ -93,7 +123,7 @@ static s_target_entry g_depth_target;
 static void start_device(uint32_t kind)
 {
     static s_gpu_backend_ops ops;
-    static const uint32_t rendering = 1, extent = 64;
+    static const uint32_t extent = 64;
     void *nothing = (void *)fake_nothing;
     for (size_t i = 0; i < sizeof(ops) / sizeof(void *); i++)
         memcpy((uint8_t *)&ops + i * sizeof(void *), &nothing, sizeof(nothing));
@@ -103,12 +133,17 @@ static void start_device(uint32_t kind)
     ops.cmd_draw = fake_draw;
     ops.cmd_draw_indexed = fake_draw_indexed;
     ops.cmd_bind_index_buffer = fake_index_buffer;
+    ops.cmd_begin_rendering = fake_begin_rendering;
+    ops.cmd_end_rendering = fake_end_rendering;
+    ops.cmd_convert_pwl = fake_convert_pwl;
+    ops.image_get_desc = fake_image_desc;
     g_fake_gpu = {};
     g_fake_gpu.ops = &ops;
-    g_fake_gpu.rendering_ptr = &rendering;
+    g_fake_gpu.rendering_ptr = &g_is_rendering;
     g_fake_gpu.rendering_width_ptr = g_fake_gpu.rendering_height_ptr = &extent;
     g_fake_gpu.caps.kind = kind;
     g_fake_gpu.caps.frames_in_flight = 1;
+    g_is_rendering = 1;
     g_gpu = &g_fake_gpu;
     g_started = 1;
     g_ring_size = (uint32_t)g_ring_memory.size();
@@ -133,6 +168,7 @@ static void start_device(uint32_t kind)
     if (g_pipeline_index.keys)
         memset(g_pipeline_index.keys, 0, g_pipeline_index.capacity * sizeof(uint64_t));
     g_recorded = {};
+    g_passes = {};
 }
 
 static const s_xenos_d3d_vertex_element k_position_only[] = {
@@ -282,12 +318,155 @@ static void test_preload()
           "another backend with tessellation: tessellation modules are loaded");
 }
 
+enum : uint32_t { k_vertex_module, k_writes_one, k_writes_two, k_writes_array, k_writes_none, k_color_modules };
+static int g_pixel_shaders[k_color_modules];
+
+static FakeModule fragment_with_outputs(const std::vector<uint32_t> &locations, bool is_array = false)
+{
+    enum : uint32_t { k_float = 1, k_vector, k_count, k_array, k_pointer, k_depth, k_first_output };
+    std::vector<uint32_t> code = { 0x07230203u, 0x10000u, 0, k_first_output + (uint32_t)locations.size(), 0 };
+    const auto add = [&](uint32_t opcode, std::vector<uint32_t> operands) {
+        code.push_back((uint32_t)(operands.size() + 1u) << 16 | opcode);
+        code.insert(code.end(), operands.begin(), operands.end());
+    };
+    add(71, { k_depth, 11, 22 });
+    for (uint32_t i = 0; i < locations.size(); i++)
+        add(71, { k_first_output + i, 30, locations[i] });
+    add(22, { k_float, 32 });
+    add(23, { k_vector, k_float, 4 });
+    add(43, { k_float, k_count, 2 });
+    add(28, { k_array, k_vector, k_count });
+    add(32, { k_pointer, 3, is_array ? k_array : k_vector });
+    add(59, { k_pointer, k_depth, 3 });
+    for (uint32_t i = 0; i < locations.size(); i++)
+        add(59, { k_pointer, k_first_output + i, 3 });
+    return { code, false };
+}
+
+static void register_pixel_shaders()
+{
+    g_modules = { module_with(1), fragment_with_outputs({ 0 }), fragment_with_outputs({ 0, 1 }),
+                  fragment_with_outputs({ 0 }, true), fragment_with_outputs({}) };
+    for (uint32_t module = k_writes_one; module < k_color_modules; module++) {
+        s_shader_entry &entry = g_shaders.push()->slots[0];
+        entry.shader_index = module;
+        entry.bindings_prepared = true;
+        map_set(&g_shader_index, key_of(&g_pixel_shaders[module]), g_shaders.count - 1u);
+    }
+}
+
+enum : uint32_t { k_hdr_gamma, k_hdr_codes, k_other_target };
+
+static void add_color_target(uint32_t logical_target, bool is_gamma)
+{
+    s_target_entry &target = *g_targets.push();
+    target.key = &target;
+    target.image = (s_gpu_image *)(uintptr_t)(16u * (g_targets.count + 1u));
+    target.width = target.host_width = target.height = target.host_height = 64;
+    target.scale = 1;
+    target.logical_target = logical_target;
+    target.d3d_format = k_xenos_format_8_8_8_8 | (is_gamma ? 0x3fu << 9 : 0u);
+    target.host_format = is_gamma ? k_gpu_format_r16g16b16a16_unorm : k_gpu_format_b8g8r8a8_unorm;
+}
+
+static void start_color_scene()
+{
+    start_device(k_gpu_backend_metal);
+    if (g_targets.count == 0) {
+        register_pixel_shaders();
+        add_color_target(14, true);
+        add_color_target(14, false);
+        add_color_target(15, true);
+    }
+    for (uint32_t i = 0; i < g_targets.count; i++)
+        g_targets.items[i].content = 0;
+    end_pass();
+}
+
+static void bind_targets(const std::vector<uint32_t> &targets, s_target_entry *depth)
+{
+    for (uint32_t i = 0; i < 4; i++)
+        g_bound_color[i] = i < targets.size() ? &g_targets.items[targets[i]] : nullptr;
+    g_bound_depth = depth;
+}
+
+static void draw_triangle(const void *pixel_shader, bool touches_depth, uint32_t write_mask = 15)
+{
+    static const std::vector<float> vertices(3 * 3);
+    s_port_gpu_draw draw = depth_draw(vertices, 12);
+    draw.pixel_shader = pixel_shader;
+    draw.state.z_enable = touches_depth;
+    for (uint32_t i = 0; i < 4; i++) {
+        draw.state.color_write_enable[i] = write_mask;
+        draw.state.blend_control[i] = 0x07060706u;
+    }
+    port_gpu_draw(&draw, ~0ull, PORT_GPU_PT_TRIANGLELIST, 0, 3, 0, 0, nullptr);
+}
+
+static s_gpu_graphics_state draw_between_gamma_draws(uint32_t module)
+{
+    start_color_scene();
+    bind_targets({ k_hdr_gamma }, nullptr);
+    draw_triangle(&g_pixel_shaders[k_writes_one], false);
+    bind_targets({ k_other_target, k_hdr_codes }, nullptr);
+    draw_triangle(&g_pixel_shaders[module], false);
+    const s_gpu_graphics_state state = g_recorded.state;
+    bind_targets({ k_hdr_gamma }, nullptr);
+    draw_triangle(&g_pixel_shaders[k_writes_one], false);
+    return state;
+}
+
+static bool attached(const std::vector<uint32_t> &slots, uint32_t conversions)
+{
+    printf("     %u conversions, slots attached:", g_passes.conversions);
+    for (uint32_t pass : g_passes.attached_slots)
+        printf(" %x", pass);
+    printf("\n");
+    return g_passes.attached_slots == slots && g_passes.conversions == conversions && g_recorded.draws != 0;
+}
+
+static void test_unwritten_slots()
+{
+    const s_gpu_graphics_state one = draw_between_gamma_draws(k_writes_one);
+    check(attached({ 1, 1, 1 }, 0), "one output: the other view of the HDR target is neither attached nor converted");
+    check(one.color_attachment_count == 1 && one.color_formats[1] == k_gpu_format_undefined &&
+              one.blend[1].enable == 0 && one.blend[1].write_mask == 0,
+          "one output: the pipeline has no second attachment, and no blending on it");
+    const s_gpu_graphics_state two = draw_between_gamma_draws(k_writes_two);
+    check(attached({ 1, 3, 1 }, 2), "two outputs: both targets are attached and the HDR target is converted");
+    check(two.color_attachment_count == 2 && two.color_formats[1] == k_gpu_format_b8g8r8a8_unorm &&
+              two.blend[1].enable == 1 && two.blend[1].write_mask == 15,
+          "two outputs: the pipeline has both attachments");
+    draw_between_gamma_draws(k_writes_array);
+    check(attached({ 1, 3, 1 }, 2), "an array of outputs, not understood: every slot is attached as before");
+    draw_between_gamma_draws(k_writes_none);
+    check(attached({ 1, 3, 1 }, 2), "no color output: every slot is attached as before");
+}
+
+static void test_draws_that_write_no_color()
+{
+    start_color_scene();
+    bind_targets({ k_hdr_gamma }, &g_depth_target);
+    draw_triangle(nullptr, true);
+    draw_triangle(nullptr, true);
+    draw_triangle(&g_pixel_shaders[k_writes_one], true);
+    check(attached({ 1 }, 0), "stencil draws without a pixel shader share the pass of the draw they prepare");
+
+    start_color_scene();
+    bind_targets({ k_hdr_gamma }, &g_depth_target);
+    draw_triangle(&g_pixel_shaders[k_writes_one], true, 0);
+    draw_triangle(&g_pixel_shaders[k_writes_one], true);
+    check(attached({ 1 }, 0), "a draw whose color writes are off shares the pass of the next one");
+}
+
 int main()
 {
     test_fans();
     test_strides();
     test_water();
     test_preload();
+    test_unwritten_slots();
+    test_draws_that_write_no_color();
     printf("%d failures\n", g_failures);
     return g_failures != 0;
 }
