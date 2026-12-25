@@ -47,8 +47,9 @@ Runtime binding model (spirv-cross --msl-argument-buffers, tier 1; checked again
 Version 2 modules follow the same rules with their own resources: argument buffers at [[buffer(0)]] (set 0: vertex or
 compute) and [[buffer(1)]] (set 1: pixel) with [[id(n)]] = pack binding, and vertex inputs as [[stage_in]] attributes.
 Vertex stream s is [[buffer(2 + s)]], so a vertex or tessellation-evaluation module that uses buffer 2 to 17 for
-anything else is refused. DXC does not mark positions invariant, so their vertex functions' [[position]] becomes
-[[position, invariant]]: passes that draw the same geometry with different modules must agree on its depth.
+anything else is left out of every output and listed in the failures report as a translate failure, as the launcher
+does. DXC does not mark positions invariant, so their vertex functions' [[position]] becomes [[position, invariant]]:
+passes that draw the same geometry with different modules must agree on its depth.
 """
 import argparse
 from collections import namedtuple
@@ -70,13 +71,13 @@ SKIPPED_STAGES = {"geom": "geometry (rect-list)", "tesc": "tessellation control"
 XENOS_ABI = 5
 PACK_MAGIC = 0x50533348
 PackLayout = namedtuple("PackLayout",
-                        "header_words xenos_abi module_count module_offset blob_size blob_offset table_crc "
-                        "adds_invariance")
+                        "header_words xenos_abi_word module_count_word module_offset_word blob_size_word "
+                        "blob_offset_word table_crc_word is_performance")
 PACK_LAYOUTS = {
-    2: PackLayout(header_words=24, xenos_abi=None, module_count=4, module_offset=5, blob_size=12, blob_offset=13,
-                  table_crc=15, adds_invariance=True),
-    3: PackLayout(header_words=22, xenos_abi=4, module_count=5, module_offset=6, blob_size=19, blob_offset=20,
-                  table_crc=21, adds_invariance=False),
+    2: PackLayout(header_words=24, xenos_abi_word=None, module_count_word=4, module_offset_word=5, blob_size_word=12,
+                  blob_offset_word=13, table_crc_word=15, is_performance=True),
+    3: PackLayout(header_words=22, xenos_abi_word=4, module_count_word=5, module_offset_word=6, blob_size_word=19,
+                  blob_offset_word=20, table_crc_word=21, is_performance=False),
 }
 VERTEX_FUNCTION_STAGES = ("vert", "tese")
 VERTEX_STREAM_BUFFERS = range(2, 18)
@@ -98,14 +99,15 @@ MSL_MAGIC, MSL_VERSION, MSL_HEADER, MSL_ENTRY = 0x534D3348, 1, 64, 32
 def modules(path, selection):
     data = path.read_bytes()
     layout, h = pack_header(data)
-    if layout.xenos_abi is not None and h[layout.xenos_abi] != XENOS_ABI:
-        raise ValueError(f"Xenos ABI {h[layout.xenos_abi]} is not supported by Metal "
+    if layout.xenos_abi_word is not None and h[layout.xenos_abi_word] != XENOS_ABI:
+        raise ValueError(f"Xenos ABI {h[layout.xenos_abi_word]} is not supported by Metal "
                          f"(need ABI {XENOS_ABI}: shaderpack --xenos-abi 5)")
     header, length = h[2], h[3]
-    count, table, blob = h[layout.module_count], h[layout.module_offset], h[layout.blob_offset]
+    count, table, blob = h[layout.module_count_word], h[layout.module_offset_word], h[layout.blob_offset_word]
     if length != len(data) or not (layout.header_words * 4 <= header <= table <= table + count * 24 <= blob <= length):
         raise ValueError("invalid pack offsets")
-    if h[layout.blob_size] != length - blob or zlib.crc32(memoryview(data)[header:blob]) != h[layout.table_crc]:
+    if (h[layout.blob_size_word] != length - blob
+            or zlib.crc32(memoryview(data)[header:blob]) != h[layout.table_crc_word]):
         raise ValueError("invalid pack table CRC or blob length")
     for i in range(count) if selection is None else dict.fromkeys(selection):
         if not 0 <= i < count:
@@ -116,7 +118,7 @@ def modules(path, selection):
         spv = zlib.decompress(data[blob + start:blob + start + compressed])
         if len(spv) != size or zlib.crc32(spv) != crc or spv[:4] != b'\x03\x02\x23\x07':
             raise ValueError(f"invalid SPIR-V module {i}")
-        yield i, (hi << 32) | lo, spv, layout.adds_invariance
+        yield i, (hi << 32) | lo, spv, layout.is_performance
 
 
 def pack_header(data):
@@ -166,9 +168,9 @@ def tail(text, lines=6):
 
 
 class Job:
-    def __init__(self, index, key, stage, name, spv, pack=None, adds_invariance=False):
+    def __init__(self, index, key, stage, name, spv, pack=None, is_performance=False):
         self.index, self.key, self.stage, self.name, self.spv, self.pack = index, key, stage, name, spv, pack
-        self.adds_invariance = adds_invariance and stage in VERTEX_FUNCTION_STAGES
+        self.is_performance_vertex_function = is_performance and stage in VERTEX_FUNCTION_STAGES
 
     def location(self):
         return f"{self.index} ({self.pack})" if self.pack else str(self.index)
@@ -178,27 +180,27 @@ def pack_jobs(packs, selection):
     jobs, skipped, seen = [], {}, set()
     for path in packs:
         pack = path.name if len(packs) > 1 else None
-        for index, key, stage, spv, adds_invariance in staged_modules(path, selection):
+        for index, key, stage, spv, is_performance in staged_modules(path, selection):
             if stage in SKIPPED_STAGES:
                 skipped.setdefault((stage, pack), []).append(index)
             elif key not in seen:
                 seen.add(key)
-                jobs.append(Job(index, key, stage, f"h3_module_{key:016x}", spv, pack, adds_invariance))
+                jobs.append(Job(index, key, stage, f"h3_module_{key:016x}", spv, pack, is_performance))
     return jobs, skipped
 
 
 def staged_modules(path, selection):
     try:
-        for index, key, spv, adds_invariance in modules(path, selection):
+        for index, key, spv, is_performance in modules(path, selection):
             stage, _ = entry_point(spv)
-            yield index, key, stage, spv, adds_invariance
+            yield index, key, stage, spv, is_performance
     except (ValueError, struct.error, zlib.error) as error:
         raise ValueError(f"{path.name}: {error}") from error
 
 
 def table_crc(path):
     layout, h = pack_header(path.read_bytes())
-    return h[layout.table_crc]
+    return h[layout.table_crc_word]
 
 
 def translate(args, job, work):
@@ -217,7 +219,7 @@ def translate(args, job, work):
         return None, ["spirv-cross: " + line for line in tail(r.stderr + r.stdout) or [f"exit {r.returncode}"]]
     out = (cached or work / f"{job.name}.metal")
     tmp = out.with_suffix(".tmp")
-    tmp.write_text(postprocess(raw.read_text(), job.adds_invariance))
+    tmp.write_text(postprocess(raw.read_text(), job.is_performance_vertex_function))
     raw.unlink()
     os.replace(tmp, out)
     return out, None
@@ -237,17 +239,23 @@ def compile_air(args, src, work):
     return obj, None
 
 
-def check_vertex_stream_buffers(jobs, sources):
-    collisions = [f"{job.name} (index={job.location()}) uses [[buffer({buffer})]]"
-                  for job in jobs if job.stage in VERTEX_FUNCTION_STAGES
-                  for buffer in bound_buffers(sources[job.name].read_text()) if buffer in VERTEX_STREAM_BUFFERS]
-    if collisions:
-        raise ValueError(f"buffers {VERTEX_STREAM_BUFFERS[0]} to {VERTEX_STREAM_BUFFERS[-1]} belong to the vertex "
-                         "streams: " + "; ".join(collisions))
+def translate_and_check(args, job, work):
+    path, error = translate(args, job, work)
+    return path, error or vertex_stream_buffer_error(job, path)
+
+
+def vertex_stream_buffer_error(job, source):
+    if not job.is_performance_vertex_function:
+        return None
+    taken = [buffer for buffer in bound_buffers(source.read_text()) if buffer in VERTEX_STREAM_BUFFERS]
+    if not taken:
+        return None
+    return [f"uses [[buffer({taken[0]})]]: buffers {VERTEX_STREAM_BUFFERS[0]} to {VERTEX_STREAM_BUFFERS[-1]} belong "
+            "to the vertex streams"]
 
 
 def bound_buffers(msl):
-    return sorted({int(buffer) for buffer in re.findall(r"\[\[buffer\((\d+)\)", msl)})
+    return [int(buffer) for buffer in re.findall(r"\[\[buffer\((\d+)\)", msl)]
 
 
 def write_archive(path, entries, source_crc):
@@ -301,7 +309,7 @@ def build(args, work):
             print(f"PROGRESS {done * 100 // total} {step} {done}/{total}", flush=True)
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(translate, args, job, work): job for job in jobs}
+        futures = {pool.submit(translate_and_check, args, job, work): job for job in jobs}
         for future in as_completed(futures):
             job = futures[future]
             path, error = future.result()
@@ -314,7 +322,6 @@ def build(args, work):
     translated = time.monotonic()
 
     ok = [job for job in jobs if job.name in results]
-    check_vertex_stream_buffers(ok, results)
     if args.msl_archive:
         model = {v: k for k, v in STAGES.items()}
         write_archive(args.msl_archive, [(job.key, model[job.stage], results[job.name].read_text())

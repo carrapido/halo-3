@@ -5,9 +5,58 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <vector>
 
 #include "../../sdk/d3d/metal_pack_bind.h"
 #include "../../sdk/d3d/metal_pack_pipeline.h"
+#include "pack_test_support.h"
+
+struct Declaration {
+    id<MTLResource> resource;
+    MTLResourceUsage usage;
+    MTLRenderStages stages;
+};
+
+struct Arguments {
+    const char *setter;
+    NSUInteger bytes, index;
+};
+
+@interface RecordingEncoder : NSObject {
+  @public
+    std::vector<Declaration> declarations;
+    std::vector<Arguments> arguments;
+}
+@end
+
+@implementation RecordingEncoder
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+    declarations.push_back({resource, usage, stages});
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+    declarations.push_back({resource, usage, 0});
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    arguments.push_back({"vertex", bytes != nullptr ? length : 0, index});
+}
+
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    arguments.push_back({"fragment", bytes != nullptr ? length : 0, index});
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    arguments.push_back({"kernel", bytes != nullptr ? length : 0, index});
+}
+
+@end
 
 namespace {
 
@@ -16,10 +65,6 @@ constexpr uint32_t k_position_buffer = 2, k_null_buffer = 17;
 constexpr uint32_t k_no_color_outputs = 0;
 constexpr float k_tolerance = 0.01f;
 constexpr uint32_t k_alpha_enabled = 0x80, k_alpha_greater = 5;
-
-struct Color {
-    float r, g, b, a;
-};
 
 constexpr Color k_clear_color[k_targets] = {{5, 6, 7, 8}, {9, 10, 11, 12}};
 
@@ -34,31 +79,11 @@ struct Pipeline {
 
 using Recorder = void (^)(id<MTLRenderCommandEncoder>);
 
-id<MTLDevice> g_device;
-id<MTLCommandQueue> g_queue;
-const char *g_test = "";
-uint32_t g_checks = 0, g_failures = 0;
-
-bool expect(bool holds, const std::string &what)
-{
-    g_checks++;
-    if (holds)
-        return true;
-    g_failures++;
-    printf("FAIL %s: %s\n", g_test, what.c_str());
-    return false;
-}
-
 std::string text_of(Color c)
 {
     char text[96];
     snprintf(text, sizeof(text), "(%g, %g, %g, %g)", c.r, c.g, c.b, c.a);
     return text;
-}
-
-std::string message_of(NSError *error)
-{
-    return error != nil ? error.localizedDescription.UTF8String : "no error reported";
 }
 
 bool is_near(float a, float b) { return fabsf(a - b) <= k_tolerance; }
@@ -68,33 +93,6 @@ void expect_color(Color actual, Color wanted, const std::string &what)
     const bool same = is_near(actual.r, wanted.r) && is_near(actual.g, wanted.g) && is_near(actual.b, wanted.b) &&
                       is_near(actual.a, wanted.a);
     expect(same, what + " is " + text_of(actual) + ", expected " + text_of(wanted));
-}
-
-NSString *const k_prelude = @"#include <metal_stdlib>\nusing namespace metal;\n";
-
-NSString *const k_full_screen = @R"(
-struct full_screen_out
-{
-    float4 position [[position]];
-};
-vertex full_screen_out full_screen(uint index [[vertex_id]])
-{
-    full_screen_out out = {};
-    out.position = float4(float2((index << 1) & 2, index & 2) * 2.0 - 1.0, 0.0, 1.0);
-    return out;
-}
-)";
-
-id<MTLFunction> make_function(NSString *source, NSString *name, MTLFunctionConstantValues *constants = nil)
-{
-    NSError *error = nil;
-    id<MTLLibrary> library = [g_device newLibraryWithSource:[k_prelude stringByAppendingString:source] options:nil
-                                                      error:&error];
-    id<MTLFunction> function = constants != nil
-                                   ? [library newFunctionWithName:name constantValues:constants error:&error]
-                                   : [library newFunctionWithName:name];
-    expect(function != nil, std::string("function ") + name.UTF8String + ": " + message_of(error));
-    return function;
 }
 
 MTLRenderPipelineDescriptor *make_descriptor(id<MTLFunction> vertex, id<MTLFunction> fragment)
@@ -509,6 +507,132 @@ void test_residency_is_declared_once_per_encoder()
            "a new encoder declares its uses again");
 }
 
+MetalPackLayout layout_of(std::vector<MetalPackMember> members)
+{
+    MetalPackLayout layout;
+    layout.bytes = (uint32_t)members.size() * 8;
+    layout.members = std::move(members);
+    return layout;
+}
+
+void expect_declarations(RecordingEncoder *recorder, const std::vector<Declaration> &wanted, const std::string &what)
+{
+    const std::vector<Declaration> &actual = recorder->declarations;
+    if (!expect(actual.size() == wanted.size(), what + ": " + std::to_string(actual.size()) + " declarations, expected " +
+                                                    std::to_string(wanted.size())))
+        return;
+    for (size_t i = 0; i < wanted.size(); i++) {
+        const std::string which = what + ": declaration " + std::to_string(i);
+        expect(actual[i].resource == wanted[i].resource, which + " names the bound resource");
+        expect(actual[i].usage == wanted[i].usage, which + " has usage " + std::to_string(wanted[i].usage));
+        expect(actual[i].stages == wanted[i].stages, which + " has stages " + std::to_string(wanted[i].stages));
+    }
+}
+
+void expect_arguments(RecordingEncoder *recorder, const Arguments &wanted)
+{
+    const std::string what = std::string("the ") + wanted.setter + " stage's arguments";
+    if (!expect(recorder->arguments.size() == 1, what + " are set once"))
+        return;
+    const Arguments &actual = recorder->arguments.front();
+    expect(strcmp(actual.setter, wanted.setter) == 0, what + " go through its own setter, not " + actual.setter);
+    expect(actual.bytes == wanted.bytes && actual.index == wanted.index,
+           what + " are " + std::to_string(wanted.bytes) + " bytes at buffer " + std::to_string(wanted.index));
+}
+
+void test_render_residency_declarations()
+{
+    id<MTLBuffer> read = make_color_buffer({}), written = make_color_buffer({});
+    id<MTLTexture> image = make_texture(1);
+    const MetalPackLayout layout = layout_of({{0, 0, false}, {100, 8, false}, {200, 16, false}, {300, 24, true}});
+    MetalPackGroup group;
+    metal_pack_group_reset(group);
+    const bool is_written = write_buffer(group, 0, read) && write_texture(group, 100, image) &&
+                            write_sampler(group, 200, make_white_border_sampler()) && write_buffer(group, 300, written);
+    if (!expect(is_written, "the group takes every binding"))
+        return;
+    const MTLResourceUsage reads = MTLResourceUsageRead, writes = MTLResourceUsageRead | MTLResourceUsageWrite;
+
+    RecordingEncoder *fragment = [RecordingEncoder new];
+    MetalPackResidency residency;
+    metal_pack_begin_encoder(residency);
+    metal_pack_bind_fragment((id<MTLRenderCommandEncoder>)fragment, residency, layout, group);
+    expect_declarations(fragment,
+                        {{read, reads, MTLRenderStageFragment},
+                         {image, reads, MTLRenderStageFragment},
+                         {written, writes, MTLRenderStageFragment}},
+                        "a fragment stage");
+    expect_arguments(fragment, {"fragment", layout.bytes, k_metal_pack_fragment_arguments});
+
+    RecordingEncoder *vertex = [RecordingEncoder new];
+    metal_pack_begin_encoder(residency);
+    metal_pack_bind_vertex((id<MTLRenderCommandEncoder>)vertex, residency, layout, group);
+    expect_declarations(vertex,
+                        {{read, reads, MTLRenderStageVertex},
+                         {image, reads, MTLRenderStageVertex},
+                         {written, writes, MTLRenderStageVertex}},
+                        "a vertex stage");
+    expect_arguments(vertex, {"vertex", layout.bytes, k_metal_pack_vertex_arguments});
+}
+
+void test_one_declaration_per_encoder()
+{
+    id<MTLBuffer> buffer = make_color_buffer({});
+    const MetalPackLayout layout = layout_of({{0, 0, false}});
+    MetalPackGroup group;
+    metal_pack_group_reset(group);
+    if (!expect(write_buffer(group, 0, buffer), "the group takes the buffer"))
+        return;
+    const MTLRenderStages both_stages = MTLRenderStageVertex | MTLRenderStageFragment;
+
+    RecordingEncoder *recorder = [RecordingEncoder new];
+    id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)recorder;
+    MetalPackResidency residency;
+    metal_pack_begin_encoder(residency);
+    metal_pack_bind_fragment(encoder, residency, layout, group);
+    metal_pack_bind_fragment(encoder, residency, layout, group);
+    expect_declarations(recorder, {{buffer, MTLResourceUsageRead, MTLRenderStageFragment}}, "two binds in one encoder");
+    metal_pack_bind_vertex(encoder, residency, layout, group);
+    expect_declarations(recorder,
+                        {{buffer, MTLResourceUsageRead, MTLRenderStageFragment},
+                         {buffer, MTLResourceUsageRead, both_stages}},
+                        "the other stage in the same encoder");
+
+    RecordingEncoder *next = [RecordingEncoder new];
+    metal_pack_begin_encoder(residency);
+    metal_pack_bind_fragment((id<MTLRenderCommandEncoder>)next, residency, layout, group);
+    expect_declarations(next, {{buffer, MTLResourceUsageRead, MTLRenderStageFragment}}, "the next encoder");
+}
+
+void test_kernel_residency_declarations()
+{
+    id<MTLBuffer> read = make_color_buffer({}), written = make_color_buffer({});
+    const MetalPackLayout layout = layout_of({{0, 0, false}, {300, 8, true}});
+    MetalPackGroup group;
+    metal_pack_group_reset(group);
+    if (!expect(write_buffer(group, 0, read) && write_buffer(group, 300, written), "the group takes both buffers"))
+        return;
+    RecordingEncoder *recorder = [RecordingEncoder new];
+    id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)recorder;
+    MetalPackResidency residency;
+    metal_pack_begin_encoder(residency);
+    metal_pack_bind_kernel(encoder, residency, layout, group);
+    expect_arguments(recorder, {"kernel", layout.bytes, k_metal_pack_vertex_arguments});
+    metal_pack_bind_kernel(encoder, residency, layout_of({{300, 0, true}}), group);
+    expect_declarations(recorder,
+                        {{read, MTLResourceUsageRead, 0}, {written, MTLResourceUsageRead | MTLResourceUsageWrite, 0}},
+                        "a kernel bound twice");
+}
+
+void test_layout_fit()
+{
+    MetalPackLayout layout;
+    layout.bytes = k_metal_pack_max_argument_bytes;
+    expect(metal_pack_layout_fits(layout), "a layout as large as the argument buffer fits");
+    layout.bytes += 8;
+    expect(!metal_pack_layout_fits(layout), "a layout one member larger does not");
+}
+
 NSString *const k_null_input_vertex = @R"(
 struct null_input_vertex_in
 {
@@ -740,6 +864,8 @@ void test_stage_interface_text()
         stringByReplacingOccurrencesOfString:@"[[position]];"
                                   withString:@"[[position]];\n    float4 h3_pad_locn5 [[user(locn5)]];"];
     expect([padded isEqualToString:wanted], "a missing location is padded with the text Xenos variants use");
+    expect([metal_stage_padding_member(5, 4) isEqualToString:@"\n    float4 h3_pad_locn5 [[user(locn5)]];"],
+           "the padding member Xenos variants append");
 }
 
 NSString *const k_single_output_fragment = @R"(
@@ -824,6 +950,9 @@ constexpr uint32_t k_spirv_header[] = {0x07230203, 0x00010500, 0, 8, 0};
 constexpr uint32_t k_spirv_shader_capability[] = {2u << 16 | 17, 1};
 constexpr uint32_t k_spirv_other_mode[] = {3u << 16 | 16, 4, 7};
 constexpr uint32_t k_spirv_local_size_8_2_1[] = {6u << 16 | 16, 4, 17, 8, 2, 1};
+constexpr uint32_t k_spirv_local_size_8_0_1[] = {6u << 16 | 16, 4, 17, 8, 0, 1};
+constexpr uint32_t k_spirv_local_size_wrapping[] = {6u << 16 | 16, 4, 17, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+constexpr uint32_t k_default_threads = 64, k_thread_limit = 1024;
 
 template <size_t count> void append_words(std::vector<uint32_t> &words, const uint32_t (&more)[count])
 {
@@ -844,18 +973,46 @@ void dispatch_threads(id<MTLComputePipelineState> state, const MetalPackLayout &
     finish(commands);
 }
 
-void test_threadgroup_size()
+std::vector<uint32_t> spirv_module()
 {
     std::vector<uint32_t> spirv;
     append_words(spirv, k_spirv_header);
     append_words(spirv, k_spirv_shader_capability);
     append_words(spirv, k_spirv_other_mode);
-    const MTLSize assumed = metal_pack_threadgroup_size(spirv.data(), spirv.size());
-    expect(assumed.width == k_metal_pack_default_threads && assumed.height == 1 && assumed.depth == 1,
-           "64 x 1 x 1 for a module that declares none");
-    append_words(spirv, k_spirv_local_size_8_2_1);
-    const MTLSize declared = metal_pack_threadgroup_size(spirv.data(), spirv.size());
-    if (!expect(declared.width == 8 && declared.height == 2 && declared.depth == 1, "the declared 8 x 2 x 1"))
+    return spirv;
+}
+
+template <size_t count> MTLSize threadgroup_size(const uint32_t (&local_size)[count], NSUInteger thread_limit)
+{
+    std::vector<uint32_t> spirv = spirv_module();
+    append_words(spirv, local_size);
+    return metal_pack_threadgroup_size(spirv.data(), spirv.size(), MTLSizeMake(k_default_threads, 1, 1), thread_limit);
+}
+
+bool is_size(MTLSize size, uint32_t width, uint32_t height, uint32_t depth)
+{
+    return size.width == width && size.height == height && size.depth == depth;
+}
+
+void test_threadgroup_size_limits()
+{
+    expect(is_size(threadgroup_size(k_spirv_local_size_8_2_1, 16), 8, 2, 1), "a size at the pipeline's limit is kept");
+    expect(is_size(threadgroup_size(k_spirv_local_size_8_2_1, 15), k_default_threads, 1, 1),
+           "a size past the pipeline's limit falls back to the default");
+    expect(is_size(threadgroup_size(k_spirv_local_size_8_0_1, k_thread_limit), k_default_threads, 1, 1),
+           "a size with an empty dimension falls back to the default");
+    expect(is_size(threadgroup_size(k_spirv_local_size_wrapping, k_thread_limit), k_default_threads, 1, 1),
+           "a size whose product wraps falls back to the default");
+}
+
+void test_threadgroup_size()
+{
+    const std::vector<uint32_t> undeclared = spirv_module();
+    const MTLSize assumed = metal_pack_threadgroup_size(undeclared.data(), undeclared.size(),
+                                                        MTLSizeMake(k_default_threads, 1, 1), k_thread_limit);
+    expect(is_size(assumed, k_default_threads, 1, 1), "64 x 1 x 1 for a module that declares none");
+    const MTLSize declared = threadgroup_size(k_spirv_local_size_8_2_1, k_thread_limit);
+    if (!expect(is_size(declared, 8, 2, 1), "the declared 8 x 2 x 1"))
         return;
 
     MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
@@ -902,6 +1059,38 @@ void test_undrawable_module()
     expect(!metal_pack_module_is_drawable(source), "a module that reads buffer sizes is refused");
 }
 
+void expect_math_mode(const char *name, MTLMathMode mode, MTLMathFloatingPointFunctions functions, bool is_fast)
+{
+    const std::string what = std::string("HALO3_METAL_MATH=") + (name != nullptr ? name : "(unset)");
+    const MetalMathMode *math = metal_math_mode(name);
+    if (!expect(math != nullptr, what + " is a math mode"))
+        return;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    metal_set_math_mode(options, *math);
+    expect(options.fastMathEnabled == is_fast, what + (is_fast ? " enables fast math" : " disables fast math"));
+    if (@available(macOS 15.0, *)) {
+        expect(options.mathMode == mode, what + " has math mode " + std::to_string(mode));
+        expect(options.mathFloatingPointFunctions == functions,
+               what + (functions == MTLMathFloatingPointFunctionsPrecise ? " has precise functions"
+                                                                         : " has fast functions"));
+    }
+}
+
+void test_math_modes()
+{
+    const MTLMathFloatingPointFunctions precise = MTLMathFloatingPointFunctionsPrecise;
+    const MTLMathFloatingPointFunctions fast = MTLMathFloatingPointFunctionsFast;
+    expect_math_mode(nullptr, MTLMathModeSafe, precise, false);
+    expect_math_mode("", MTLMathModeSafe, precise, false);
+    expect_math_mode("safe", MTLMathModeSafe, precise, false);
+    expect_math_mode("relaxed", MTLMathModeRelaxed, precise, false);
+    expect_math_mode("relaxed-fast-functions", MTLMathModeRelaxed, fast, false);
+    expect_math_mode("fast", MTLMathModeFast, fast, true);
+    for (const char *unknown : {"Relaxed", "relaxed ", "precise", "0"})
+        expect(metal_math_mode(unknown) == nullptr, std::string("\"") + unknown + "\" is not a math mode");
+    expect(strcmp(metal_math_mode(nullptr)->name, "safe") == 0, "no value is named safe");
+}
+
 struct Test {
     const char *name;
     void (*run)();
@@ -914,6 +1103,10 @@ constexpr Test k_tests[] = {
     {"group limits", test_group_limits},
     {"group rewritten between draws", test_group_rewritten_between_draws},
     {"residency once per encoder", test_residency_is_declared_once_per_encoder},
+    {"render residency declarations", test_render_residency_declarations},
+    {"one declaration per encoder", test_one_declaration_per_encoder},
+    {"kernel residency declarations", test_kernel_residency_declarations},
+    {"layout fit", test_layout_fit},
     {"null vertex buffer", test_null_vertex_buffer},
     {"fragment constants", test_fragment_constants},
     {"stage interface", test_stage_interface},
@@ -921,8 +1114,10 @@ constexpr Test k_tests[] = {
     {"masked output", test_masked_output},
     {"depth only", test_depth_only},
     {"threadgroup size", test_threadgroup_size},
+    {"threadgroup size limits", test_threadgroup_size_limits},
     {"selected strides", test_selected_strides},
     {"undrawable module", test_undrawable_module},
+    {"math modes", test_math_modes},
 };
 
 }

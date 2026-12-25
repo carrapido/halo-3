@@ -58,6 +58,8 @@ struct MetalPackResidency {
 
 MetalPackLayout metal_pack_layout(NSArray<id<MTLBinding>> *bindings, uint32_t buffer_index);
 
+bool metal_pack_layout_fits(const MetalPackLayout &layout);
+
 void metal_pack_group_reset(MetalPackGroup &group);
 
 bool metal_pack_group_write(MetalPackGroup &group, uint32_t slot, uint64_t value, id<MTLResource> resource);

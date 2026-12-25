@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <math.h>
+#include <string.h>
 #include <vector>
 
 namespace {
@@ -12,6 +13,13 @@ constexpr uint32_t k_alpha_enable_bit = 0x80, k_alpha_function_and_reference = 0
 constexpr int32_t k_least_exponent_bias = -32, k_greatest_exponent_bias = 31;
 constexpr uint32_t k_spirv_header_words = 5, k_spirv_local_size_words = 6;
 constexpr uint32_t k_spirv_execution_mode = 16, k_spirv_function = 54, k_spirv_local_size = 17;
+
+constexpr MetalMathMode k_math_modes[] = {
+    {"safe", MTLMathModeSafe, MTLMathFloatingPointFunctionsPrecise},
+    {"relaxed", MTLMathModeRelaxed, MTLMathFloatingPointFunctionsPrecise},
+    {"relaxed-fast-functions", MTLMathModeRelaxed, MTLMathFloatingPointFunctionsFast},
+    {"fast", MTLMathModeFast, MTLMathFloatingPointFunctionsFast},
+};
 
 NSString *const k_coordinate = @"gl_FragCoord";
 NSString *const k_coordinate_parameter = @"float4 gl_FragCoord [[position]]";
@@ -28,147 +36,25 @@ struct FragmentShape {
     NSUInteger entry = 0, body = 0, result = 0;
 };
 
-NSArray<NSTextCheckingResult *> *matches(NSString *pattern, NSString *text, NSRange range)
-{
-    NSRegularExpression *expression =
-        [NSRegularExpression regularExpressionWithPattern:pattern
-                                                  options:NSRegularExpressionAnchorsMatchLines
-                                                    error:nil];
-    return [expression matchesInString:text options:0 range:range];
-}
-
-NSUInteger match_count(NSString *pattern, NSString *text, NSUInteger start = 0)
-{
-    return matches(pattern, text, NSMakeRange(start, text.length - start)).count;
-}
-
-NSString *group(NSString *text, NSTextCheckingResult *match, NSUInteger index)
-{
-    const NSRange range = [match rangeAtIndex:index];
-    return range.location != NSNotFound ? [text substringWithRange:range] : nil;
-}
-
-NSString *vector_type(uint32_t components)
-{
-    return components == 1 ? @"float" : [NSString stringWithFormat:@"float%u", components];
-}
-
-NSString *padding_name(uint32_t location) { return [NSString stringWithFormat:@"h3_pad_locn%u", location]; }
-
-NSString *padding_member(uint32_t location, uint32_t components)
-{
-    return [NSString stringWithFormat:@"\n    %@ %@ [[user(locn%u)]];", vector_type(components), padding_name(location),
-                                      location];
-}
-
-NSString *resized_value(NSString *field, uint32_t from, uint32_t to)
-{
-    if (to < from)
-        return [NSString stringWithFormat:@"out.%@.%@", field, [@"xyzw" substringToIndex:to]];
-    NSMutableString *value = [NSMutableString stringWithFormat:@"%@(out.%@", vector_type(to), field];
-    for (uint32_t i = from; i < to; i++)
-        [value appendString:@", 0.0"];
-    return [value stringByAppendingString:@")"];
-}
-
-NSString *detach_field(NSMutableString *source, NSString *struct_name, uint32_t location)
-{
-    NSString *pattern = [NSString stringWithFormat:@"(\\w+) \\[\\[user\\(locn%u\\)[^\\]]*\\]\\];", location];
-    NSTextCheckingResult *match = matches(pattern, source, metal_struct_body(source, struct_name)).firstObject;
-    NSString *field = group(source, match, 1);
-    [source replaceCharactersInRange:match.range withString:[field stringByAppendingString:@";"]];
-    return field;
-}
-
-NSArray<NSTextCheckingResult *> *color_members(NSString *source, NSRange struct_body)
-{
-    return matches(@"^    float[2-4]? (\\w+) \\[\\[color\\(([0-3])\\)\\]\\];$", source, struct_body);
-}
-
-bool is_assigned_once(NSString *source, NSString *field)
-{
-    NSString *use = [NSString stringWithFormat:@"\\bout\\.%@\\b", field];
-    NSString *assignment = [NSString stringWithFormat:@"^    out\\.%@ = ", field];
-    return match_count(use, source) == 1 && match_count(assignment, source) == 1;
-}
-
-bool read_outputs(FragmentShape &shape, NSString *source, NSString *result_type)
-{
-    const NSRange members = metal_struct_body(source, result_type);
-    if (members.location == NSNotFound)
-        return [result_type isEqualToString:@"void"];
-    NSArray<NSTextCheckingResult *> *colors = color_members(source, members);
-    if (colors.count != matches(@"\\[\\[color\\(", source, members).count)
-        return false;
-    for (NSTextCheckingResult *color in colors) {
-        const ColorOutput output = {group(source, color, 1), (uint32_t)group(source, color, 2).integerValue};
-        if (!is_assigned_once(source, output.field))
-            return false;
-        shape.outputs.push_back(output);
-    }
-    return true;
-}
-
-bool read_result(FragmentShape &shape, NSString *source)
-{
-    if (shape.outputs.empty())
-        return true;
-    NSArray<NSTextCheckingResult *> *results =
-        matches(@"^    return out;$", source, NSMakeRange(shape.body, source.length - shape.body));
-    if (results.count != 1 || match_count(@"\\breturn\\b", source, shape.body) != 1)
-        return false;
-    shape.result = results.firstObject.range.location;
-    return true;
-}
-
-bool read_coordinate(FragmentShape &shape, NSString *source, NSString *parameters)
-{
-    shape.reads_coordinate = [parameters containsString:k_coordinate_parameter];
-    return shape.reads_coordinate || ![source containsString:k_coordinate];
-}
-
-FragmentShape fragment_shape(NSString *source, NSString *function_name)
-{
-    FragmentShape shape;
-    NSString *pattern = [NSString stringWithFormat:@"^fragment (\\w+) %@\\((.*)\\)\\n\\{\\n", function_name];
-    NSArray<NSTextCheckingResult *> *entries = matches(pattern, source, NSMakeRange(0, source.length));
-    if (entries.count != 1)
-        return shape;
-    NSTextCheckingResult *entry = entries.firstObject;
-    shape.entry = entry.range.location;
-    shape.body = NSMaxRange(entry.range);
-    shape.is_known = read_outputs(shape, source, group(source, entry, 1)) && read_result(shape, source) &&
-                     read_coordinate(shape, source, group(source, entry, 2));
-    return shape;
-}
-
-NSString *declared_constant(NSString *name, uint32_t index)
-{
-    return [NSString stringWithFormat:@"constant float %@ [[function_constant(%u)]];\n", name, index];
-}
-
-NSString *scale_name(uint32_t attachment) { return [NSString stringWithFormat:@"h3_color_scale_%u", attachment]; }
-
-NSString *constant_declarations(const FragmentShape &shape)
-{
-    NSMutableString *text = [NSMutableString string];
-    for (const ColorOutput &output : shape.outputs)
-        [text appendString:declared_constant(scale_name(output.attachment),
-                                             k_color_scale_constant + output.attachment)];
-    if (shape.reads_coordinate) {
-        [text appendString:declared_constant(@"h3_coordinate_offset_x", k_fragcoord_offset_constant)];
-        [text appendString:declared_constant(@"h3_coordinate_offset_y", k_fragcoord_offset_constant + 1)];
-    }
-    return text;
-}
-
-NSString *scaled_outputs(const FragmentShape &shape)
-{
-    NSMutableString *text = [NSMutableString string];
-    for (const ColorOutput &output : shape.outputs)
-        [text appendFormat:@"    out.%@ *= %@;\n", output.field, scale_name(output.attachment)];
-    return text;
-}
+NSArray<NSTextCheckingResult *> *matches(NSString *pattern, NSString *text, NSRange range);
+NSString *group(NSString *text, NSTextCheckingResult *match, NSUInteger index);
+NSString *vector_type(uint32_t components);
+NSString *padding_name(uint32_t location);
+NSString *resized_value(NSString *field, uint32_t from, uint32_t to);
+NSString *detach_field(NSMutableString *source, NSString *struct_name, uint32_t location);
+FragmentShape fragment_shape(NSString *source, NSString *function_name);
+bool read_outputs(FragmentShape &shape, NSString *source, NSString *result_type);
+NSArray<NSTextCheckingResult *> *color_members(NSString *source, NSRange struct_body);
+bool is_assigned_once(NSString *source, NSString *field);
+NSUInteger match_count(NSString *pattern, NSString *text, NSUInteger start = 0);
+bool read_result(FragmentShape &shape, NSString *source);
+bool read_coordinate(FragmentShape &shape, NSString *source, NSString *parameters);
+NSString *scaled_outputs(const FragmentShape &shape);
+NSString *scale_name(uint32_t attachment);
+NSString *constant_declarations(const FragmentShape &shape);
+NSString *declared_constant(NSString *name, uint32_t index);
+MTLSize declared_threadgroup_size(const uint32_t *spirv, size_t word_count);
+bool is_within(MTLSize threadgroup, NSUInteger max_total_threads);
 
 }
 
@@ -201,6 +87,12 @@ MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_nam
     return interface;
 }
 
+NSString *metal_stage_padding_member(uint32_t location, uint32_t components)
+{
+    return [NSString stringWithFormat:@"\n    %@ %@ [[user(locn%u)]];", vector_type(components), padding_name(location),
+                                      location];
+}
+
 NSString *metal_matched_vertex_source(NSString *source, NSString *function_name,
                                       const MetalStageInterface &fragment_inputs)
 {
@@ -214,7 +106,7 @@ NSString *metal_matched_vertex_source(NSString *source, NSString *function_name,
         const uint32_t written = outputs.components[location], read = fragment_inputs.components[location];
         if (read == 0 || read == written)
             continue;
-        [padding appendString:padding_member(location, read)];
+        [padding appendString:metal_stage_padding_member(location, read)];
         if (written != 0)
             [copies appendFormat:@"out.%@ = %@; ", padding_name(location),
                                  resized_value(detach_field(matched, struct_name, location), written, read)];
@@ -292,7 +184,177 @@ MetalPackStrides metal_pack_selected_strides(const uint32_t (&strides)[XENOS_VER
     return selected;
 }
 
-MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count)
+MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count, MTLSize fallback,
+                                    NSUInteger max_total_threads)
+{
+    const MTLSize declared = declared_threadgroup_size(spirv, word_count);
+    return is_within(declared, max_total_threads) ? declared : fallback;
+}
+
+const MetalMathMode *metal_math_mode(const char *name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return &k_math_modes[0];
+    for (const MetalMathMode &mode : k_math_modes)
+        if (strcmp(name, mode.name) == 0)
+            return &mode;
+    return nullptr;
+}
+
+void metal_set_math_mode(MTLCompileOptions *options, const MetalMathMode &mode)
+{
+    if ([options respondsToSelector:@selector(setMathMode:)] &&
+        [options respondsToSelector:@selector(setMathFloatingPointFunctions:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        options.mathMode = mode.mode;
+        options.mathFloatingPointFunctions = mode.functions;
+#pragma clang diagnostic pop
+    } else {
+        options.fastMathEnabled = mode.mode == MTLMathModeFast;
+    }
+}
+
+namespace {
+
+NSArray<NSTextCheckingResult *> *matches(NSString *pattern, NSString *text, NSRange range)
+{
+    NSRegularExpression *expression =
+        [NSRegularExpression regularExpressionWithPattern:pattern
+                                                  options:NSRegularExpressionAnchorsMatchLines
+                                                    error:nil];
+    return [expression matchesInString:text options:0 range:range];
+}
+
+NSString *group(NSString *text, NSTextCheckingResult *match, NSUInteger index)
+{
+    const NSRange range = [match rangeAtIndex:index];
+    return range.location != NSNotFound ? [text substringWithRange:range] : nil;
+}
+
+NSString *vector_type(uint32_t components)
+{
+    return components == 1 ? @"float" : [NSString stringWithFormat:@"float%u", components];
+}
+
+NSString *padding_name(uint32_t location) { return [NSString stringWithFormat:@"h3_pad_locn%u", location]; }
+
+NSString *resized_value(NSString *field, uint32_t from, uint32_t to)
+{
+    if (to < from)
+        return [NSString stringWithFormat:@"out.%@.%@", field, [@"xyzw" substringToIndex:to]];
+    NSMutableString *value = [NSMutableString stringWithFormat:@"%@(out.%@", vector_type(to), field];
+    for (uint32_t i = from; i < to; i++)
+        [value appendString:@", 0.0"];
+    return [value stringByAppendingString:@")"];
+}
+
+NSString *detach_field(NSMutableString *source, NSString *struct_name, uint32_t location)
+{
+    NSString *pattern = [NSString stringWithFormat:@"(\\w+) \\[\\[user\\(locn%u\\)[^\\]]*\\]\\];", location];
+    NSTextCheckingResult *match = matches(pattern, source, metal_struct_body(source, struct_name)).firstObject;
+    NSString *field = group(source, match, 1);
+    [source replaceCharactersInRange:match.range withString:[field stringByAppendingString:@";"]];
+    return field;
+}
+
+FragmentShape fragment_shape(NSString *source, NSString *function_name)
+{
+    FragmentShape shape;
+    NSString *pattern = [NSString stringWithFormat:@"^fragment (\\w+) %@\\((.*)\\)\\n\\{\\n", function_name];
+    NSArray<NSTextCheckingResult *> *entries = matches(pattern, source, NSMakeRange(0, source.length));
+    if (entries.count != 1)
+        return shape;
+    NSTextCheckingResult *entry = entries.firstObject;
+    shape.entry = entry.range.location;
+    shape.body = NSMaxRange(entry.range);
+    shape.is_known = read_outputs(shape, source, group(source, entry, 1)) && read_result(shape, source) &&
+                     read_coordinate(shape, source, group(source, entry, 2));
+    return shape;
+}
+
+bool read_outputs(FragmentShape &shape, NSString *source, NSString *result_type)
+{
+    const NSRange members = metal_struct_body(source, result_type);
+    if (members.location == NSNotFound)
+        return [result_type isEqualToString:@"void"];
+    NSArray<NSTextCheckingResult *> *colors = color_members(source, members);
+    if (colors.count != matches(@"\\[\\[color\\(", source, members).count)
+        return false;
+    for (NSTextCheckingResult *color in colors) {
+        const ColorOutput output = {group(source, color, 1), (uint32_t)group(source, color, 2).integerValue};
+        if (!is_assigned_once(source, output.field))
+            return false;
+        shape.outputs.push_back(output);
+    }
+    return true;
+}
+
+NSArray<NSTextCheckingResult *> *color_members(NSString *source, NSRange struct_body)
+{
+    return matches(@"^    float[2-4]? (\\w+) \\[\\[color\\(([0-3])\\)\\]\\];$", source, struct_body);
+}
+
+bool is_assigned_once(NSString *source, NSString *field)
+{
+    NSString *use = [NSString stringWithFormat:@"\\bout\\.%@\\b", field];
+    NSString *assignment = [NSString stringWithFormat:@"^    out\\.%@ = ", field];
+    return match_count(use, source) == 1 && match_count(assignment, source) == 1;
+}
+
+NSUInteger match_count(NSString *pattern, NSString *text, NSUInteger start)
+{
+    return matches(pattern, text, NSMakeRange(start, text.length - start)).count;
+}
+
+bool read_result(FragmentShape &shape, NSString *source)
+{
+    if (shape.outputs.empty())
+        return true;
+    NSArray<NSTextCheckingResult *> *results =
+        matches(@"^    return out;$", source, NSMakeRange(shape.body, source.length - shape.body));
+    if (results.count != 1 || match_count(@"\\breturn\\b", source, shape.body) != 1)
+        return false;
+    shape.result = results.firstObject.range.location;
+    return true;
+}
+
+bool read_coordinate(FragmentShape &shape, NSString *source, NSString *parameters)
+{
+    shape.reads_coordinate = [parameters containsString:k_coordinate_parameter];
+    return shape.reads_coordinate || ![source containsString:k_coordinate];
+}
+
+NSString *scaled_outputs(const FragmentShape &shape)
+{
+    NSMutableString *text = [NSMutableString string];
+    for (const ColorOutput &output : shape.outputs)
+        [text appendFormat:@"    out.%@ *= %@;\n", output.field, scale_name(output.attachment)];
+    return text;
+}
+
+NSString *scale_name(uint32_t attachment) { return [NSString stringWithFormat:@"h3_color_scale_%u", attachment]; }
+
+NSString *constant_declarations(const FragmentShape &shape)
+{
+    NSMutableString *text = [NSMutableString string];
+    for (const ColorOutput &output : shape.outputs)
+        [text appendString:declared_constant(scale_name(output.attachment),
+                                             k_color_scale_constant + output.attachment)];
+    if (shape.reads_coordinate) {
+        [text appendString:declared_constant(@"h3_coordinate_offset_x", k_fragcoord_offset_constant)];
+        [text appendString:declared_constant(@"h3_coordinate_offset_y", k_fragcoord_offset_constant + 1)];
+    }
+    return text;
+}
+
+NSString *declared_constant(NSString *name, uint32_t index)
+{
+    return [NSString stringWithFormat:@"constant float %@ [[function_constant(%u)]];\n", name, index];
+}
+
+MTLSize declared_threadgroup_size(const uint32_t *spirv, size_t word_count)
 {
     for (size_t at = k_spirv_header_words; at < word_count;) {
         const uint32_t operation = spirv[at] & 0xffff, words = spirv[at] >> 16;
@@ -303,5 +365,14 @@ MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count)
             return MTLSizeMake(spirv[at + 3], spirv[at + 4], spirv[at + 5]);
         at += words;
     }
-    return MTLSizeMake(k_metal_pack_default_threads, 1, 1);
+    return MTLSizeMake(0, 0, 0);
+}
+
+bool is_within(MTLSize threadgroup, NSUInteger max_total_threads)
+{
+    if (threadgroup.width == 0 || threadgroup.height == 0 || threadgroup.depth == 0)
+        return false;
+    return threadgroup.depth <= max_total_threads / threadgroup.width / threadgroup.height;
+}
+
 }

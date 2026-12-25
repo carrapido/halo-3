@@ -6,39 +6,16 @@
 #include <string>
 
 #include "../../sdk/d3d/metal_pack_pipeline.h"
+#include "pack_test_support.h"
 
 namespace {
 
 constexpr uint32_t k_targets = 2, k_width = 4, k_height = 2;
 constexpr uint32_t k_pixel_x = 3, k_pixel_y = 1;
 
-struct Color {
-    float r, g, b, a;
-};
-
 struct Pixels {
     Color target[k_targets];
 };
-
-id<MTLDevice> g_device;
-id<MTLCommandQueue> g_queue;
-const char *g_test = "";
-uint32_t g_checks = 0, g_failures = 0;
-
-bool expect(bool holds, const std::string &what)
-{
-    g_checks++;
-    if (holds)
-        return true;
-    g_failures++;
-    printf("FAIL %s: %s\n", g_test, what.c_str());
-    return false;
-}
-
-std::string message_of(NSError *error)
-{
-    return error != nil ? error.localizedDescription.UTF8String : "no error reported";
-}
 
 void expect_color(Color actual, Color wanted, const std::string &what)
 {
@@ -47,15 +24,6 @@ void expect_color(Color actual, Color wanted, const std::string &what)
              actual.a, wanted.r, wanted.g, wanted.b, wanted.a);
     expect(memcmp(&actual, &wanted, sizeof(Color)) == 0, what + text);
 }
-
-NSString *const k_full_screen = @R"(
-#include <metal_stdlib>
-using namespace metal;
-vertex float4 full_screen(uint index [[vertex_id]])
-{
-    return float4(float2((index << 1) & 2, index & 2) * 2.0 - 1.0, 0.0, 1.0);
-}
-)";
 
 NSString *const k_position_fragment = @R"(
 #include <metal_stdlib>
@@ -110,19 +78,6 @@ s_gpu_graphics_state patched_state(int32_t bias_0, int32_t bias_1, int16_t offse
     state.fragcoord_offset[0] = (uint16_t)offset_x;
     state.fragcoord_offset[1] = offset_y;
     return state;
-}
-
-id<MTLFunction> make_function(NSString *source, NSString *name, MTLFunctionConstantValues *constants)
-{
-    NSError *error = nil;
-    MTLCompileOptions *options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_0;
-    id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
-    id<MTLFunction> function = constants != nil
-                                   ? [library newFunctionWithName:name constantValues:constants error:&error]
-                                   : [library newFunctionWithName:name];
-    expect(function != nil, std::string("function ") + name.UTF8String + ": " + message_of(error));
-    return function;
 }
 
 MTLRenderPassDescriptor *make_pass()

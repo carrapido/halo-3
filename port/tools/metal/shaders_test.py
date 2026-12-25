@@ -116,6 +116,43 @@ class SeveralPacksTest(ToolTest):
         self.assert_succeeded(result)
         self.assertEqual(read_archive(self.archive).keys, sorted([module_hash(shared), module_hash(own)]))
 
+    def test_archive_keeps_the_table_crc_of_the_first_pack(self):
+        first, second = version_2_pack(spirv(COMPUTE, "first")), version_3_pack(spirv(COMPUTE, "second"))
+
+        result = self.run_tool(self.write_pack("first.pack", first), self.write_pack("second.pack", second))
+
+        self.assert_succeeded(result)
+        self.assertEqual(read_archive(self.archive).source_crc, struct.unpack_from("<I", first, 15 * 4)[0])
+
+    def test_module_option_is_refused_with_several_packs(self):
+        result = self.run_tool(self.write_pack("v2.pack", version_2_pack(spirv(COMPUTE, "performance"))),
+                               self.write_pack("v3.pack", version_3_pack(spirv(COMPUTE, "xenos"))),
+                               options=("--module", "0"))
+
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assert_refused(result, "--module needs a single --pack")
+
+    def test_skipped_modules_are_named_with_their_pack(self):
+        performance = version_2_pack(spirv(COMPUTE, "performance"), spirv(GEOMETRY))
+        xenos = version_3_pack(spirv(COMPUTE, "xenos"), spirv(TESS_CONTROL))
+
+        result = self.run_tool(self.write_pack("v2.pack", performance), self.write_pack("v3.pack", xenos))
+
+        self.assert_succeeded(result)
+        self.assertIn("skipped 1 geometry (rect-list) modules in v2.pack: [1]\n", result.stderr)
+        self.assertIn("skipped 1 tessellation control modules in v3.pack: [1]\n", result.stderr)
+
+    def test_failures_report_names_the_pack_of_the_module(self):
+        vertex = spirv(VERTEX, "performance")
+
+        result = self.run_tool(self.write_pack("v2.pack", version_2_pack(vertex)),
+                               self.write_pack("v3.pack", version_3_pack(spirv(FRAGMENT, "xenos"))),
+                               options=("--max-failures", "1"), msl_body="constant x& [[buffer(2)]]")
+
+        self.assert_succeeded(result)
+        self.assertIn(f"{function_name(module_hash(vertex))}\tindex=0 (v2.pack)\tstage=vert\tstep=translate\n",
+                      failures_report(self.archive))
+
 
 class RefusedPackTest(ToolTest):
     def test_bad_table_crc_is_refused(self):
@@ -142,17 +179,40 @@ class RefusedPackTest(ToolTest):
 
 
 class VertexBufferIndexTest(ToolTest):
-    def test_module_using_a_vertex_stream_buffer_index_is_refused(self):
-        vertex = spirv(VERTEX)
-        pack = self.write_pack("v2.pack", version_2_pack(vertex))
+    def test_module_using_a_vertex_stream_buffer_index_is_left_out_and_reported(self):
+        vertex, kernel = spirv(VERTEX), spirv(COMPUTE)
+        pack = self.write_pack("v2.pack", version_2_pack(vertex, kernel))
         for index in (2, 17):
             with self.subTest(index=index):
                 result = self.run_tool(pack, options=("--max-failures", "9"),
                                        msl_body=f"constant x& [[buffer({index})]]")
 
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(f"buffer({index})", result.stderr)
-                self.assertIn(function_name(module_hash(vertex)), result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(read_archive(self.archive).keys, [module_hash(kernel)])
+                self.assertEqual(failures_report(self.archive),
+                                 "# 1 failures of 2 unique modules\n"
+                                 f"{function_name(module_hash(vertex))}\tindex=0\tstage=vert\tstep=translate\n"
+                                 f"    uses [[buffer({index})]]: buffers 2 to 17 belong to the vertex streams\n")
+
+    def test_left_out_module_counts_against_max_failures(self):
+        kernel = spirv(COMPUTE)
+        pack = self.write_pack("v2.pack", version_2_pack(spirv(VERTEX), kernel))
+
+        result = self.run_tool(pack, msl_body="constant x& [[buffer(2)]]")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("1 failures exceed --max-failures 0", result.stderr)
+        self.assertEqual(read_archive(self.archive).keys, [module_hash(kernel)])
+
+    def test_version_3_module_using_a_vertex_stream_buffer_index_is_kept(self):
+        vertex = spirv(VERTEX)
+        pack = self.write_pack("v3.pack", version_3_pack(vertex))
+
+        result = self.run_tool(pack, msl_body="constant x& [[buffer(2)]]")
+
+        self.assert_succeeded(result)
+        self.assertEqual(read_archive(self.archive).keys, [module_hash(vertex)])
+        self.assertEqual(failures_report(self.archive), "# 0 failures of 1 unique modules\n")
 
     def test_buffer_index_above_the_vertex_streams_is_accepted(self):
         pack = self.write_pack("v2.pack", version_2_pack(spirv(VERTEX)))
@@ -295,6 +355,10 @@ class Archive:
 
     def msl(self, key):
         return self.entries[key][1]
+
+
+def failures_report(archive):
+    return Path(f"{archive}.failures.txt").read_text()
 
 
 def read_archive(path):

@@ -13,19 +13,24 @@
 //     fence). HALO3_METAL_ASYNC_PIPELINES=0 waits for every pipeline (the draw thread then compiles itself).
 //     Compute pipelines (memexport: a skipped dispatch would lose memory) are always waited for.
 //   - Every pipeline made is appended to a key list (<caches>/Halo3/metal3-pipeline-keys.bin: the PsoKey, i.e. the
-//     module hashes, the alpha-test specialization and the attachment / blend state). At the next start the workers
-//     rebuild every listed pipeline in the background (HALO3_METAL_KEY_PREWARM=0 turns it off), so the draws find
-//     them made; the archive's compute kernels (never deferred) and vertex libraries are prewarmed with them.
-//     HALO3_METAL_PIPELINE_THREADS: worker count (default 3).
+//     module hashes, the alpha-test specialization and the attachment / blend state; with a version 2 pack
+//     metal3-pack-pipeline-keys.bin: a PackKeyRecord, i.e. the PsoKey and the PackRecipe it was built from). At the
+//     next start the workers rebuild every listed pipeline in the background (HALO3_METAL_KEY_PREWARM=0 turns it
+//     off), so the draws find them made; the archive's compute kernels (never deferred) and, with a Xenos pack, its
+//     vertex libraries are prewarmed with them. HALO3_METAL_PIPELINE_THREADS: worker count (default 3).
 //   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
 //     every archive module once at background QoS (one at a time, results dropped; marker
-//     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm; HALO3_METAL_WARM_CACHE=0 turns it off).
+//     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm, metal3-pack-shader-cache-... with a version 2
+//     pack; HALO3_METAL_WARM_CACHE=0 turns it off).
 //   - New pipelines are added to binary archives on a background queue so the next run finds their GPU code
 //     without compiling: metal3-xenos-pipelines-v4.bin, and metal3-xenos-pipelines-nocolor-v4.bin for pipelines
-//     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"). A failed
+//     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"); with a
+//     version 2 pack metal3-pack-pipelines-v1.bin and metal3-pack-pipelines-nocolor-v1.bin. A failed
 //     serialization drops only the additions that cannot be packed (each checked alone), never the whole archive.
 //     HALO3_METAL_BINARY_ARCHIVE=0 turns the archives off; HALO3_METAL_CACHE_DIR replaces <caches>/Halo3.
-//   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed or fast (MTLCompileOptions math mode).
+//   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed (MTLMathModeRelaxed, precise functions),
+//     relaxed-fast-functions (MTLMathModeRelaxed, fast functions) or fast; another value is logged and safe is
+//     used. The mode is in the shader cache marker's name, and the binary archives key their functions by it.
 //     HALO3_METAL_SHADER_SALT=<text> prepends a comment to every MSL source (a cold system shader cache without
 //     deleting it: measurements only).
 #import <Metal/Metal.h>
@@ -70,7 +75,7 @@ struct PsoKey {
     uint32_t blend[GPU_MAX_COLOR_ATTACHMENTS][8];
     uint32_t depth_format, stencil_format;
     uint32_t alpha_to_coverage;
-    uint32_t pad;
+    uint32_t is_pack;
 };
 struct PsoKeyHash {
     size_t operator()(const PsoKey &k) const { return gpu_hash_bytes(2166136261u, &k, sizeof(k)); }
@@ -144,6 +149,7 @@ struct ArchiveFile {
 struct MetalPipelineState {
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     MTLCompileOptions *options;
+    const MetalMathMode *math = nullptr;
     // settings (read once)
     uint32_t async = 1;                 // HALO3_METAL_ASYNC_PIPELINES
     uint64_t wait_budget_ns = 2000000;  // HALO3_METAL_PIPELINE_WAIT_MS: per frame
@@ -216,6 +222,15 @@ struct MetalPipelineState {
 
 namespace {
 
+const MetalMathMode &requested_math_mode(MetalBackend &b)
+{
+    const char *name = getenv("HALO3_METAL_MATH");
+    if (const MetalMathMode *mode = metal_math_mode(name))
+        return *mode;
+    metal_log(b, "metal: HALO3_METAL_MATH=%s is not a math mode: safe is used", name);
+    return *metal_math_mode(nullptr);
+}
+
 MetalPipelineState &pstate(MetalBackend &b)
 {
     if (b.pipeline_state == nullptr) {
@@ -223,17 +238,9 @@ MetalPipelineState &pstate(MetalBackend &b)
         s->options = [MTLCompileOptions new];
         s->options.languageVersion = MTLLanguageVersion3_0;
         s->options.preserveInvariance = YES; // [[position, invariant]]
-        // HALO3_METAL_MATH: safe (default) keeps IEEE results, as the SPIR-V (no fast-math reassociation); keep the
-        // launcher's shader cache warm-up (launcher_macos.m WarmCompileOptions) identical
-        const char *math = getenv("HALO3_METAL_MATH");
-        if (math != nullptr && strcmp(math, "fast") == 0) {
-            s->options.fastMathEnabled = YES;
-        } else if (math != nullptr && strcmp(math, "relaxed") == 0 &&
-                   [s->options respondsToSelector:@selector(setMathMode:)]) {
-            s->options.mathMode = MTLMathModeRelaxed;
-        } else {
-            s->options.fastMathEnabled = NO;
-        }
+        // HALO3_METAL_MATH: safe (default) keeps IEEE results, as the SPIR-V (no fast-math reassociation)
+        s->math = &requested_math_mode(b);
+        metal_set_math_mode(s->options, *s->math);
         const char *async = getenv("HALO3_METAL_ASYNC_PIPELINES");
         s->async = async != nullptr && strcmp(async, "0") == 0 ? 0u : 1u;
         if (const char *wait = getenv("HALO3_METAL_PIPELINE_WAIT_MS"))
@@ -545,7 +552,7 @@ NSString *interface_source(NSString *source, NSString *name, uint32_t mask, uint
     NSMutableString *extra = [NSMutableString string];
     for (uint32_t n = 0; n < 32; n++)
         if ((mask & (1u << n)) != 0)
-            [extra appendFormat:@"\n    float4 h3_pad_locn%u [[user(locn%u)]];", n, n];
+            [extra appendString:metal_stage_padding_member(n, 4)];
     if (point_size)
         [extra appendString:@"\n    float h3_point_size [[point_size]];"];
     NSMutableString *patched = [source mutableCopy];
@@ -817,6 +824,8 @@ NSURL *caches_url()
 
 constexpr uint32_t k_keys_magic = 0x4B503348u; // 'H3PK'
 constexpr uint32_t k_keys_version = 2;
+constexpr uint32_t k_pack_keys_version = 2;
+constexpr uint32_t k_keys_header_bytes = 16;
 constexpr uint32_t k_vertex_layouts_magic = 0x4C563348u;
 
 struct ArchiveNames {
@@ -1006,7 +1015,18 @@ void archive_add(MetalBackend &b, uint32_t which, id descriptor)
     });
 }
 
-// queue only: the key list file, opened for appending (a new file gets the header). NULL when unavailable.
+uint32_t keys_version(const MetalPipelineState &s) { return s.draws_pack ? k_pack_keys_version : k_keys_version; }
+
+void drop_partial_record(FILE *list, uint32_t record_bytes)
+{
+    const off_t size = ftello(list);
+    const off_t partial = size > k_keys_header_bytes ? (size - k_keys_header_bytes) % record_bytes : 0;
+    if (partial != 0)
+        ftruncate(fileno(list), size - partial);
+}
+
+// queue only: the key list file, opened for appending (a new file gets the header, a list that ends in a torn record
+// loses it). NULL when unavailable.
 FILE *keys_append_file(MetalPipelineState &s)
 {
     if (s.keys_file != nullptr || s.keys_url == nil)
@@ -1015,9 +1035,10 @@ FILE *keys_append_file(MetalPipelineState &s)
     if (f == nullptr)
         return nullptr;
     if (ftell(f) == 0) {
-        const uint32_t header[4] = {k_keys_magic, k_keys_version, s.key_record_bytes, 0};
+        const uint32_t header[4] = {k_keys_magic, keys_version(s), s.key_record_bytes, 0};
         fwrite(header, sizeof(header), 1, f);
     }
+    drop_partial_record(f, s.key_record_bytes);
     s.keys_file = f;
     return f;
 }
@@ -1073,49 +1094,40 @@ void vertex_layouts_read(MetalPipelineState &s)
     }
 }
 
-// A made pipeline's key appended to the list (once per key).
-void keys_append(MetalBackend &b, const PsoKey &key, const MetalVertexLayout *layout)
+// A made pipeline's record appended to the list (once per key).
+void keys_append(MetalBackend &b, const PsoKey &key, const MetalVertexLayout *layout, NSData *record)
 {
     MetalPipelineState &s = pstate(b);
-    if (s.queue == nullptr || s.draws_pack)
+    if (s.queue == nullptr)
         return;
+    const PsoKey listed = key;
     MetalBackend *backend = &b;
     dispatch_async(s.queue, ^{
         MetalPipelineState &q = *backend->pipeline_state;
         if (layout != nullptr)
-            vertex_layout_append(q, key.layout, *layout);
-        if (!q.keys_listed.insert(key).second)
+            vertex_layout_append(q, listed.layout, *layout);
+        if (!q.keys_listed.insert(listed).second)
             return;
         if (FILE *f = keys_append_file(q)) {
-            fwrite(&key, sizeof(key), 1, f);
+            fwrite(record.bytes, record.length, 1, f);
             fflush(f);
         }
     });
 }
 
-void pack_key_append(MetalBackend &b, const MetalPipelineJob &job)
+NSData *key_record(const MetalPipelineJob &job)
 {
-    MetalPipelineState &s = pstate(b);
-    if (s.queue == nullptr || !s.draws_pack)
-        return;
+    if (job.pack == nullptr)
+        return [NSData dataWithBytes:&job.key length:sizeof(job.key)];
     const PackKeyRecord record = {job.key, job.pack->recipe};
-    MetalBackend *backend = &b;
-    dispatch_async(s.queue, ^{
-        MetalPipelineState &q = *backend->pipeline_state;
-        if (!q.keys_listed.insert(record.key).second)
-            return;
-        if (FILE *f = keys_append_file(q)) {
-            fwrite(&record, sizeof(record), 1, f);
-            fflush(f);
-        }
-    });
+    return [NSData dataWithBytes:&record length:sizeof(record)];
 }
 
 NSData *key_list(MetalPipelineState &s)
 {
     NSData *data = s.keys_url != nil ? [NSData dataWithContentsOfURL:s.keys_url] : nil;
     const uint8_t *p = (const uint8_t *)data.bytes;
-    if (data.length >= 16 && rd32(p) == k_keys_magic && rd32(p + 4) == k_keys_version &&
+    if (data.length >= 16 && rd32(p) == k_keys_magic && rd32(p + 4) == keys_version(s) &&
         rd32(p + 8) == s.key_record_bytes)
         return data;
     s.keys_reset = data != nil ? 1u : 0u;
@@ -1144,7 +1156,7 @@ std::vector<PsoKey> keys_read(MetalPipelineState &s)
     for (size_t i = 0; i < count; i++) {
         PsoKey key;
         memcpy(&key, p + 16 + i * sizeof(PsoKey), sizeof(key));
-        if (key.variant == 0 && key.pad == 0 && seen.insert(key).second)
+        if (key.variant == 0 && key.is_pack == 0 && seen.insert(key).second)
             keys.push_back(key);
     }
     return keys;
@@ -1430,11 +1442,10 @@ NSURL *warm_marker_url(MetalPipelineState &s)
     size_t size = sizeof(build) - 1;
     if (uuid == nullptr || sysctlbyname("kern.osversion", build, &size, nullptr, 0) != 0)
         return nil;
-    const char *math = getenv("HALO3_METAL_MATH");
     NSString *name = [NSString stringWithFormat:@"metal3-%sshader-cache-"
                                                  "%02x%02x%02x%02x%02x%02x%02x%02x-%s-%s-%08x.warm",
                       s.draws_pack ? "pack-" : "", uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6],
-                      uuid[7], build, math != nullptr && math[0] != '\0' ? math : "safe",
+                      uuid[7], build, s.math->name,
                       (unsigned)s.archive_count ^ (unsigned)(s.salt.hash & 0xffffffffu)];
     return [caches_url() URLByAppendingPathComponent:name];
 }
@@ -1636,6 +1647,11 @@ id<MTLComputePipelineState> new_compute_state(MetalBackend &b, MTLComputePipelin
                                                 reflection:reflect ? reflection : nullptr error:error];
 }
 
+const char *reason_of(NSError *error)
+{
+    return error != nil ? error.localizedDescription.UTF8String : "unknown error";
+}
+
 // Builds a render job's state (any thread; the workers, or the draw thread with HALO3_METAL_ASYNC_PIPELINES=0): the
 // modules' libraries and specializations, the vertex variant the stage interface needs, the pipeline (with
 // reflection the first time a module is used: its argument layouts).
@@ -1708,8 +1724,7 @@ id<MTLRenderPipelineState> build_render(MetalBackend &b, MetalPipelineJob &job)
             continue;
         }
         metal_log(b, "metal: render pipeline %016llx / %016llx: %s", (unsigned long long)key.vertex,
-                  (unsigned long long)key.fragment,
-                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
+                  (unsigned long long)key.fragment, reason_of(error));
         return nil;
     }
     return nil;
@@ -1731,8 +1746,7 @@ id<MTLComputePipelineState> build_compute(MetalBackend &b, MetalPipelineJob &job
     MTLAutoreleasedComputePipelineReflection reflection = nil;
     id<MTLComputePipelineState> state = new_compute_state(b, d, reflect, &reflection, &error);
     if (state == nil) {
-        metal_log(b, "metal: compute pipeline %016llx: %s", (unsigned long long)cs->hash,
-                  error != nil ? error.localizedDescription.UTF8String : "unknown error");
+        metal_log(b, "metal: compute pipeline %016llx: %s", (unsigned long long)cs->hash, reason_of(error));
         return nil;
     }
     if (reflect) {
@@ -1755,10 +1769,7 @@ void refuse(MetalBackend &b, const std::string &name, const char *reason)
         metal_log(b, "metal: %s is refused (its draws are skipped): %s", name.c_str(), reason);
 }
 
-const char *reason_of(NSError *error)
-{
-    return error != nil ? error.localizedDescription.UTF8String : "unknown error";
-}
+const char *const k_argument_buffer_overflow = "too many bindings for its argument buffer";
 
 struct PackFunctions {
     id<MTLFunction> main, fragment;
@@ -1825,7 +1836,7 @@ bool is_pack_layout_known(MetalPipelineState &s, const MetalPipelineJob &job)
 bool learn_pack_layout(MetalPipelineState &s, MetalShaderModule &m, NSArray<id<MTLBinding>> *bindings, uint32_t index)
 {
     MetalPackLayout layout = metal_pack_layout(bindings, index);
-    const bool fits = layout.bytes <= k_metal_pack_max_argument_bytes;
+    const bool fits = metal_pack_layout_fits(layout);
     os_unfair_lock_lock(&s.lock);
     if (!m.pack_layout_known && fits) {
         m.pack_layout = std::move(layout);
@@ -1868,7 +1879,7 @@ id<MTLRenderPipelineState> build_pack_render(MetalBackend &b, MetalPipelineJob &
          (job.ps == nullptr ||
           learn_pack_layout(s, *job.ps, reflection.fragmentBindings, k_metal_pack_fragment_arguments)));
     if (!fits) {
-        refuse(b, job.pack->name, "too many bindings for its argument buffer");
+        refuse(b, job.pack->name, k_argument_buffer_overflow);
         return nil;
     }
     archive_add(b, writes_color(descriptor) ? 0u : 1u, descriptor);
@@ -1892,7 +1903,7 @@ id<MTLComputePipelineState> build_pack_compute(MetalBackend &b, MetalPipelineJob
         return nil;
     }
     if (reflect && !learn_pack_layout(s, *job.vs, reflection.bindings, k_metal_pack_vertex_arguments)) {
-        refuse(b, job.pack->name, "too many bindings for its argument buffer");
+        refuse(b, job.pack->name, k_argument_buffer_overflow);
         return nil;
     }
     archive_add(b, 0, descriptor);
@@ -1936,10 +1947,8 @@ void run_job(MetalBackend &b, MetalPipelineJob &job)
     const bool module_only = job.key.topology_class == k_module_key;
     if (ok && !module_only) {
         b.pipelines_created.fetch_add(1);
-        if (!job.from_list && job.pack != nullptr)
-            pack_key_append(b, job);
-        else if (!job.from_list)
-            keys_append(b, job.key, job.layout);
+        if (!job.from_list)
+            keys_append(b, job.key, job.layout, key_record(job));
     }
     os_unfair_lock_lock(&s.lock);
     for (MetalPipeline *p : job.waiters) {
@@ -2195,7 +2204,7 @@ struct PackRequest {
     PackShader main, pixel;
     MetalPackVertexInput input;
     std::unique_ptr<PackJob> job;
-    const char *refusal = nullptr;
+    std::string refusal;
 };
 
 PackShader pack_shader(MetalBackend &b, s_shader_pack *pack, uint32_t index)
@@ -2221,8 +2230,7 @@ MetalPackVertexInput pack_vertex_input(s_shader_pack *pack, uint32_t shader,
     std::vector<s_shader_pack_input> inputs(info.input_count);
     for (uint32_t i = 0; i < info.input_count; i++)
         shader_pack_get_input(pack, shader, i, &inputs[i]);
-    return metal_pack_vertex_input(&declaration, {inputs.data(), info.input_count, info.vertex_type, info.entry_point},
-                                   declaration.stream_size);
+    return metal_pack_vertex_input(declaration, {inputs.data(), info.input_count}, declaration.stream_size);
 }
 
 const char *vertex_refusal(MetalPackVertexStatus status)
@@ -2240,17 +2248,35 @@ const char *vertex_refusal(MetalPackVertexStatus status)
     return "its vertex input";
 }
 
-const char *render_refusal(const PackRequest &request, bool has_pixel_shader)
+bool blames_one_input(MetalPackVertexStatus status)
 {
+    return status == MetalPackVertexStatus::location_out_of_range || status == MetalPackVertexStatus::type_mismatch ||
+           status == MetalPackVertexStatus::unsupported_format || status == MetalPackVertexStatus::unconverted_int32;
+}
+
+std::string vertex_refusal(s_shader_pack *pack, uint32_t shader, const MetalPackVertexInput &input)
+{
+    const char *reason = vertex_refusal(input.status);
+    if (reason == nullptr)
+        return {};
+    s_shader_pack_input blamed;
+    if (!blames_one_input(input.status) || !shader_pack_get_input(pack, shader, input.failed_input, &blamed))
+        return reason;
+    return std::string(reason) + ": input " + std::to_string(input.failed_input) + " (" + blamed.semantic + ")";
+}
+
+std::string render_refusal(s_shader_pack *pack, const PackRecipe &wanted, const PackRequest &request)
+{
+    const bool has_pixel_shader = wanted.pixel_shader != SHADER_PACK_NOT_FOUND;
     const MetalShaderModule *vs = request.main.module, *ps = request.pixel.module;
     if (vs == nullptr || (has_pixel_shader && ps == nullptr))
         return "a module without an MSL source in the archive";
     if (vs->type != MTLFunctionTypeVertex || vs->tess_eval || (ps != nullptr && ps->type != MTLFunctionTypeFragment))
         return "a module of another stage";
-    return vertex_refusal(request.input.status);
+    return vertex_refusal(pack, wanted.vertex_shader, request.input);
 }
 
-s_xenos_vertex_declaration read_declaration(const s_xenos_vertex_declaration &declaration, uint32_t stream_mask)
+s_xenos_vertex_declaration keyed_declaration(const s_xenos_vertex_declaration &declaration, uint32_t stream_mask)
 {
     s_xenos_vertex_declaration read;
     memset(&read, 0, sizeof(read));
@@ -2277,7 +2303,7 @@ void finish_request(PackRequest &request, const PackRecipe &recipe)
     request.key.vertex = request.main.module->hash;
     request.key.fragment = request.pixel.module != nullptr ? request.pixel.module->hash : 0;
     request.key.layout = hash64(&recipe, sizeof(recipe));
-    request.key.pad = 1;
+    request.key.is_pack = 1;
     request.job.reset(new PackJob{recipe, request.main.name, request.input.descriptor});
     if (request.pixel.module != nullptr)
         request.job->name += " / " + request.pixel.name;
@@ -2286,16 +2312,15 @@ void finish_request(PackRequest &request, const PackRecipe &recipe)
 PackRequest render_request(MetalBackend &b, s_shader_pack *pack, const PackRecipe &wanted)
 {
     PackRequest request;
-    const bool has_pixel_shader = wanted.pixel_shader != SHADER_PACK_NOT_FOUND;
     request.main = pack_shader(b, pack, wanted.vertex_shader);
-    if (has_pixel_shader)
+    if (wanted.pixel_shader != SHADER_PACK_NOT_FOUND)
         request.pixel = pack_shader(b, pack, wanted.pixel_shader);
     request.input = pack_vertex_input(pack, wanted.vertex_shader, wanted.declaration);
-    request.refusal = render_refusal(request, has_pixel_shader);
-    if (request.refusal != nullptr)
+    request.refusal = render_refusal(pack, wanted, request);
+    if (!request.refusal.empty())
         return request;
     PackRecipe recipe = wanted;
-    recipe.declaration = read_declaration(wanted.declaration, request.input.stream_mask);
+    recipe.declaration = keyed_declaration(wanted.declaration, request.input.stream_mask);
     finish_request(request, recipe);
     return request;
 }
@@ -2329,7 +2354,7 @@ MetalPipelineJob *pack_job(MetalBackend &b, MetalPipelineState &s, PackRequest &
 
 void prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &request)
 {
-    if (request.refusal != nullptr)
+    if (!request.refusal.empty())
         return;
     os_unfair_lock_lock(&s.lock);
     const bool is_new = s.jobs.find(request.key) == s.jobs.end();
@@ -2342,11 +2367,12 @@ void prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &reques
 
 void prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack, const PackKeyRecord &record)
 {
-    const bool is_intact = record.key.layout == hash64(&record.recipe, sizeof(record.recipe));
+    const bool is_intact = record.key.layout == hash64(&record.recipe, sizeof(record.recipe)) &&
+                           metal_pack_vertex_declaration_is_in_bounds(record.recipe.declaration);
     if (!is_intact || record.key.topology_class == k_compute_key)
         return;
     PackRequest request = render_request(b, pack, record.recipe);
-    if (request.refusal != nullptr || request.key.vertex != record.key.vertex ||
+    if (!request.refusal.empty() || request.key.vertex != record.key.vertex ||
         request.key.fragment != record.key.fragment)
         return;
     request.key = record.key;
@@ -2379,6 +2405,8 @@ void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *p
 
 void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
 {
+    if (s.is_started && s.draws_pack)
+        return;
     os_unfair_lock_lock(&s.lock);
     find_libraries(b, s);
     find_sources(b, s);
@@ -2394,8 +2422,10 @@ void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack
     s.is_started = true;
     os_unfair_lock_unlock(&s.lock);
     if (!any && metal_fallback_library(b) == nil)
-        metal_log(b, "metal: no Xenos shader library: set HALO3_METAL_MSL_ARCHIVE (an H3MS archive) or "
-                     "HALO3_METAL_LIBRARY (a metallib); every draw will be skipped");
+        metal_log(b, s.draws_pack ? "metal: no MSL source of the version 2 pack: set HALO3_METAL_MSL_ARCHIVE (an H3MS "
+                                    "archive); every draw will be skipped"
+                                  : "metal: no Xenos shader library: set HALO3_METAL_MSL_ARCHIVE (an H3MS archive) or "
+                                    "HALO3_METAL_LIBRARY (a metallib); every draw will be skipped");
     archive_open(b, s);
     if (first) {
         metal_log(b, "metal: pipelines are built by %u workers (%s)", s.worker_limit,
@@ -2417,12 +2447,6 @@ void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack
         if (marker != nil && ![NSFileManager.defaultManager fileExistsAtPath:marker.path])
             prewarm_modules(b, false, 1, QOS_CLASS_BACKGROUND, marker);
     }
-}
-
-void pack_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
-{
-    if (!s.is_started)
-        pipelines_start(b, s, pack);
 }
 
 int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout *out)
@@ -2656,12 +2680,24 @@ gpu_shader op_pack_shader_module(s_gpu_backend *gpu, s_shader_pack *pack, uint32
         *out_entry = nullptr;
     if (shader_pack_is_xenos(pack) || index >= shader_pack_module_count(pack))
         return GPU_NULL_HANDLE;
-    pack_start(b, s, pack);
+    pipelines_start(b, s, pack);
     const uint64_t hash = shader_pack_module_hash(pack, index);
     MetalShaderModule *m = pack_module(b, hash);
     if (m == nullptr)
         refuse(b, function_name(hash).UTF8String, "no MSL source in the archive");
     return (gpu_shader)(void *)m;
+}
+
+bool choose_declaration(s_shader_pack *pack, uint32_t vertex_shader, const s_xenos_vertex_declaration *given,
+                        s_xenos_vertex_declaration &chosen)
+{
+    if (given != nullptr) {
+        chosen = *given;
+        return true;
+    }
+    s_shader_pack_shader_info info;
+    return shader_pack_get_shader(pack, vertex_shader, &info) &&
+           metal_pack_vertex_declaration(info.vertex_type, info.entry_point, &chosen);
 }
 
 s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *gpu, s_shader_pack *pack, uint32_t vertex_shader,
@@ -2670,17 +2706,19 @@ s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *gpu, s_shader_pack *pac
 {
     MetalBackend &b = metal(gpu);
     MetalPipelineState &s = pstate(b);
-    pack_start(b, s, pack);
+    pipelines_start(b, s, pack);
     PackRecipe recipe = {};
     recipe.vertex_shader = vertex_shader;
     recipe.pixel_shader = pixel_shader;
     if (pixel_shader != SHADER_PACK_NOT_FOUND)
         recipe.constants = metal_pack_fragment_constants(*state);
-    if (declaration != nullptr)
-        recipe.declaration = *declaration;
+    if (!choose_declaration(pack, vertex_shader, declaration, recipe.declaration)) {
+        refuse(b, pack_shader(b, pack, vertex_shader).name, vertex_refusal(MetalPackVertexStatus::no_declaration));
+        return nullptr;
+    }
     PackRequest request = render_request(b, pack, recipe);
-    if (request.refusal != nullptr) {
-        refuse(b, request.main.name + " / " + request.pixel.name, request.refusal);
+    if (!request.refusal.empty()) {
+        refuse(b, request.main.name + " / " + request.pixel.name, request.refusal.c_str());
         return nullptr;
     }
     pso_key(b, *state, request.key);
@@ -2690,29 +2728,35 @@ s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *gpu, s_shader_pack *pac
     p->xenos = 0;
     p->pack.stream_mask = request.input.stream_mask;
     p->pack.null_buffer_index = request.input.null_buffer_index;
-    if (declaration != nullptr)
-        p->pack.strides = metal_pack_selected_strides(declaration->stream_size, request.input.stream_mask);
+    p->pack.strides = metal_pack_selected_strides(recipe.declaration.stream_size, request.input.stream_mask);
     return reinterpret_cast<s_gpu_pipeline *>(p);
+}
+
+MTLSize pack_threadgroup_size(s_shader_pack *pack, uint32_t shader, id<MTLComputePipelineState> state)
+{
+    s_shader_pack_shader_info info = {};
+    size_t code_bytes = 0;
+    shader_pack_get_shader(pack, shader, &info);
+    const uint32_t *code = shader_pack_module_code(pack, info.module_index, &code_bytes);
+    return metal_pack_threadgroup_size(code, code != nullptr ? code_bytes / sizeof(uint32_t) : 0,
+                                       MTLSizeMake(k_metal_compute_threads, 1, 1),
+                                       state.maxTotalThreadsPerThreadgroup);
 }
 
 s_gpu_pipeline *op_pack_compute_pipeline(s_gpu_backend *gpu, s_shader_pack *pack, uint32_t shader)
 {
     MetalBackend &b = metal(gpu);
     MetalPipelineState &s = pstate(b);
-    pack_start(b, s, pack);
+    pipelines_start(b, s, pack);
     PackRequest request = compute_request(b, pack, shader);
-    if (request.refusal != nullptr) {
-        refuse(b, request.main.name, request.refusal);
+    if (!request.refusal.empty()) {
+        refuse(b, request.main.name, request.refusal.c_str());
         return nullptr;
     }
     MetalPipelineJob *job = pack_job(b, s, request, true);
     job_finish_here(b, s, job);
     if (job->state.load(std::memory_order_acquire) != k_job_ready)
         return nullptr;
-    s_shader_pack_shader_info info = {};
-    size_t code_bytes = 0;
-    shader_pack_get_shader(pack, shader, &info);
-    const uint32_t *code = shader_pack_module_code(pack, info.module_index, &code_bytes);
     MetalPipeline *p = new (std::nothrow) MetalPipeline{};
     if (p == nullptr)
         return nullptr;
@@ -2721,7 +2765,7 @@ s_gpu_pipeline *op_pack_compute_pipeline(s_gpu_backend *gpu, s_shader_pack *pack
     p->compute = job->compute;
     p->job = job;
     p->hashes[0] = job->key.vertex;
-    p->threads = metal_pack_threadgroup_size(code, code != nullptr ? code_bytes / sizeof(uint32_t) : 0);
+    p->threads = pack_threadgroup_size(pack, shader, job->compute);
     p->pack.layouts[0] = &job->vs->pack_layout;
     return reinterpret_cast<s_gpu_pipeline *>(p);
 }

@@ -11,8 +11,10 @@
 #include <zlib.h>
 
 #include "../../sdk/d3d/gpu_backend.h"
+#include "../../sdk/d3d/metal_pack_vertex.h"
 #include "../../sdk/d3d/xenos_vertex.h"
 #include "../../shaders/shader_pack.h"
+#include "pack_test_support.h"
 
 struct PackStream {
     const uint8_t *next_in;
@@ -45,6 +47,7 @@ namespace {
 
 constexpr uint32_t k_target_size = 16, k_buffer_bytes = 1u << 20, k_frames_of_stats = 120;
 constexpr uint32_t k_image_dims = k_shader_pack_image_buffer + 1;
+constexpr uint32_t k_spirv_header_words = 5, k_spirv_op_array_length = 68;
 
 struct Shader {
     uint32_t index;
@@ -66,17 +69,6 @@ s_shader_pack *g_pack;
 s_gpu_backend *g_gpu;
 Fixtures g_fixtures;
 std::vector<std::string> g_log;
-uint32_t g_checks = 0, g_failures = 0;
-
-bool expect(bool holds, const std::string &what)
-{
-    g_checks++;
-    if (!holds) {
-        g_failures++;
-        printf("FAIL %s\n", what.c_str());
-    }
-    return holds;
-}
 
 uint32_t logged(const char *text)
 {
@@ -188,17 +180,14 @@ void bind_stage(s_gpu_pipeline *pipeline, uint32_t set, const Shader &shader)
     gpu_cmd_bind_group(g_gpu, pipeline, set, group);
 }
 
-s_xenos_vertex_declaration declaration_of(const Shader &shader)
+s_xenos_vertex_declaration chosen_declaration(const Shader &shader)
 {
     s_xenos_vertex_declaration declaration = {};
-    const uint32_t entry = shader.info.entry_point;
-    const uint32_t first = k_shader_pack_entry_static_prt_ambient, last = k_shader_pack_entry_static_prt_quadratic;
-    const uint32_t transfer = entry >= first && entry <= last ? entry - first + 1 : 0;
-    xenos_vertex_declaration_for_entry_point(shader.info.vertex_type, entry, transfer, &declaration);
+    metal_pack_vertex_declaration(shader.info.vertex_type, shader.info.entry_point, &declaration);
     return declaration;
 }
 
-s_gpu_pipeline *make_pipeline(const Pair &pair, const s_xenos_vertex_declaration &declaration, uint32_t topology)
+s_gpu_pipeline *make_pipeline(const Pair &pair, const s_xenos_vertex_declaration *declaration, uint32_t topology)
 {
     s_gpu_graphics_state state;
     gpu_graphics_state_default(&state, k_gpu_format_r8g8b8a8_unorm, gpu_caps(g_gpu)->depth_stencil_format);
@@ -206,7 +195,7 @@ s_gpu_pipeline *make_pipeline(const Pair &pair, const s_xenos_vertex_declaration
     state.color_attachment_count = 2;
     state.color_formats[1] = state.color_formats[0];
     state.blend[1] = state.blend[0];
-    return gpu_pack_graphics_pipeline(g_gpu, g_pack, pair.vertex.index, pair.pixel.index, &declaration, &state);
+    return gpu_pack_graphics_pipeline(g_gpu, g_pack, pair.vertex.index, pair.pixel.index, declaration, &state);
 }
 
 void begin_pass()
@@ -239,14 +228,35 @@ struct Drawable {
     s_gpu_pipeline *pipeline;
 };
 
+bool takes_a_buffer_length(const Shader &shader)
+{
+    size_t bytes = 0;
+    const uint32_t *code = shader_pack_module_code(g_pack, shader.info.module_index, &bytes);
+    const size_t words = code != nullptr ? bytes / sizeof(uint32_t) : 0;
+    for (size_t at = k_spirv_header_words; at < words && (code[at] >> 16) != 0; at += code[at] >> 16)
+        if ((code[at] & 0xffff) == k_spirv_op_array_length)
+            return true;
+    return false;
+}
+
+void expect_refused_only_for_a_buffer_length(const Pair &pair, const s_gpu_pipeline *pipeline)
+{
+    const bool is_undrawable = takes_a_buffer_length(pair.vertex) || takes_a_buffer_length(pair.pixel);
+    const std::string name = std::string(pair.vertex.info.name) + " / " + pair.pixel.info.name;
+    expect((pipeline == nullptr) == is_undrawable,
+           name + (is_undrawable ? " takes a buffer's length, which Metal cannot draw with: it is refused"
+                                 : " has a pipeline with the declaration its vertex type chooses"));
+}
+
 std::vector<Drawable> make_drawables()
 {
     std::vector<Drawable> drawables;
     uint32_t refused = 0;
     for (const Pair &pair : same_name_pairs())
         @autoreleasepool {
-            Drawable drawable = {pair, declaration_of(pair.vertex), nullptr};
-            drawable.pipeline = make_pipeline(pair, drawable.declaration, k_gpu_topology_triangle_list);
+            Drawable drawable = {pair, chosen_declaration(pair.vertex), nullptr};
+            drawable.pipeline = make_pipeline(pair, nullptr, k_gpu_topology_triangle_list);
+            expect_refused_only_for_a_buffer_length(pair, drawable.pipeline);
             if (drawable.pipeline != nullptr)
                 drawables.push_back(drawable);
             else
@@ -254,7 +264,7 @@ std::vector<Drawable> make_drawables()
         }
     printf("%zu pipelines made, %u refused\n", drawables.size(), refused);
     expect(!drawables.empty(), "the pack has pipelines");
-    expect(refused <= 1, "only the screenshot memexport shader is refused");
+    expect(logged("a module of a shape Metal cannot draw with") == refused, "each refusal is logged with that reason");
     return drawables;
 }
 
@@ -278,15 +288,27 @@ void draw_empty_frames_until_stats(uint32_t frames_done)
     }
 }
 
+std::set<uint32_t> tessellation_modules()
+{
+    std::set<uint32_t> modules;
+    for (uint32_t stage : {k_shader_pack_stage_hull, k_shader_pack_stage_domain})
+        for (const Shader &shader : shaders_of(stage))
+            modules.insert(shader.info.module_index);
+    return modules;
+}
+
 void test_modules()
 {
-    uint32_t missing = 0, tessellation = 0;
-    for (uint32_t i = 0; i < shader_pack_module_count(g_pack); i++)
-        missing += gpu_pack_shader_module(g_gpu, g_pack, i, nullptr) == GPU_NULL_HANDLE ? 1u : 0u;
-    for (uint32_t stage : {k_shader_pack_stage_hull, k_shader_pack_stage_domain})
-        tessellation += (uint32_t)shaders_of(stage).size();
+    const std::set<uint32_t> tessellation = tessellation_modules();
+    uint32_t missing = 0;
+    for (uint32_t i = 0; i < shader_pack_module_count(g_pack); i++) {
+        if (gpu_pack_shader_module(g_gpu, g_pack, i, nullptr) != GPU_NULL_HANDLE)
+            continue;
+        missing++;
+        expect(tessellation.count(i) == 1,
+               "module " + std::to_string(i) + " has no handle, so it is a hull or domain shader's");
+    }
     printf("%u modules, %u without a handle\n", shader_pack_module_count(g_pack), missing);
-    expect(missing <= tessellation, "every module but the tessellation ones has a handle");
 }
 
 void test_draws_and_stats(const std::vector<Drawable> &drawables)
@@ -322,9 +344,12 @@ void test_points(const std::vector<Drawable> &drawables)
         const bool writes_point_size = strcmp(d.pair.vertex.info.name, "loading_sparks") == 0;
         if (!writes_point_size && &d != &drawables.front())
             continue;
-        s_gpu_pipeline *pipeline = make_pipeline(d.pair, d.declaration, k_gpu_topology_point_list);
-        if (expect(pipeline != nullptr, std::string("a point list pipeline of ") + d.pair.vertex.info.name))
-            points.push_back({d.pair, d.declaration, pipeline});
+        s_gpu_pipeline *pipeline = make_pipeline(d.pair, &d.declaration, k_gpu_topology_point_list);
+        if (!expect(pipeline != nullptr, std::string("a point list pipeline of ") + d.pair.vertex.info.name))
+            continue;
+        expect(gpu_pipeline_vertex_streams(g_gpu, pipeline) == gpu_pipeline_vertex_streams(g_gpu, d.pipeline),
+               std::string(d.pair.vertex.info.name) + " reads the same streams with a given declaration");
+        points.push_back({d.pair, d.declaration, pipeline});
     }
     expect(points.size() == 2, "a shader with a point size and one without draw points");
     draw_all(points, 1);

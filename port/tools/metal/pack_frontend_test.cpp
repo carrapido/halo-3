@@ -287,9 +287,7 @@ int main()
     test_fans();
     test_strides();
     test_water();
-#ifndef PACK_FRONTEND_TEST_BASE
     test_preload();
-#endif
     printf("%d failures\n", g_failures);
     return g_failures != 0;
 }

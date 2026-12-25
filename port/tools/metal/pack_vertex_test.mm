@@ -12,6 +12,7 @@
 #include "../../sdk/d3d/metal_pack_vertex.h"
 #include "../../sdk/d3d/metal_vertex_fetch.h"
 #include "../../shaders/shader_pack.h"
+#include "pack_test_support.h"
 
 namespace {
 
@@ -48,19 +49,7 @@ struct Field {
 using Streams = std::array<std::vector<uint8_t>, XENOS_VERTEX_MAX_STREAMS>;
 using Vector = std::array<double, k_components>;
 
-id<MTLDevice> g_device;
-id<MTLCommandQueue> g_queue;
 std::mt19937 g_random(20261224);
-uint32_t g_checks, g_failures;
-
-void expect(bool holds, const std::string &what)
-{
-    g_checks++;
-    if (holds)
-        return;
-    g_failures++;
-    printf("FAIL %s\n", what.c_str());
-}
 
 uint32_t vertex_format_of(uint32_t type) { return type & 0x3fu; }
 
@@ -364,13 +353,23 @@ std::vector<s_shader_pack_input> inputs_of(const std::vector<Read> &reads)
     return inputs;
 }
 
+s_xenos_vertex_declaration passed_declaration(const Case &test)
+{
+    if (test.passes_declaration)
+        return test.reference;
+    s_xenos_vertex_declaration derived;
+    expect(metal_pack_vertex_declaration(test.vertex_type, test.entry_point, &derived) != 0,
+           test.name + ": the vertex type and entry point choose a declaration");
+    return derived;
+}
+
 MetalPackVertexInput build(const Case &test)
 {
     const std::vector<s_shader_pack_input> inputs = inputs_of(test.reads);
-    const MetalPackVertexShader shader = {inputs.data(), (uint32_t)inputs.size(), test.vertex_type, test.entry_point};
+    const MetalPackVertexShader shader = {inputs.data(), (uint32_t)inputs.size()};
     uint32_t strides[XENOS_VERTEX_MAX_STREAMS];
     memcpy(strides, test.strides.data(), sizeof(strides));
-    return metal_pack_vertex_input(test.passes_declaration ? &test.reference : nullptr, shader, strides);
+    return metal_pack_vertex_input(passed_declaration(test), shader, strides);
 }
 
 void check_values(const Case &test)
@@ -488,6 +487,36 @@ void test_strides()
         test.window.first_vertex = 3;
         check_values(test);
     }
+}
+
+void test_stride_zero_without_a_declared_size()
+{
+    Case test = single_element_case("float3 bound with stride 0", k_xenos_decltype_float3, k_shader_pack_input_float, 3);
+    test.strides[0] = 0;
+    test.reference.stream_size[0] = 0;
+    const MetalPackVertexInput input = build(test);
+    if (!expect(input.descriptor != nil, test.name + ": status " + std::to_string((uint32_t)input.status)))
+        return;
+    MTLVertexBufferLayoutDescriptor *layout = input.descriptor.layouts[k_metal_vertex_buffer_base];
+    const NSUInteger extent = k_element_offset + 3 * sizeof(float);
+    if (!expect(layout.stride == extent, test.name + ": the layout stride is the extent of the stream's elements, " +
+                                             std::to_string(extent) + ", not " + std::to_string(layout.stride)))
+        return;
+    expect(layout.stepFunction == MTLVertexStepFunctionConstant, test.name + ": every vertex reads the same element");
+    check_values(test);
+}
+
+void test_declaration_bounds()
+{
+    s_xenos_vertex_declaration declaration = declaration_of({texcoord(k_xenos_decltype_float2, 15)});
+    expect(metal_pack_vertex_declaration_is_in_bounds(declaration), "an element of the last stream is in bounds");
+    declaration.elements[0].stream = XENOS_VERTEX_MAX_STREAMS;
+    expect(!metal_pack_vertex_declaration_is_in_bounds(declaration), "an element of a stream past the last is not");
+    memset(&declaration, 0, sizeof(declaration));
+    declaration.element_count = XENOS_VERTEX_MAX_ELEMENTS;
+    expect(metal_pack_vertex_declaration_is_in_bounds(declaration), "as many elements as the declaration holds are");
+    declaration.element_count = XENOS_VERTEX_MAX_ELEMENTS + 1;
+    expect(!metal_pack_vertex_declaration_is_in_bounds(declaration), "one element more is not");
 }
 
 void test_missing_elements()
@@ -654,13 +683,12 @@ void test_refused_layouts()
         full.reads.push_back({{semantics[s], s, 2, k_shader_pack_input_float}, s});
     full.reads.push_back({{"NORMAL0", 16, 3, k_shader_pack_input_float}, k_null});
     check_refused(full, MetalPackVertexStatus::no_free_binding, 0);
-    Case unknown = single_element_case("unknown vertex type", k_xenos_decltype_float2, k_shader_pack_input_float, 2);
-    unknown.passes_declaration = false;
-    unknown.vertex_type = k_shader_pack_vertex_type_count;
-    check_refused(unknown, MetalPackVertexStatus::no_declaration, 0);
+    s_xenos_vertex_declaration unknown;
+    expect(!metal_pack_vertex_declaration(k_shader_pack_vertex_type_count, k_shader_pack_entry_default, &unknown),
+           "an unknown vertex type chooses no declaration");
 }
 
-} // namespace
+}
 
 int main()
 {
@@ -669,6 +697,8 @@ int main()
         g_queue = [g_device newCommandQueue];
         test_formats();
         test_strides();
+        test_stride_zero_without_a_declared_size();
+        test_declaration_bounds();
         test_missing_elements();
         test_unread_streams();
         test_instanced_streams();

@@ -1,5 +1,7 @@
 #include "metal_pack_vertex.h"
 
+#include <algorithm>
+
 #include "../../shaders/shader_pack.h"
 #include "gpu_backend.h"
 #include "metal_vertex_fetch.h"
@@ -8,7 +10,6 @@ namespace {
 
 constexpr uint32_t k_metal_vertex_attributes = 31;
 
-bool derive_declaration(const MetalPackVertexShader &shader, s_xenos_vertex_declaration *out);
 uint32_t prt_transfer_type(uint32_t entry_point);
 MetalPackVertexInput refused(MetalPackVertexStatus status, uint32_t failed_input);
 MetalPackVertexStatus status_of_build(uint32_t build_result);
@@ -16,44 +17,50 @@ MetalPackVertexStatus attribute_status(const s_xenos_vertex_declaration &declara
                                        const s_xenos_vertex_attribute &attribute);
 MTLVertexFormat metal_vertex_format(uint32_t gpu_format);
 bool reads_int32_as_float(const s_xenos_vertex_declaration &declaration, const s_shader_pack_input &input);
-MetalPackVertexInput described(const s_xenos_vertex_input &input, const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS]);
+MetalPackVertexInput described(const s_xenos_vertex_declaration &declaration, const s_xenos_vertex_input &input,
+                               const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS]);
 void describe_attribute(MTLVertexDescriptor *descriptor, const s_xenos_vertex_attribute &attribute);
-void describe_stream(MTLVertexBufferLayoutDescriptor *layout, const s_xenos_vertex_binding &binding, uint32_t stride);
+void describe_stream(MTLVertexBufferLayoutDescriptor *layout, const s_xenos_vertex_declaration &declaration,
+                     const s_xenos_vertex_binding &binding, uint32_t stride);
+uint32_t stream_extent(const s_xenos_vertex_declaration &declaration, uint32_t stream);
 void describe_constant(MTLVertexBufferLayoutDescriptor *layout, uint32_t size);
 
-} // namespace
+}
 
-MetalPackVertexInput metal_pack_vertex_input(const s_xenos_vertex_declaration *declaration,
+bool metal_pack_vertex_declaration(uint32_t vertex_type, uint32_t entry_point, s_xenos_vertex_declaration *out)
+{
+    return xenos_vertex_declaration_for_entry_point(vertex_type, entry_point, prt_transfer_type(entry_point), out) != 0;
+}
+
+bool metal_pack_vertex_declaration_is_in_bounds(const s_xenos_vertex_declaration &declaration)
+{
+    if (declaration.element_count > XENOS_VERTEX_MAX_ELEMENTS)
+        return false;
+    for (uint32_t i = 0; i < declaration.element_count; i++)
+        if (declaration.elements[i].stream >= XENOS_VERTEX_MAX_STREAMS)
+            return false;
+    return true;
+}
+
+MetalPackVertexInput metal_pack_vertex_input(const s_xenos_vertex_declaration &declaration,
                                              const MetalPackVertexShader &shader,
                                              const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS])
 {
-    s_xenos_vertex_declaration derived;
-    if (declaration == nullptr) {
-        if (!derive_declaration(shader, &derived))
-            return refused(MetalPackVertexStatus::no_declaration, 0);
-        declaration = &derived;
-    }
     s_xenos_vertex_input input;
     uint32_t failed_input = 0;
     const uint32_t build_result =
-        xenos_vertex_input_build(declaration, shader.inputs, shader.input_count, &input, &failed_input);
+        xenos_vertex_input_build(&declaration, shader.inputs, shader.input_count, &input, &failed_input);
     if (build_result != k_xenos_vertex_input_ok)
         return refused(status_of_build(build_result), failed_input);
     for (uint32_t i = 0; i < shader.input_count; i++) {
-        const MetalPackVertexStatus status = attribute_status(*declaration, shader.inputs[i], input.attributes[i]);
+        const MetalPackVertexStatus status = attribute_status(declaration, shader.inputs[i], input.attributes[i]);
         if (status != MetalPackVertexStatus::ok)
             return refused(status, i);
     }
-    return described(input, strides);
+    return described(declaration, input, strides);
 }
 
 namespace {
-
-bool derive_declaration(const MetalPackVertexShader &shader, s_xenos_vertex_declaration *out)
-{
-    return xenos_vertex_declaration_for_entry_point(shader.vertex_type, shader.entry_point,
-                                                    prt_transfer_type(shader.entry_point), out) != 0;
-}
 
 uint32_t prt_transfer_type(uint32_t entry_point)
 {
@@ -141,7 +148,8 @@ bool reads_int32_as_float(const s_xenos_vertex_declaration &declaration, const s
     return (alone.conversion_mask & (1u << k_xenos_vertex_convert_int32_to_float)) != 0;
 }
 
-MetalPackVertexInput described(const s_xenos_vertex_input &input, const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS])
+MetalPackVertexInput described(const s_xenos_vertex_declaration &declaration, const s_xenos_vertex_input &input,
+                               const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS])
 {
     MetalPackVertexInput result;
     result.descriptor = [MTLVertexDescriptor vertexDescriptor];
@@ -156,7 +164,7 @@ MetalPackVertexInput described(const s_xenos_vertex_input &input, const uint32_t
             describe_constant(layout, XENOS_VERTEX_NULL_BUFFER_SIZE);
         } else {
             result.stream_mask |= 1u << binding.binding;
-            describe_stream(layout, binding, strides[binding.binding]);
+            describe_stream(layout, declaration, binding, strides[binding.binding]);
         }
     }
     return result;
@@ -170,15 +178,29 @@ void describe_attribute(MTLVertexDescriptor *descriptor, const s_xenos_vertex_at
     target.bufferIndex = k_metal_vertex_buffer_base + attribute.binding;
 }
 
-void describe_stream(MTLVertexBufferLayoutDescriptor *layout, const s_xenos_vertex_binding &binding, uint32_t stride)
+void describe_stream(MTLVertexBufferLayoutDescriptor *layout, const s_xenos_vertex_declaration &declaration,
+                     const s_xenos_vertex_binding &binding, uint32_t stride)
 {
     if (stride == 0) {
-        describe_constant(layout, binding.stride);
+        describe_constant(layout, stream_extent(declaration, binding.binding));
         return;
     }
     layout.stride = stride;
     layout.stepFunction = binding.input_rate == k_xenos_vertex_rate_instance ? MTLVertexStepFunctionPerInstance
                                                                              : MTLVertexStepFunctionPerVertex;
+}
+
+uint32_t stream_extent(const s_xenos_vertex_declaration &declaration, uint32_t stream)
+{
+    uint32_t extent = 0;
+    for (uint32_t i = 0; i < declaration.element_count; i++) {
+        const s_xenos_d3d_vertex_element &element = declaration.elements[i];
+        s_xenos_vertex_format format;
+        if (element.stream == stream &&
+            xenos_vertex_format_from_d3d_type(element.type, k_xenos_vertex_base_float, &format))
+            extent = std::max(extent, element.offset + format.size);
+    }
+    return extent;
 }
 
 void describe_constant(MTLVertexBufferLayoutDescriptor *layout, uint32_t size)
@@ -188,4 +210,4 @@ void describe_constant(MTLVertexBufferLayoutDescriptor *layout, uint32_t size)
     layout.stepRate = 0;
 }
 
-} // namespace
+}

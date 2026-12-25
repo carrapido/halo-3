@@ -10,7 +10,6 @@
 #include "xenos_vertex.h"
 
 constexpr uint32_t k_metal_stage_locations = 32;
-constexpr uint32_t k_metal_pack_default_threads = 64;
 
 struct MetalStageInterface {
     uint8_t components[k_metal_stage_locations] = {};
@@ -27,9 +26,17 @@ struct MetalPackStrides {
     uint32_t stream[XENOS_VERTEX_MAX_STREAMS] = {};
 };
 
+struct MetalMathMode {
+    const char *name;
+    MTLMathMode mode;
+    MTLMathFloatingPointFunctions functions;
+};
+
 NSRange metal_struct_body(NSString *source, NSString *struct_name);
 
 MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_name);
+
+NSString *metal_stage_padding_member(uint32_t location, uint32_t components);
 
 NSString *metal_matched_vertex_source(NSString *source, NSString *function_name,
                                       const MetalStageInterface &fragment_inputs);
@@ -46,4 +53,9 @@ void metal_pack_mask_missing_outputs(MTLRenderPipelineDescriptor *descriptor, ui
 
 MetalPackStrides metal_pack_selected_strides(const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS], uint32_t stream_mask);
 
-MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count);
+MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count, MTLSize fallback,
+                                    NSUInteger max_total_threads);
+
+const MetalMathMode *metal_math_mode(const char *name);
+
+void metal_set_math_mode(MTLCompileOptions *options, const MetalMathMode &mode);
