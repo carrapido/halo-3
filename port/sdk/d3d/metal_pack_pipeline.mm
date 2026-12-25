@@ -21,12 +21,12 @@ constexpr MetalMathMode k_math_modes[] = {
 };
 
 constexpr MetalPowerFunction k_power_functions[] = {
-    {"precise", nullptr, nullptr},
     {"exp2", "h3_powr(",
      "template <typename T> static inline __attribute__((always_inline)) T h3_powr(T x, T y)\n"
      "{\n"
      "    return exp2(y * log2(x));\n"
      "}\n"},
+    {"precise", nullptr, nullptr},
     {"fast", "fast::powr(", nullptr},
 };
 

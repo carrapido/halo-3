@@ -292,8 +292,9 @@ NSUInteger count_of(NSString *source, NSString *pattern)
 void test_power_function_names()
 {
     expect(strcmp(power_named("precise").name, "precise") == 0, "precise is named");
-    expect(metal_power_function(nullptr) == &power_named("precise"), "no name means precise");
-    expect(metal_power_function("") == &power_named("precise"), "an empty name means precise");
+    expect(metal_power_function(nullptr) == &power_named("exp2"), "no name means exp2");
+    expect(metal_power_function("") == &power_named("exp2"), "an empty name means exp2");
+    expect(power_named("precise").call == nullptr, "precise can still be asked for");
     expect(metal_power_function("exp2") != metal_power_function("fast"), "exp2 and fast differ");
     expect(metal_power_function("quick") == nullptr, "an unknown name is no power function");
 }

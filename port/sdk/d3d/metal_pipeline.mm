@@ -21,7 +21,7 @@
 //   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
 //     every archive module once at background QoS (one at a time, results dropped; marker
 //     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm, metal3-pack-shader-cache-... with a version 2
-//     pack, <math>-power-<power> when HALO3_METAL_POWER is not precise; HALO3_METAL_WARM_CACHE=0 turns it off).
+//     pack, <math>-power-<power> unless HALO3_METAL_POWER is precise; HALO3_METAL_WARM_CACHE=0 turns it off).
 //   - New pipelines are added to binary archives on a background queue so the next run finds their GPU code
 //     without compiling: metal3-xenos-pipelines-v4.bin, and metal3-xenos-pipelines-nocolor-v4.bin for pipelines
 //     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"); with a
@@ -31,10 +31,10 @@
 //   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed (MTLMathModeRelaxed, precise functions),
 //     relaxed-fast-functions (MTLMathModeRelaxed, fast functions) or fast; another value is logged and safe is
 //     used. The mode is in the shader cache marker's name, and the binary archives key their functions by it.
-//   - HALO3_METAL_POWER: how the pixel modules of a version 2 pack raise to a power. precise (default) keeps the
-//     translated powr; exp2 computes exp2(y * log2(x)); fast calls fast::powr. Both are cheaper and can move a
-//     result by its last bits, so they are measurements until the picture is checked (pack_math_image_test.sh).
-//     Another value is logged and precise is used.
+//   - HALO3_METAL_POWER: how the pixel modules of a version 2 pack raise to a power. exp2 (default) computes
+//     exp2(y * log2(x)), which is much cheaper than the translated powr and moves a result by at most one step of a
+//     16-bit target (pack_math_image_test.sh measures it); precise keeps the translated powr, bit for bit; fast
+//     calls fast::powr. Another value is logged and exp2 is used.
 //     HALO3_METAL_SHADER_SALT=<text> prepends a comment to every MSL source (a cold system shader cache without
 //     deleting it: measurements only).
 #import <Metal/Metal.h>
@@ -244,7 +244,7 @@ const MetalPowerFunction &requested_power_function(MetalBackend &b)
     const char *name = getenv("HALO3_METAL_POWER");
     if (const MetalPowerFunction *power = metal_power_function(name))
         return *power;
-    metal_log(b, "metal: HALO3_METAL_POWER=%s is not a power function: precise is used", name);
+    metal_log(b, "metal: HALO3_METAL_POWER=%s is not a power function: exp2 is used", name);
     return *metal_power_function(nullptr);
 }
 

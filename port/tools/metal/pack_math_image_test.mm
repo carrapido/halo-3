@@ -24,7 +24,7 @@ constexpr uint32_t k_target_size = 64, k_seeds = 4, k_channels = 4, k_buckets = 
 constexpr uint32_t k_texture_size = 64, k_texture_layers = 6, k_texture_variants = 4;
 constexpr uint32_t k_least_buffer_bytes = 256, k_material_parameters_binding = 10;
 constexpr int32_t k_half_infinity = 0x7c00;
-constexpr const char *k_reference_mode = "safe";
+constexpr const char *k_reference_mode = "safe+precise";
 constexpr char k_power_separator = '+';
 
 struct ColorFormat {
@@ -1103,12 +1103,13 @@ bool calls_exp2_power(MetalBackend *backend, uint64_t hash)
 void expect_powers_follow_the_mode(uint64_t hash)
 {
     expect(calls_exp2_power(make_backend("safe+exp2"), hash), "safe+exp2 compiles its powers as exp2");
-    expect(!calls_exp2_power(make_backend("safe"), hash), "safe keeps the translated power");
+    expect(calls_exp2_power(make_backend("safe"), hash), "a mode that names no power compiles them as exp2 too");
+    expect(!calls_exp2_power(make_backend("safe+precise"), hash), "safe+precise keeps the translated power");
     setenv("HALO3_METAL_POWER", "quick", 1);
     MetalBackend *backend = new MetalBackend{};
     backend->device = g_device;
-    expect(pstate(*backend).power == metal_power_function(nullptr), "an unknown power function means precise");
-    expect(!calls_exp2_power(backend, hash), "and keeps the translated power");
+    expect(pstate(*backend).power == metal_power_function("exp2"), "an unknown power function means exp2");
+    expect(calls_exp2_power(backend, hash), "and compiles the powers as exp2");
 }
 
 SyntheticResults measure_synthetic_pack(const std::string &work)
