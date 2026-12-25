@@ -12,6 +12,7 @@
 #include "metal_bind.h"
 #include "../../shaders/xenos_spirv_abi.h"
 #include <atomic>
+#include <deque>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -33,11 +34,19 @@ constexpr uint32_t k_visibility_slots = 4096;        // per frame slot: one 8-by
 constexpr uint32_t k_record_slots = 16;              // render passes one query counts in
 constexpr uint32_t k_max_group_resources = 160;      // textures a group references (128 images at most)
 
-// A bind group (gpu_bind_group): the value of every binding of its set.
-struct MetalBindGroup {
+struct BindGroupHeader {
     uint32_t layout = 0;                // k_metal_bind_layout_* (0: another layout; written values are kept anyway)
     uint32_t lifetime = 0;
     uint32_t slot = 0;                  // frame slot of a frame-lifetime group
+};
+
+struct PackBindGroup : BindGroupHeader {
+    uint32_t version = 0;
+    MetalPackGroup values;
+};
+
+// A bind group (gpu_bind_group): the value of every binding of its set.
+struct MetalBindGroup : BindGroupHeader {
     uint32_t version = 0;               // bumped by every write (argument buffers built from it are stale)
     uint32_t resident_serial = 0;       // the encoder its resources were last made resident in, at `resident_version`
     uint32_t resident_version = 0;
@@ -52,7 +61,32 @@ struct MetalBindGroup {
     uint32_t resource_count = 0;
 };
 
-MetalBindGroup *group_of(gpu_bind_group g) { return reinterpret_cast<MetalBindGroup *>(g); }
+BindGroupHeader *header_of(gpu_bind_group g) { return reinterpret_cast<BindGroupHeader *>(g); }
+
+MetalBindGroup *group_of(gpu_bind_group g) { return static_cast<MetalBindGroup *>(header_of(g)); }
+
+PackBindGroup *pack_group_of(gpu_bind_group g)
+{
+    BindGroupHeader *header = header_of(g);
+    const bool is_pack = header != nullptr && header->layout == k_metal_bind_layout_pack;
+    return is_pack ? static_cast<PackBindGroup *>(header) : nullptr;
+}
+
+struct PackGroupPool {
+    std::deque<PackBindGroup> groups;
+    size_t used = 0;
+};
+
+struct PackStream {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    uint32_t offset = 0, stride = 0;
+};
+
+struct PackStageCache {
+    const PackBindGroup *group = nullptr;
+    const MetalPackLayout *layout = nullptr;
+    uint32_t version = 0;
+};
 
 struct OcclusionRecord {
     uint32_t count;
@@ -89,6 +123,7 @@ struct RenderCache {
     uint32_t serial = 0;
     __unsafe_unretained id<MTLBuffer> vertex_buffers[k_metal_vertex_streams];
     NSUInteger vertex_offsets[k_metal_vertex_streams] = {};
+    PackStageCache pack[2];
 };
 
 constexpr uint32_t k_index_range_entries = 4096;
@@ -112,6 +147,7 @@ struct Bound {
     const MetalPipeline *pipeline = nullptr;
     MetalBindGroup *groups[2] = {};
     uint32_t offsets[k_max_dynamic] = {};
+    const PackBindGroup *pack_groups[2] = {};
 };
 
 struct UtilityKey {
@@ -186,11 +222,16 @@ struct MetalCommandState {
     MetalVertexInput vertex_input;
     const MetalBuffer *index_source = nullptr;
     IndexRangeEntry index_ranges[k_index_range_entries];
+    PackGroupPool pack_groups[GPU_FRAMES_MAX];
+    PackStream pack_streams[k_metal_vertex_streams];
+    MetalPackResidency pack_residency;
+    std::unordered_set<uint64_t> reported_strides;
+    uint32_t pack_draws = 0, pack_refused = 0, pack_pending = 0, reported_pack_group = 0;
     // per-frame counters (HALO3_METAL_STATS logs them with the core's timings)
     uint32_t draws_fixed = 0, draws_native = 0;
     uint32_t draws = 0, draws_skipped = 0, passes = 0, passes_skipped = 0, blits = 0, dispatches = 0, clears = 0, copies = 0;
     // reports
-    uint32_t reported_draw = 0, reported_memory = 0, reported_copy = 0, reported_clear = 0, reported_vertex = 0;
+    uint32_t reported_draw = 0, reported_memory = 0, reported_copy = 0, reported_clear = 0;
 };
 
 namespace {
@@ -333,6 +374,7 @@ id<MTLComputeCommandEncoder> compute_encoder(MetalBackend &b, MetalCommandState 
         c.computing = ComputeCache{};
         c.computing.encoder = encoder;
         c.computing.serial = ++c.encoder_serial;
+        metal_pack_begin_encoder(c.pack_residency);
         if (c.fence_pending) {
             [encoder waitForFence:c.fence];
             c.fence_pending = 0;
@@ -427,10 +469,36 @@ MetalBindGroup *group_new(MetalCommandState &c)
     return g;
 }
 
+PackBindGroup *pack_group_new(MetalCommandState &c, uint32_t slot)
+{
+    PackGroupPool &pool = c.pack_groups[slot];
+    if (pool.used == pool.groups.size())
+        pool.groups.emplace_back();
+    PackBindGroup &g = pool.groups[pool.used++];
+    g.layout = (uint32_t)k_metal_bind_layout_pack;
+    g.lifetime = k_gpu_bind_frame;
+    g.slot = slot;
+    g.version = ++c.version;
+    metal_pack_group_reset(g.values);
+    return &g;
+}
+
+void pack_group_write(MetalBackend &b, PackBindGroup &g, uint32_t slot, uint64_t value, id<MTLResource> resource)
+{
+    MetalCommandState &c = cstate(b);
+    if (!metal_pack_group_write(g.values, slot, value, resource) && report_once(c.reported_pack_group))
+        metal_log(b, "metal: binding %u does not fit in a version 2 bind group (left empty)", slot);
+    g.version = ++c.version;
+}
+
 gpu_bind_group op_bind_group_allocate(s_gpu_backend *gpu, gpu_bind_layout layout, uint32_t lifetime)
 {
     MetalBackend &b = metal(gpu);
     MetalCommandState &c = cstate(b);
+    if ((uintptr_t)layout == k_metal_bind_layout_pack)
+        return lifetime == k_gpu_bind_frame
+                   ? (gpu_bind_group)static_cast<BindGroupHeader *>(pack_group_new(c, b.frame_index))
+                   : GPU_NULL_HANDLE;
     MetalBindGroup *g = group_new(c);
     if (g == nullptr)
         return GPU_NULL_HANDLE;
@@ -444,7 +512,7 @@ gpu_bind_group op_bind_group_allocate(s_gpu_backend *gpu, gpu_bind_layout layout
         c.frame_groups[b.frame_index].push_back(g);
     else if (lifetime == k_gpu_bind_cached_textures)
         c.cached_groups.push_back(g);
-    return (gpu_bind_group)(void *)g;
+    return (gpu_bind_group)static_cast<BindGroupHeader *>(g);
 }
 
 // A group no longer bound by the frontend: recycled once the frame recording now (that may have bound it) is next
@@ -457,9 +525,9 @@ void group_release(MetalBackend &b, MetalCommandState &c, MetalBindGroup *g)
 void op_bind_group_free(s_gpu_backend *gpu, gpu_bind_group group)
 {
     MetalBackend &b = metal(gpu);
-    MetalBindGroup *g = group_of(group);
-    if (g == nullptr)
+    if (group == GPU_NULL_HANDLE || pack_group_of(group) != nullptr)
         return;
+    MetalBindGroup *g = group_of(group);
     MetalCommandState &c = cstate(b);
     if (g->lifetime == k_gpu_bind_frame || g->lifetime == k_gpu_bind_frame_textures)
         return; // recycled with its frame
@@ -494,9 +562,15 @@ void add_resource(MetalBindGroup &g, id<MTLResource> resource)
         g.resources[g.resource_count++] = resource;
 }
 
-void op_bind_write_buffer(s_gpu_backend *gpu, gpu_bind_group group, uint32_t binding, uint32_t, uint32_t type,
-                          s_gpu_buffer *buffer, uint32_t offset, uint32_t)
+void op_bind_write_buffer(s_gpu_backend *gpu, gpu_bind_group group, uint32_t binding, uint32_t array_element,
+                          uint32_t type, s_gpu_buffer *buffer, uint32_t offset, uint32_t)
 {
+    if (PackBindGroup *pack = pack_group_of(group)) {
+        if (buffer != nullptr)
+            pack_group_write(metal(gpu), *pack, binding + array_element, metal_buffer(buffer)->gpu_address + offset,
+                             metal_buffer(buffer)->buffer);
+        return;
+    }
     MetalBindGroup *g = group_of(group);
     if (g == nullptr || binding >= k_max_dynamic)
         return;
@@ -527,10 +601,15 @@ void op_bind_write_image(s_gpu_backend *gpu, gpu_bind_group group, uint32_t bind
                          gpu_view view)
 {
     MetalBackend &b = metal(gpu);
+    id<MTLTexture> texture = metal_view_texture(b, view);
+    if (PackBindGroup *pack = pack_group_of(group)) {
+        if (texture != nil)
+            pack_group_write(b, *pack, binding + array_element, texture.gpuResourceID._impl, texture);
+        return;
+    }
     MetalBindGroup *g = group_of(group);
     if (g == nullptr)
         return;
-    id<MTLTexture> texture = metal_view_texture(b, view);
     write_value(*g, binding + array_element, texture != nil ? texture.gpuResourceID._impl : 0, texture);
     g->version = ++cstate(b).version;
 }
@@ -539,10 +618,15 @@ void op_bind_write_sampler(s_gpu_backend *gpu, gpu_bind_group group, uint32_t bi
                            gpu_sampler sampler)
 {
     MetalBackend &b = metal(gpu);
+    id<MTLSamplerState> state = metal_sampler_state(b, sampler);
+    if (PackBindGroup *pack = pack_group_of(group)) {
+        if (state != nil)
+            pack_group_write(b, *pack, binding + array_element, state.gpuResourceID._impl, nil);
+        return;
+    }
     MetalBindGroup *g = group_of(group);
     if (g == nullptr)
         return;
-    id<MTLSamplerState> state = metal_sampler_state(b, sampler);
     write_value(*g, binding + array_element, state != nil ? state.gpuResourceID._impl : 0, nil);
     g->version = ++cstate(b).version;
 }
@@ -637,6 +721,7 @@ void render_cache_reset(MetalCommandState &c, id<MTLRenderCommandEncoder> encode
     rc = RenderCache{};
     rc.encoder = encoder;
     rc.serial = ++c.encoder_serial;
+    metal_pack_begin_encoder(c.pack_residency);
     rc.cull = (int)MTLCullModeNone;
     rc.winding = (int)MTLWindingClockwise;
     rc.fill = (int)MTLTriangleFillModeFill;
@@ -1052,6 +1137,7 @@ void op_cmd_clear_attachments(s_gpu_backend *gpu, const s_gpu_clear *clear, cons
     flush();
     // the clear's bytes replaced the draws' argument buffers at index 0
     rc.set0_size[0] = rc.set0_size[1] = ~0u;
+    rc.pack[0] = {};
 }
 
 // A draw of the source rectangle into the destination's (scaling, converting formats): a render pass of its own.
@@ -1345,6 +1431,11 @@ void bind_group(MetalBackend &b, Bound &bound, uint32_t set, gpu_bind_group grou
 {
     if (set >= 2)
         return;
+    if (const PackBindGroup *pack = pack_group_of(group)) {
+        b.stats.sets++;
+        bound.pack_groups[set] = pack;
+        return;
+    }
     MetalBindGroup *g = group_of(group);
     if (bound.groups[set] == g && (set != 0 || offset_count == 0 ||
                                    memcmp(bound.offsets, offsets, offset_count * sizeof(uint32_t)) == 0)) {
@@ -1384,12 +1475,15 @@ void op_cmd_bind_group_pair(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, 
     bind_group(b, bound, 1, group1, 0, nullptr);
 }
 
-// Version 2 pack vertex input: no such pipelines on Metal (Xenos shaders fetch their own vertices).
-void op_cmd_bind_vertex_buffer(s_gpu_backend *gpu, uint32_t, const s_gpu_buffer *, uint32_t, uint32_t)
+void op_cmd_bind_vertex_buffer(s_gpu_backend *gpu, uint32_t stream, const s_gpu_buffer *buffer, uint32_t offset,
+                               uint32_t stride)
 {
-    MetalBackend &b = metal(gpu);
-    if (report_once(cstate(b).reported_vertex))
-        metal_log(b, "metal: cmd_bind_vertex_buffer ignored (Xenos shaders fetch by address)");
+    if (stream >= k_metal_vertex_streams)
+        return;
+    PackStream &bound = cstate(metal(gpu)).pack_streams[stream];
+    bound.buffer = buffer != nullptr ? metal_buffer(buffer)->buffer : nil;
+    bound.offset = offset;
+    bound.stride = stride;
 }
 
 void op_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t offset, uint32_t index_type)
@@ -1430,6 +1524,17 @@ bool vertex_buffer_offset(const MetalVertexInput &input, uint32_t stream, NSUInt
     return true;
 }
 
+void set_vertex_stream(RenderCache &rc, id<MTLRenderCommandEncoder> encoder, uint32_t stream, id<MTLBuffer> buffer,
+                       NSUInteger offset)
+{
+    if (rc.vertex_buffers[stream] != buffer)
+        [encoder setVertexBuffer:buffer offset:offset atIndex:k_metal_vertex_buffer_base + stream];
+    else if (rc.vertex_offsets[stream] != offset)
+        [encoder setVertexBufferOffset:offset atIndex:k_metal_vertex_buffer_base + stream];
+    rc.vertex_buffers[stream] = buffer;
+    rc.vertex_offsets[stream] = offset;
+}
+
 bool bind_vertex_streams(RenderCache &rc, id<MTLRenderCommandEncoder> encoder, const MetalVertexInput &input,
                          uint32_t streams)
 {
@@ -1437,17 +1542,9 @@ bool bind_vertex_streams(RenderCache &rc, id<MTLRenderCommandEncoder> encoder, c
     for (uint32_t s = 0; s < k_metal_vertex_streams; s++)
         if ((streams & (1u << s)) != 0 && !vertex_buffer_offset(input, s, &offsets[s]))
             return false;
-    for (uint32_t s = 0; s < k_metal_vertex_streams; s++) {
-        if ((streams & (1u << s)) == 0)
-            continue;
-        id<MTLBuffer> buffer = metal_buffer(input.streams[s])->buffer;
-        if (rc.vertex_buffers[s] != buffer)
-            [encoder setVertexBuffer:buffer offset:offsets[s] atIndex:k_metal_vertex_buffer_base + s];
-        else if (rc.vertex_offsets[s] != offsets[s])
-            [encoder setVertexBufferOffset:offsets[s] atIndex:k_metal_vertex_buffer_base + s];
-        rc.vertex_buffers[s] = buffer;
-        rc.vertex_offsets[s] = offsets[s];
-    }
+    for (uint32_t s = 0; s < k_metal_vertex_streams; s++)
+        if ((streams & (1u << s)) != 0)
+            set_vertex_stream(rc, encoder, s, metal_buffer(input.streams[s])->buffer, offsets[s]);
     return true;
 }
 
@@ -1462,10 +1559,82 @@ id<MTLRenderPipelineState> draw_pipeline_state(MetalBackend &b, MetalCommandStat
     return fixed.render;
 }
 
+bool has_pack_streams(MetalBackend &b, MetalCommandState &c, const MetalPipeline &p)
+{
+    for (uint32_t streams = p.pack.stream_mask; streams != 0; streams &= streams - 1u) {
+        const uint32_t s = (uint32_t)__builtin_ctz(streams);
+        const PackStream &bound = c.pack_streams[s];
+        if (bound.buffer != nil && bound.stride == p.pack.strides.stream[s])
+            continue;
+        if (c.reported_strides.insert(p.hashes[0]).second)
+            metal_log(b, "metal: h3_module_%016llx reads stream %u with stride %u, bound %s with stride %u (skipped)",
+                      (unsigned long long)p.hashes[0], s, p.pack.strides.stream[s],
+                      bound.buffer != nil ? "a buffer" : "nothing", bound.stride);
+        return false;
+    }
+    return true;
+}
+
+void bind_pack_streams(MetalCommandState &c, id<MTLRenderCommandEncoder> encoder, const MetalPackInput &pack)
+{
+    for (uint32_t streams = pack.stream_mask; streams != 0; streams &= streams - 1u) {
+        const uint32_t s = (uint32_t)__builtin_ctz(streams);
+        set_vertex_stream(c.render, encoder, s, c.pack_streams[s].buffer, c.pack_streams[s].offset);
+    }
+    if (pack.null_buffer_index == k_metal_pack_vertex_no_null_buffer)
+        return;
+    metal_pack_bind_null_vertex_buffer(encoder, pack.null_buffer_index);
+    c.render.vertex_buffers[pack.null_buffer_index - k_metal_vertex_buffer_base] = nil;
+}
+
+bool bind_pack_stage(MetalCommandState &c, id<MTLRenderCommandEncoder> encoder, const MetalPackLayout *layout,
+                     uint32_t stage)
+{
+    if (layout == nullptr || layout->members.empty())
+        return true;
+    const PackBindGroup *group = c.graphics.pack_groups[stage];
+    if (group == nullptr)
+        return false;
+    PackStageCache &cache = c.render.pack[stage];
+    if (cache.group == group && cache.version == group->version && cache.layout == layout)
+        return true;
+    cache = {group, layout, group->version};
+    return stage == 0 ? metal_pack_bind_vertex(encoder, c.pack_residency, *layout, group->values)
+                      : metal_pack_bind_fragment(encoder, c.pack_residency, *layout, group->values);
+}
+
+void forget_xenos_arguments(RenderCache &rc)
+{
+    for (uint32_t stage = 0; stage < 2; stage++) {
+        if (rc.set0_size[stage] != ~0u || rc.set1_group[stage] != nullptr)
+            rc.pack[0] = rc.pack[1] = {};
+        rc.set0_size[stage] = ~0u;
+        rc.set1_group[stage] = nullptr;
+    }
+}
+
+bool bind_pack_draw(MetalBackend &b, MetalCommandState &c, id<MTLRenderCommandEncoder> encoder, const MetalPipeline &p)
+{
+    forget_xenos_arguments(c.render);
+    const bool is_drawable = has_pack_streams(b, c, p) && bind_pack_stage(c, encoder, p.pack.layouts[0], 0) &&
+                             bind_pack_stage(c, encoder, p.pack.layouts[1], 1);
+    if (!is_drawable) {
+        c.pack_refused++;
+        return false;
+    }
+    bind_pack_streams(c, encoder, p.pack);
+    c.pack_draws++;
+    return true;
+}
+
 // Everything a draw needs set on the render encoder; false when it must be skipped.
 bool prepare_draw(MetalBackend &b, MetalCommandState &c, id<MTLRenderCommandEncoder> encoder)
 {
     const MetalPipeline *p = c.graphics.pipeline;
+    if (p != nullptr && p->render == nil && !p->xenos) {
+        metal_is_refused(*p) ? c.pack_refused++ : c.pack_pending++;
+        return false;
+    }
     if (p == nullptr || p->render == nil) {
         if (report_once(c.reported_draw))
             metal_log(b, "metal: a draw without a graphics pipeline (skipped)");
@@ -1516,6 +1685,8 @@ bool prepare_draw(MetalBackend &b, MetalCommandState &c, id<MTLRenderCommandEnco
                             alpha:p->blend_constants[3]];
         memcpy(rc.blend, p->blend_constants, sizeof(rc.blend));
     }
+    if (!p->xenos)
+        return bind_pack_draw(b, c, encoder, *p);
     // argument buffers, per stage
     uint8_t bytes0[64];
     alignas(8) uint8_t bytes1[k_metal_max_arg_bytes];
@@ -1798,6 +1969,37 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
                      instanceCount:instance_count baseVertex:vertex_offset baseInstance:first_instance];
 }
 
+void bind_xenos_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder, const MetalPipeline &p)
+{
+    ComputeCache &cc = c.computing;
+    uint8_t bytes0[64];
+    alignas(8) uint8_t bytes1[k_metal_max_arg_bytes];
+    if (const uint32_t n0 = build_set0(p.layouts[0][0], c.compute, bytes0))
+        [encoder setBytes:bytes0 length:n0 atIndex:0];
+    if (const uint32_t n1 = build_set1(p.layouts[0][1], c.compute.groups[1], bytes1))
+        [encoder setBytes:bytes1 length:n1 atIndex:1];
+    if (const MetalBindGroup *g = c.compute.groups[0])
+        for (uint32_t i = 0; i < k_max_dynamic; i++)
+            if (g->buffers[i] != nil && !buffer_resident(cc, g->buffers[i]))
+                [encoder useResource:g->buffers[i] usage:MTLResourceUsageRead];
+    if (MetalBindGroup *g = c.compute.groups[1])
+        if (g->resource_count != 0 && (g->resident_serial != cc.serial || g->resident_version != g->version)) {
+            [encoder useResources:(const __strong id<MTLResource> *)(const void *)g->resources count:g->resource_count
+                            usage:MTLResourceUsageRead];
+            g->resident_serial = cc.serial;
+            g->resident_version = g->version;
+        }
+}
+
+bool bind_pack_kernel(MetalCommandState &c, id<MTLComputeCommandEncoder> encoder, const MetalPipeline &p)
+{
+    const MetalPackLayout &layout = *p.pack.layouts[0];
+    const PackBindGroup *group = c.compute.pack_groups[0];
+    if (layout.members.empty())
+        return true;
+    return group != nullptr && metal_pack_bind_kernel(encoder, c.pack_residency, layout, group->values);
+}
+
 void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
 {
     MetalBackend &b = metal(gpu);
@@ -1815,26 +2017,13 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
         [encoder setComputePipelineState:p->compute];
         cc.pso = p->compute;
     }
-    uint8_t bytes0[64];
-    alignas(8) uint8_t bytes1[k_metal_max_arg_bytes];
-    if (const uint32_t n0 = build_set0(p->layouts[0][0], c.compute, bytes0))
-        [encoder setBytes:bytes0 length:n0 atIndex:0];
-    if (const uint32_t n1 = build_set1(p->layouts[0][1], c.compute.groups[1], bytes1))
-        [encoder setBytes:bytes1 length:n1 atIndex:1];
-    if (const MetalBindGroup *g = c.compute.groups[0])
-        for (uint32_t i = 0; i < k_max_dynamic; i++)
-            if (g->buffers[i] != nil && !buffer_resident(cc, g->buffers[i]))
-                [encoder useResource:g->buffers[i] usage:MTLResourceUsageRead];
-    if (MetalBindGroup *g = c.compute.groups[1])
-        if (g->resource_count != 0 && (g->resident_serial != cc.serial || g->resident_version != g->version)) {
-            [encoder useResources:(const __strong id<MTLResource> *)(const void *)g->resources count:g->resource_count
-                            usage:MTLResourceUsageRead];
-            g->resident_serial = cc.serial;
-            g->resident_version = g->version;
-        }
+    if (p->xenos)
+        bind_xenos_kernel(c, encoder, *p);
+    else if (!bind_pack_kernel(c, encoder, *p))
+        return;
     c.dispatches++;
     [encoder dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
-            threadsPerThreadgroup:MTLSizeMake(p->threads, 1, 1)];
+            threadsPerThreadgroup:p->threads];
     // memexport writes by address: later encoders wait for them
     [encoder updateFence:c.fence];
     c.fence_pending = 1;
@@ -1953,6 +2142,11 @@ void metal_commands_frame_begin(MetalBackend &b, uint32_t slot)
     // a new command buffer: groups are bound again (frame groups are recycled now); pipelines stay chosen
     c.graphics.groups[0] = c.graphics.groups[1] = nullptr;
     c.compute.groups[0] = c.compute.groups[1] = nullptr;
+    c.pack_groups[slot].used = 0;
+    for (uint32_t set = 0; set < 2; set++)
+        c.graphics.pack_groups[set] = c.compute.pack_groups[set] = nullptr;
+    for (PackStream &stream : c.pack_streams)
+        stream = {};
     c.index_buffer = nil;
     c.index_source = nullptr;
     c.fence_pending = 0;
@@ -2014,11 +2208,16 @@ void metal_commands_frame_end(MetalBackend &b, uint32_t)
     if (b.stats_log && (b.timings.frames + 1) % 120 == 0 && c.tess_draws != 0)
         metal_log(b, "metal: frame %llu: %u tessellated draws, %u patches, %u passes resumed for their factors",
                   (unsigned long long)b.timings.frames + 1, c.tess_draws, c.tess_patches, c.tess_resumed);
-    if (b.stats_log && (b.timings.frames + 1) % 120 == 0)
+    const bool draws_pack = (c.pack_draws | c.pack_refused | c.pack_pending) != 0;
+    if (b.stats_log && (b.timings.frames + 1) % 120 == 0 && draws_pack)
+        metal_log(b, "metal: frame %llu: version 2: %u draws, %u refused, %u waiting for a pipeline",
+                  (unsigned long long)b.timings.frames + 1, c.pack_draws, c.pack_refused, c.pack_pending);
+    if (b.stats_log && (b.timings.frames + 1) % 120 == 0 && !draws_pack)
         metal_log(b, "metal: frame %llu: vertex fetch: %u native draws, %u fixed, %u generic",
                   (unsigned long long)b.timings.frames + 1, c.draws_native, c.draws_fixed,
                   c.draws - c.draws_native - c.draws_fixed);
     c.draws_native = c.draws_fixed = 0;
+    c.pack_draws = c.pack_refused = c.pack_pending = 0;
     c.passes = c.passes_skipped = c.draws = c.draws_skipped = c.dispatches = c.blits = 0;
     c.tess_draws = c.tess_patches = c.tess_resumed = 0;
     capture_frame(b, c);

@@ -5601,6 +5601,24 @@ const s_xenos_vertex_declaration *declaration_for(const void *elements, uint32_t
     return &entry->declaration;
 }
 
+const s_xenos_vertex_declaration *declaration_with_bound_strides(s_draw_geometry draw,
+                                                                const s_xenos_vertex_declaration *declaration,
+                                                                uint32_t *hash, s_xenos_vertex_declaration *strided)
+{
+    for (uint32_t m = draw.stream_mask() & declaration->stream_mask; m; m &= m - 1u) {
+        const uint32_t s = (uint32_t)__builtin_ctz(m), stride = draw.stream(s).stride;
+        if (stride == declaration->stream_size[s])
+            continue;
+        if (declaration != strided) {
+            *strided = *declaration;
+            declaration = strided;
+        }
+        strided->stream_size[s] = stride;
+        *hash = mix32(*hash ^ (s << 24) ^ stride);
+    }
+    return declaration;
+}
+
 // ---- vertex and index data ----
 
 // Where a stream's (or the index) data is for this draw: a cached device buffer, or a copy in the frame ring.
@@ -8004,20 +8022,52 @@ bool shell_pixel_coordinates(s_shader_entry &entry, const s_shader_pack_xenos &p
 }
 #endif
 
+bool backend_tessellates_source_pack()
+{
+    return g_gpu->caps.tessellation && g_gpu->caps.kind != k_gpu_backend_metal;
+}
+
 // Water uses its CPU tessellator when the device lacks the optional shader stages.
 // Skip their modules during eager loading too, before they reach the backend.
-static bool preload_source_module(s_shader_pack *pack, uint32_t module)
+static bool source_module_needs_missing_stage(s_shader_pack *pack, uint32_t module)
 {
-    // Metal has no geometry stage (rect lists take the fallbacks); its tessellation runs the TES as a post-tessellation
-    // vertex function with a backend factor kernel in place of the control helper (metal_commands.mm).
-    if (!g_gpu->caps.tessellation || !g_gpu->caps.geometry) {
+    // Metal has no geometry stage (rect lists take the fallbacks); its tessellation runs a version 3 pack's TES as a
+    // post-tessellation vertex function with a backend factor kernel in place of the control helper (metal_commands.mm).
+    const bool tessellation = backend_tessellates_source_pack();
+    if (!tessellation || !g_gpu->caps.geometry) {
         size_t bytes = 0;
         const uint32_t *code = shader_pack_module_code(pack, module, &bytes);
         for (size_t i = 5; code && i + 1 < bytes / 4 && code[i] == (2u << 16 | 17u); i += 2)
-            if ((code[i+1] == 3 && !g_gpu->caps.tessellation) || (code[i+1] == 2 && !g_gpu->caps.geometry))
+            if ((code[i+1] == 3 && !tessellation) || (code[i+1] == 2 && !g_gpu->caps.geometry))
                 return true; // OpCapability Tessellation / Geometry
     }
-    return gpu_pack_shader_module(g_gpu, pack, module, nullptr) != GPU_NULL_HANDLE;
+    return false;
+}
+
+static bool preload_source_pack(s_shader_pack *pack)
+{
+    const uint32_t modules = shader_pack_module_count(pack);
+    uint32_t made = 0, refused = 0, first_refused = 0;
+    for (uint32_t i = 0; i < modules; i++) {
+        if (source_module_needs_missing_stage(pack, i))
+            continue;
+        if (gpu_pack_shader_module(g_gpu, pack, i, nullptr) != GPU_NULL_HANDLE) {
+            made++;
+            continue;
+        }
+        if (g_gpu->caps.kind != k_gpu_backend_metal)
+            return false;
+        if (refused++ == 0)
+            first_refused = i;
+    }
+    if (refused == 0)
+        return true;
+    char text[160];
+    snprintf(text, sizeof(text), "%u of %u shader pack modules did not load, the first %u (hash %016llx); "
+             "their draws are skipped\n", refused, modules, first_refused,
+             (unsigned long long)shader_pack_module_hash(pack, first_refused));
+    log_text(text);
+    return made != 0;
 }
 
 // Metal draws the Xenos SPIR-V pack of ABI 5 (version 3; its modules come from the metallib built from it). Without HALO3_SHADER_PACK: the default search (shader_pack_open), else
@@ -8217,13 +8267,11 @@ int PORT_MS_ABI port_gpu_device_startup(unsigned int back_buffer_width, unsigned
     g_replay_pack = g_pack;
     g_primary_pack = g_pack;
     g_alt_ready = g_alt_pack != nullptr;
-    for (uint32_t i = 0; g_alt_ready && i < shader_pack_module_count(g_alt_pack); i++) {
-        if (!preload_source_module(g_alt_pack, i)) {
-            if (g_alt_pack == g_replay_pack)
-                return fail("shader pack", "a selected Performance module could not load");
-            g_alt_ready = false;
-            log_text("could not load the alternate shader pack modules\n");
-        }
+    if (g_alt_ready && !preload_source_pack(g_alt_pack)) {
+        if (g_alt_pack == g_replay_pack)
+            return fail("shader pack", "a selected Performance module could not load");
+        g_alt_ready = false;
+        log_text("could not load the alternate shader pack modules\n");
     }
     if (g_alt_ready) {
         QueryPerformanceFrequency(&g_pack_clock_frequency);
@@ -8233,13 +8281,11 @@ int PORT_MS_ABI port_gpu_device_startup(unsigned int back_buffer_width, unsigned
         log_text("the shader pack has no microcode table: retail shaders will not resolve\n");
     if (g_xenos && shader_pack_xenos_count(g_pack) == 0)
         log_text("the Xenos shader pack has no shaders: retail shaders will not resolve\n");
-    // the pack's modules must all load on this device before anything draws with them (version 3: on first use, by
-    // gpu_pack_xenos_module; a module that does not load fails only the pipelines made with it)
+    // the pack's modules must all load on this device (Metal: at least one) before anything draws with them (version 3: on
+    // first use, by gpu_pack_xenos_module; a module that does not load fails only the pipelines made with it)
     const unsigned int modules = shader_pack_module_count(g_pack);
-    for (unsigned int i = 0; i < modules && !g_xenos; i++) {
-        if (!preload_source_module(g_pack, i))
-            return fail("shader pack", "a module did not load (see above)");
-    }
+    if (!g_xenos && !preload_source_pack(g_pack))
+        return fail("shader pack", "a module did not load (see above)");
     __atomic_store_n(&g_res_scale, 1, __ATOMIC_RELAXED);
     if (const char *scale = getenv("HALO3_RES_SCALE")) {
         const uint32_t n = scale[0] >= '1' && scale[0] <= '3' && scale[1] == '\0' ? (uint32_t)(scale[0] - '0') : 0u;
@@ -10192,14 +10238,17 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
     }
 
     uint32_t topology;
-    bool quads = false, rects = false;
+    bool quads = false, rects = false, fan = false;
     switch (primitive_type) {
     case k_water_patch_primitive: topology = k_gpu_topology_patch_list; break;
     case PORT_GPU_PT_POINTLIST: topology = k_gpu_topology_point_list; break;
     case PORT_GPU_PT_LINELIST: topology = k_gpu_topology_line_list; break;
     case PORT_GPU_PT_LINESTRIP: topology = k_gpu_topology_line_strip; break;
     case PORT_GPU_PT_TRIANGLELIST: topology = k_gpu_topology_triangle_list; break;
-    case PORT_GPU_PT_TRIANGLEFAN: topology = k_gpu_topology_triangle_fan; break;
+    case PORT_GPU_PT_TRIANGLEFAN:
+        fan = !g_gpu->caps.triangle_fans;
+        topology = fan ? k_gpu_topology_triangle_list : k_gpu_topology_triangle_fan;
+        break;
     case PORT_GPU_PT_TRIANGLESTRIP: topology = k_gpu_topology_triangle_strip; break;
     case PORT_GPU_PT_QUADLIST:
         topology = k_gpu_topology_triangle_list;
@@ -10240,7 +10289,11 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
     build_state(draw->state, topology, restart, slots, &state);
     state.fragcoord_offset[0] = fc0;
     state.fragcoord_offset[1] = fc1;
-    s_gpu_pipeline *pipeline = pipeline_for(vs->shader_index, ps_index, declaration, declaration_hash, state);
+    [[clang::uninitialized]] s_xenos_vertex_declaration strided_declaration;
+    const s_xenos_vertex_declaration *pipeline_declaration = declaration;
+    if (!g_gpu->caps.extended_dynamic_state)
+        pipeline_declaration = declaration_with_bound_strides(draw, declaration, &declaration_hash, &strided_declaration);
+    s_gpu_pipeline *pipeline = pipeline_for(vs->shader_index, ps_index, pipeline_declaration, declaration_hash, state);
     if (pipeline == 0)
         return;
     const uint32_t used_streams = gpu_pipeline_vertex_streams(g_gpu, pipeline);
@@ -10285,7 +10338,11 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
     // indices (quad lists are drawn as indexed triangle lists)
     s_data_binding index_binding = {};
     uint32_t index_count = 0;
-    if (indexed) {
+    if (fan) {
+        if (!fan_indices(draw.indices(), indexed, start, count, indexed && draw->state.primitive_reset_enable,
+                         &index_binding, &index_count))
+            return;
+    } else if (indexed) {
         if (!upload_indices(draw.indices(), start, count, quads, &index_binding, &index_count, draw_touch_epoch))
             return;
     } else if (quads) {
@@ -10327,7 +10384,7 @@ void PORT_MS_ABI port_gpu_draw(const s_port_gpu_draw *packet, uint64_t dirty_mas
     set_viewport_scissor(draw.packet);
     if (decorator) {
         draw_decorator_instances(draw, start, count);
-    } else if (indexed || quads) {
+    } else if (indexed || quads || fan) {
         draw_indexed_from(index_binding, index_count, indexed ? base_vertex : 0, 1, 0);
     } else {
         record_draw(count, instance_count, start, first_instance);
@@ -18588,7 +18645,7 @@ void PORT_MS_ABI port_gpu_draw_tessellated(const s_port_gpu_draw *packet, uint64
     if (first < 0)
         return;
     uint32_t patch_shaders[3];
-    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && g_gpu->caps.tessellation &&
+    const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && backend_tessellates_source_pack() &&
                                   shader_pack_find_water_patch(g_pack, &vs_info, patch_shaders);
     water_draw_patches(draw, (uint32_t)first, patches, factors, factors != 0 ? minimum_level : 1.0f,
                        factors != 0 ? maximum_level : 1.0f, gpu_tessellation);

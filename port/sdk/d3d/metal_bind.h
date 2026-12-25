@@ -17,6 +17,9 @@
 #define PORT_D3D_METAL_BIND_H
 
 #include "metal_internal.h"
+#include "metal_pack_bind.h"
+#include "metal_pack_pipeline.h"
+#include "metal_pack_vertex.h"
 #include "metal_vertex_fetch.h"
 #include <vector>
 
@@ -28,6 +31,7 @@ constexpr uint32_t k_metal_xenos_images = 128;
 constexpr uintptr_t k_metal_pipeline_layout_xenos = 1;  // gpu_pipeline_layout of the Xenos layout
 constexpr uintptr_t k_metal_bind_layout_constants = 1;  // gpu_bind_layout of set 0
 constexpr uintptr_t k_metal_bind_layout_textures = 2;   // gpu_bind_layout of set 1
+constexpr uintptr_t k_metal_bind_layout_pack = 3;
 constexpr uint32_t k_metal_compute_threads = 64;        // ABI 5 kernels: LocalSize 64 x 1 x 1
 constexpr uint32_t k_metal_max_arg_bytes = 4096;        // set*Bytes limit
 
@@ -74,14 +78,23 @@ struct MetalShaderModule {
     std::vector<FixedLibrary> fixed_libraries;
     uint32_t fixed_elements = 0;
     uint32_t native_elements = 0;
+    uint32_t pack_layout_known = 0;
+    MetalPackLayout pack_layout;
 };
 
 struct MetalPipelineJob;
 
+struct MetalPackInput {
+    const MetalPackLayout *layouts[2] = {};
+    MetalPackStrides strides;
+    uint32_t stream_mask = 0;
+    uint32_t null_buffer_index = k_metal_pack_vertex_no_null_buffer;
+};
+
 // s_gpu_pipeline.
 struct MetalPipeline {
     uint32_t bind_point = k_gpu_bind_graphics;
-    uint32_t xenos = 1;                 // the Xenos layout (the only one Metal makes)
+    uint32_t xenos = 1;                 // the Xenos layout
     id<MTLRenderPipelineState> render;
     id<MTLComputePipelineState> compute;
     id<MTLDepthStencilState> depth_stencil;
@@ -97,9 +110,10 @@ struct MetalPipeline {
                                         // index buffer holds the guest's three float factors a patch)
     // argument layouts: [0] vertex (or kernel) function, [1] fragment function; [set]; NULL: none
     const MetalArgLayout *layouts[2][2] = {};
-    uint32_t threads = k_metal_compute_threads;
+    MTLSize threads = {k_metal_compute_threads, 1, 1};
     uint64_t hashes[2] = {};            // vertex (or kernel) / fragment module hash (diagnostics)
     const MetalPipelineJob *job = nullptr;
+    MetalPackInput pack;
 };
 
 struct MetalVertexInput {
@@ -120,6 +134,8 @@ inline uint32_t metal_mixed_hash(uint64_t a, uint64_t b)
 }
 
 bool metal_has_native_elements(const MetalPipeline &pipeline);
+
+bool metal_is_refused(const MetalPipeline &pipeline);
 
 MetalFixedPipeline metal_fixed_pipeline(MetalBackend &b, const MetalPipeline &pipeline, const MetalVertexInput &input);
 

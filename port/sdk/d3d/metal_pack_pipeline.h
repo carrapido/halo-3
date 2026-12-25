@@ -1,0 +1,49 @@
+#pragma once
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gpu_backend.h"
+#include "xenos_vertex.h"
+
+constexpr uint32_t k_metal_stage_locations = 32;
+constexpr uint32_t k_metal_pack_default_threads = 64;
+
+struct MetalStageInterface {
+    uint8_t components[k_metal_stage_locations] = {};
+    uint32_t color_outputs = 0;
+};
+
+struct MetalPackFragmentConstants {
+    uint32_t alpha_control = 0;
+    float color_scale[GPU_MAX_COLOR_ATTACHMENTS] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float fragcoord_offset[2] = {};
+};
+
+struct MetalPackStrides {
+    uint32_t stream[XENOS_VERTEX_MAX_STREAMS] = {};
+};
+
+NSRange metal_struct_body(NSString *source, NSString *struct_name);
+
+MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_name);
+
+NSString *metal_matched_vertex_source(NSString *source, NSString *function_name,
+                                      const MetalStageInterface &fragment_inputs);
+
+bool metal_pack_module_is_drawable(NSString *source);
+
+NSString *metal_pack_fragment_source(NSString *source, NSString *function_name);
+
+MetalPackFragmentConstants metal_pack_fragment_constants(const s_gpu_graphics_state &state);
+
+MTLFunctionConstantValues *metal_pack_constant_values(const MetalPackFragmentConstants &constants);
+
+void metal_pack_mask_missing_outputs(MTLRenderPipelineDescriptor *descriptor, uint32_t color_outputs);
+
+MetalPackStrides metal_pack_selected_strides(const uint32_t (&strides)[XENOS_VERTEX_MAX_STREAMS], uint32_t stream_mask);
+
+MTLSize metal_pack_threadgroup_size(const uint32_t *spirv, size_t word_count);
