@@ -21,7 +21,7 @@
 //   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
 //     every archive module once at background QoS (one at a time, results dropped; marker
 //     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm, metal3-pack-shader-cache-... with a version 2
-//     pack; HALO3_METAL_WARM_CACHE=0 turns it off).
+//     pack, <math>-power-<power> when HALO3_METAL_POWER is not precise; HALO3_METAL_WARM_CACHE=0 turns it off).
 //   - New pipelines are added to binary archives on a background queue so the next run finds their GPU code
 //     without compiling: metal3-xenos-pipelines-v4.bin, and metal3-xenos-pipelines-nocolor-v4.bin for pipelines
 //     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"); with a
@@ -31,6 +31,10 @@
 //   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed (MTLMathModeRelaxed, precise functions),
 //     relaxed-fast-functions (MTLMathModeRelaxed, fast functions) or fast; another value is logged and safe is
 //     used. The mode is in the shader cache marker's name, and the binary archives key their functions by it.
+//   - HALO3_METAL_POWER: how the pixel modules of a version 2 pack raise to a power. precise (default) keeps the
+//     translated powr; exp2 computes exp2(y * log2(x)); fast calls fast::powr. Both are cheaper and can move a
+//     result by its last bits, so they are measurements until the picture is checked (pack_math_image_test.sh).
+//     Another value is logged and precise is used.
 //     HALO3_METAL_SHADER_SALT=<text> prepends a comment to every MSL source (a cold system shader cache without
 //     deleting it: measurements only).
 #import <Metal/Metal.h>
@@ -153,6 +157,7 @@ struct MetalPipelineState {
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     MTLCompileOptions *options;
     const MetalMathMode *math = nullptr;
+    const MetalPowerFunction *power = nullptr;
     // settings (read once)
     uint32_t async = 1;                 // HALO3_METAL_ASYNC_PIPELINES
     uint64_t wait_budget_ns = 2000000;  // HALO3_METAL_PIPELINE_WAIT_MS: per frame
@@ -234,6 +239,15 @@ const MetalMathMode &requested_math_mode(MetalBackend &b)
     return *metal_math_mode(nullptr);
 }
 
+const MetalPowerFunction &requested_power_function(MetalBackend &b)
+{
+    const char *name = getenv("HALO3_METAL_POWER");
+    if (const MetalPowerFunction *power = metal_power_function(name))
+        return *power;
+    metal_log(b, "metal: HALO3_METAL_POWER=%s is not a power function: precise is used", name);
+    return *metal_power_function(nullptr);
+}
+
 MetalPipelineState &pstate(MetalBackend &b)
 {
     if (b.pipeline_state == nullptr) {
@@ -244,6 +258,7 @@ MetalPipelineState &pstate(MetalBackend &b)
         // HALO3_METAL_MATH: safe (default) keeps IEEE results, as the SPIR-V (no fast-math reassociation)
         s->math = &requested_math_mode(b);
         metal_set_math_mode(s->options, *s->math);
+        s->power = &requested_power_function(b);
         const char *async = getenv("HALO3_METAL_ASYNC_PIPELINES");
         s->async = async != nullptr && strcmp(async, "0") == 0 ? 0u : 1u;
         if (const char *wait = getenv("HALO3_METAL_PIPELINE_WAIT_MS"))
@@ -1377,7 +1392,9 @@ NSString *pack_module_source(MetalBackend &b, const MetalShaderModule &m)
         return nil;
     if (m.tess_eval)
         return metal_pack_patch_source(source);
-    return m.type == MTLFunctionTypeFragment ? metal_pack_fragment_source(source, function_name(m.hash)) : source;
+    if (m.type != MTLFunctionTypeFragment)
+        return source;
+    return metal_pack_fragment_source(metal_pack_source_with_power(source, *pstate(b).power), function_name(m.hash));
 }
 
 id<MTLLibrary> new_pack_library(MetalBackend &b, NSString *source, NSError **error)
@@ -1428,6 +1445,13 @@ void warm_module(MetalBackend &b, MetalPipelineState &s, uint64_t hash)
     (void)[library newFunctionWithName:function_name(hash) constantValues:s.alpha_off error:nil];
 }
 
+NSString *compile_variant(const MetalPipelineState &s)
+{
+    if (s.power->call == nullptr)
+        return @(s.math->name);
+    return [NSString stringWithFormat:@"%s-power-%s", s.math->name, s.power->name];
+}
+
 // The system's Metal shader cache is per executable (a launcher-side warm-up does not reach the game: measured), so
 // the game warms its own once: this marker names the executable (LC_UUID) and the OS build (whose updates clear the
 // cache) and the compile settings. nil when unknown.
@@ -1451,9 +1475,9 @@ NSURL *warm_marker_url(MetalPipelineState &s)
     if (uuid == nullptr || sysctlbyname("kern.osversion", build, &size, nullptr, 0) != 0)
         return nil;
     NSString *name = [NSString stringWithFormat:@"metal3-%sshader-cache-"
-                                                 "%02x%02x%02x%02x%02x%02x%02x%02x-%s-%s-%08x.warm",
+                                                 "%02x%02x%02x%02x%02x%02x%02x%02x-%s-%@-%08x.warm",
                       s.draws_pack ? "pack-" : "", uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6],
-                      uuid[7], build, s.math->name,
+                      uuid[7], build, compile_variant(s),
                       (unsigned)s.archive_count ^ (unsigned)(s.salt.hash & 0xffffffffu)];
     return [caches_url() URLByAppendingPathComponent:name];
 }

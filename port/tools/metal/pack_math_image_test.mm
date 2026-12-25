@@ -25,6 +25,7 @@ constexpr uint32_t k_texture_size = 64, k_texture_layers = 6, k_texture_variants
 constexpr uint32_t k_least_buffer_bytes = 256, k_material_parameters_binding = 10;
 constexpr int32_t k_half_infinity = 0x7c00;
 constexpr const char *k_reference_mode = "safe";
+constexpr char k_power_separator = '+';
 
 struct ColorFormat {
     const char *name;
@@ -149,6 +150,12 @@ void add_difference(Difference &difference, const Units &reference, const Units 
                     const std::vector<bool> &excluded);
 uint32_t bucket_of(uint32_t units);
 
+struct ModeName {
+    std::string math, power;
+};
+
+ModeName mode_name(const std::string &mode);
+
 std::vector<ModuleResult> measure_pack(s_shader_pack *pack, const Modes &modes)
 {
     MetalBackend *reference = make_backend(k_reference_mode);
@@ -169,11 +176,22 @@ std::vector<ModuleResult> measure_pack(s_shader_pack *pack, const Modes &modes)
 
 MetalBackend *make_backend(const std::string &mode)
 {
-    setenv("HALO3_METAL_MATH", mode.c_str(), 1);
+    const ModeName name = mode_name(mode);
+    setenv("HALO3_METAL_MATH", name.math.c_str(), 1);
+    setenv("HALO3_METAL_POWER", name.power.c_str(), 1);
     MetalBackend *backend = new MetalBackend{};
     backend->device = g_device;
-    expect(mode == pstate(*backend).math->name, "the backend compiles in " + mode);
+    expect(name.math == pstate(*backend).math->name, "the backend compiles in " + name.math);
+    expect(metal_power_function(name.power.c_str()) == pstate(*backend).power, "the backend's powers follow " + mode);
     return backend;
+}
+
+ModeName mode_name(const std::string &mode)
+{
+    const size_t separator = mode.find(k_power_separator);
+    if (separator == std::string::npos)
+        return {mode, ""};
+    return {mode.substr(0, separator), mode.substr(separator + 1)};
 }
 
 std::vector<ModuleOptions> options_by_module(const s_shader_pack *pack)
@@ -876,7 +894,7 @@ fragment @_out @(@_in in [[stage_in]], constant spvDescriptorSetBuffer1& set [[b
     float4 texel = set.image.sample(set.image_sampler, in.coordinate);
     float3 normal = normalize(in.direction + float3(0.0, 0.0, 2.5));
     float4 scale = abs((*set.values).scale) + 0.5;
-    out.out_var_SV_Target0 = float4(pow(texel.x + 0.01, scale.x), exp(-texel.y * scale.y), normal.z, 1.0);
+    out.out_var_SV_Target0 = float4(powr(texel.x + 0.01, scale.x), exp(-texel.y * scale.y), normal.z, 1.0);
     out.out_var_SV_Target1 = float4(sin(in.coordinate * 6.0) * 0.5 + 0.5, normal.xy * 0.5 + 0.5);
     return out;
 }
@@ -976,6 +994,7 @@ fragment void @(constant uint* spvBufferSizeConstants [[buffer(25)]])
 
 constexpr uint32_t k_tolerated_units[k_format_count] = {4, 1, 4};
 const Modes k_other_modes = {"relaxed", "relaxed-fast-functions", "fast"};
+const Modes k_synthetic_modes = {"relaxed", "relaxed-fast-functions", "fast", "safe+exp2", "safe+fast"};
 
 struct SyntheticResults {
     ModuleResult transcendental, exact, shadow, minified, infinite, undrawable;
@@ -1015,7 +1034,7 @@ void test_non_finite_pixels_are_counted_by_side()
 void expect_repeats(const ModuleResult &result, const std::string &name)
 {
     expect(result.failure.empty(), name + " is measured: " + result.failure);
-    expect(result.modes.size() == k_other_modes.size(), name + " is measured in every mode");
+    expect(result.modes.size() == k_synthetic_modes.size(), name + " is measured in every mode");
     expect(result.reference_repeat_differences == 0, name + ": the reference drawn twice is one picture");
     for (const ModeResult &mode : result.modes) {
         expect(mode.failure.empty(), name + " compiles in " + mode.mode + ": " + mode.failure);
@@ -1076,6 +1095,22 @@ void expect_infinite(const ModuleResult &result)
     }
 }
 
+bool calls_exp2_power(MetalBackend *backend, uint64_t hash)
+{
+    return [pack_module_source(*backend, *pack_module(*backend, hash)) containsString:@"h3_powr("];
+}
+
+void expect_powers_follow_the_mode(uint64_t hash)
+{
+    expect(calls_exp2_power(make_backend("safe+exp2"), hash), "safe+exp2 compiles its powers as exp2");
+    expect(!calls_exp2_power(make_backend("safe"), hash), "safe keeps the translated power");
+    setenv("HALO3_METAL_POWER", "quick", 1);
+    MetalBackend *backend = new MetalBackend{};
+    backend->device = g_device;
+    expect(pstate(*backend).power == metal_power_function(nullptr), "an unknown power function means precise");
+    expect(!calls_exp2_power(backend, hash), "and keeps the translated power");
+}
+
 SyntheticResults measure_synthetic_pack(const std::string &work)
 {
     SyntheticPack synthetic;
@@ -1090,11 +1125,11 @@ SyntheticResults measure_synthetic_pack(const std::string &work)
     s_shader_pack *pack = shader_pack_open_memory(file.data(), file.size());
     if (!expect(pack != nullptr, std::string("the pack opens: ") + shader_pack_last_error()))
         return {};
-    const std::vector<ModuleResult> results = measure_pack(pack, k_other_modes);
+    const std::vector<ModuleResult> results = measure_pack(pack, k_synthetic_modes);
     shader_pack_close(pack);
     if (!expect(results.size() == 6, std::to_string(results.size()) + " pixel modules found, expected 6"))
         return {};
-    print_report(results, k_other_modes);
+    print_report(results, k_synthetic_modes);
     return {results[0], results[1], results[2], results[3], results[4], results[5]};
 }
 
@@ -1105,6 +1140,7 @@ int run_tests(const std::string &work)
     test_non_finite_pixels_are_counted_by_side();
     const SyntheticResults results = measure_synthetic_pack(work);
     expect_transcendental(results.transcendental);
+    expect_powers_follow_the_mode(results.transcendental.hash);
     expect_exact(results.exact);
     expect_shadow(results.shadow);
     expect_minified(results.minified);
@@ -1122,11 +1158,14 @@ int measure_archive(int count, char **names)
         return 1;
     }
     const Modes modes = count > 1 ? Modes(names + 1, names + count) : k_other_modes;
-    for (const std::string &mode : modes)
-        if (metal_math_mode(mode.c_str()) == nullptr) {
-            printf("%s is not a math mode\n", mode.c_str());
+    for (const std::string &mode : modes) {
+        const ModeName name = mode_name(mode);
+        if (metal_math_mode(name.math.c_str()) == nullptr || metal_power_function(name.power.c_str()) == nullptr) {
+            printf("%s is not a math mode, or a math mode, %c and a power function\n", mode.c_str(),
+                   k_power_separator);
             return 1;
         }
+    }
     print_report(measure_pack(pack, modes), modes);
     shader_pack_close(pack);
     return g_failures == 0 ? 0 : 1;

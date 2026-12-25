@@ -20,6 +20,18 @@ constexpr MetalMathMode k_math_modes[] = {
     {"fast", MTLMathModeFast, MTLMathFloatingPointFunctionsFast},
 };
 
+constexpr MetalPowerFunction k_power_functions[] = {
+    {"precise", nullptr, nullptr},
+    {"exp2", "h3_powr(",
+     "template <typename T> static inline __attribute__((always_inline)) T h3_powr(T x, T y)\n"
+     "{\n"
+     "    return exp2(y * log2(x));\n"
+     "}\n"},
+    {"fast", "fast::powr(", nullptr},
+};
+
+NSString *const k_power_call = @"(?<![:\\w])powr\\(";
+NSString *const k_metal_namespace = @"using namespace metal;\n";
 NSString *const k_coordinate = @"gl_FragCoord";
 NSString *const k_coordinate_parameter = @"float4 gl_FragCoord [[position]]";
 
@@ -222,6 +234,33 @@ const MetalMathMode *metal_math_mode(const char *name)
         if (strcmp(name, mode.name) == 0)
             return &mode;
     return nullptr;
+}
+
+const MetalPowerFunction *metal_power_function(const char *name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return &k_power_functions[0];
+    for (const MetalPowerFunction &power : k_power_functions)
+        if (strcmp(name, power.name) == 0)
+            return &power;
+    return nullptr;
+}
+
+NSString *metal_pack_source_with_power(NSString *source, const MetalPowerFunction &power)
+{
+    if (power.call == nullptr)
+        return source;
+    NSString *rewritten = [source stringByReplacingOccurrencesOfString:k_power_call
+                                                            withString:@(power.call)
+                                                               options:NSRegularExpressionSearch
+                                                                 range:NSMakeRange(0, source.length)];
+    if (power.definition == nullptr || [rewritten isEqualToString:source])
+        return rewritten;
+    const NSRange metal_namespace = [rewritten rangeOfString:k_metal_namespace];
+    if (metal_namespace.location == NSNotFound)
+        return source;
+    return [rewritten stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(metal_namespace), 0)
+                                              withString:@(power.definition)];
 }
 
 void metal_set_math_mode(MTLCompileOptions *options, const MetalMathMode &mode)

@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -131,6 +133,28 @@ NSString *patched(NSString *source)
     return result;
 }
 
+NSString *const k_power_fragment = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct sample_out
+{
+    float4 out_var_SV_Target0 [[color(0)]];
+    float4 out_var_SV_Target1 [[color(1)]];
+};
+static float3 my_powr(float3 value)
+{
+    return value + 1.0;
+}
+fragment sample_out sample(float4 gl_FragCoord [[position]])
+{
+    sample_out out = {};
+    float3 base = float3(0.25, 0.5, 0.75) * (gl_FragCoord.x / 4.0);
+    out.out_var_SV_Target0 = float4(powr(base, float3(2.2, 0.45, 8.0)), powr(gl_FragCoord.y / 2.0, 3.0));
+    out.out_var_SV_Target1 = float4(my_powr(base), fast::powr(base.x, 2.0));
+    return out;
+}
+)";
+
 void test_scaled_outputs()
 {
     NSString *source = patched(k_position_fragment);
@@ -251,6 +275,82 @@ void check_pack_sources(NSString *directory)
     printf("%u pack sources read\n", files);
 }
 
+const MetalPowerFunction &power_named(const char *name)
+{
+    static const MetalPowerFunction k_missing = {"missing", nullptr, nullptr};
+    const MetalPowerFunction *power = metal_power_function(name);
+    expect(power != nullptr, std::string(name) + " is a power function");
+    return power != nullptr ? *power : k_missing;
+}
+
+NSUInteger count_of(NSString *source, NSString *pattern)
+{
+    NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nil];
+    return [expression numberOfMatchesInString:source options:0 range:NSMakeRange(0, source.length)];
+}
+
+void test_power_function_names()
+{
+    expect(strcmp(power_named("precise").name, "precise") == 0, "precise is named");
+    expect(metal_power_function(nullptr) == &power_named("precise"), "no name means precise");
+    expect(metal_power_function("") == &power_named("precise"), "an empty name means precise");
+    expect(metal_power_function("exp2") != metal_power_function("fast"), "exp2 and fast differ");
+    expect(metal_power_function("quick") == nullptr, "an unknown name is no power function");
+}
+
+void test_precise_power_keeps_the_source()
+{
+    expect(metal_pack_source_with_power(k_power_fragment, power_named("precise")) == k_power_fragment,
+           "precise returns the source itself");
+    for (const char *name : {"exp2", "fast"})
+        expect([metal_pack_source_with_power(k_plain_fragment, power_named(name)) isEqualToString:k_plain_fragment],
+               std::string(name) + " leaves a source without powr as it is");
+}
+
+void test_power_calls_are_rewritten()
+{
+    NSString *const bare_call = @"(?<![:\\w])powr\\(";
+    expect(count_of(k_power_fragment, bare_call) == 2, "the source calls powr twice");
+    NSString *as_exp2 = metal_pack_source_with_power(k_power_fragment, power_named("exp2"));
+    expect(count_of(as_exp2, bare_call) == 0, "exp2 leaves no call of powr");
+    expect(count_of(as_exp2, @"(?<!T )h3_powr\\(") == 2, "exp2 calls its own function twice");
+    expect(count_of(as_exp2, @"T h3_powr\\(T x, T y\\)") == 1, "exp2 defines its function once");
+    expect(count_of(as_exp2, @"exp2\\(y \\* log2\\(x\\)\\)") == 1, "as exp2 of y times log2 of x");
+    NSString *as_fast = metal_pack_source_with_power(k_power_fragment, power_named("fast"));
+    expect(count_of(as_fast, bare_call) == 0, "fast leaves no call of powr");
+    expect(count_of(as_fast, @"(?<!:)fast::powr\\(") == 3, "fast qualifies both calls and keeps the third");
+    for (NSString *source in @[as_exp2, as_fast]) {
+        expect(count_of(source, @"my_powr\\(") == 2, "a function whose name ends in powr is kept");
+        expect(count_of(source, @"fast::powr\\(base\\.x") == 1, "a qualified call is kept");
+    }
+}
+
+void expect_close(Color actual, Color wanted, float tolerance, const std::string &what)
+{
+    const float difference = std::max({fabsf(actual.r - wanted.r), fabsf(actual.g - wanted.g),
+                                       fabsf(actual.b - wanted.b), fabsf(actual.a - wanted.a)});
+    char text[120];
+    snprintf(text, sizeof(text), " differs by %g, tolerance %g", difference, tolerance);
+    expect(difference <= tolerance, what + text);
+}
+
+void test_rewritten_powers_draw_the_same_values()
+{
+    NSString *precise = patched(k_power_fragment);
+    if (precise == nil)
+        return;
+    const Pixels wanted = render(precise, patched_state(0, 0, 0, 0));
+    expect(wanted.target[0].r > 0.01f && wanted.target[0].a > 0.4f, "the precise powers are drawn");
+    for (const char *name : {"exp2", "fast"}) {
+        NSString *source = patched(metal_pack_source_with_power(k_power_fragment, power_named(name)));
+        if (source == nil)
+            continue;
+        const Pixels pixels = render(source, patched_state(0, 0, 0, 0));
+        expect_close(pixels.target[0], wanted.target[0], 1e-5f, std::string(name) + ": the powers");
+        expect_color(pixels.target[1], wanted.target[1], std::string(name) + ": the values that are no bare powr");
+    }
+}
+
 struct Test {
     const char *name;
     void (*run)();
@@ -263,6 +363,10 @@ constexpr Test k_tests[] = {
     {"identity", test_identity},
     {"only used constants are declared", test_only_used_constants_are_declared},
     {"unexpected shapes are refused", test_unexpected_shapes_are_refused},
+    {"power function names", test_power_function_names},
+    {"precise power keeps the source", test_precise_power_keeps_the_source},
+    {"power calls are rewritten", test_power_calls_are_rewritten},
+    {"rewritten powers draw the same values", test_rewritten_powers_draw_the_same_values},
 };
 
 }

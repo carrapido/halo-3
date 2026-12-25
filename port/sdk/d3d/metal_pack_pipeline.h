@@ -39,6 +39,12 @@ struct MetalMathMode {
     MTLMathFloatingPointFunctions functions;
 };
 
+struct MetalPowerFunction {
+    const char *name;
+    const char *call;
+    const char *definition;
+};
+
 NSRange metal_struct_body(NSString *source, NSString *struct_name);
 
 MetalStageInterface metal_stage_interface(NSString *source, NSString *struct_name);
@@ -70,3 +76,7 @@ const uint32_t *metal_pack_execution_mode(const uint32_t *spirv, size_t word_cou
 const MetalMathMode *metal_math_mode(const char *name);
 
 void metal_set_math_mode(MTLCompileOptions *options, const MetalMathMode &mode);
+
+const MetalPowerFunction *metal_power_function(const char *name);
+
+NSString *metal_pack_source_with_power(NSString *source, const MetalPowerFunction &power);
