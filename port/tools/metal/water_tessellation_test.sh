@@ -17,7 +17,10 @@ main() {
   run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=1 "$work/pack_water_test" ready "$work"
   run_test HALO3_METAL_PIPELINE_WAIT_MS=0 HALO3_METAL_TESSELLATION=1 "$work/pack_water_test" pending "$work"
   run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=0 "$work/pack_water_test" disabled "$work"
+  run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=00 "$work/pack_water_test" disabled "$work"
+  run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=1 "$work/pack_water_test" changed "$work"
   run_test HALO3_METAL_ASYNC_PIPELINES=0 "$work/pack_water_test" unasked "$work"
+  run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION= "$work/pack_water_test" unasked "$work"
   if [ $# -eq 2 ]; then
     run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_MSL_ARCHIVE="$2" "$work/pack_water_test" pack "$1"
   fi

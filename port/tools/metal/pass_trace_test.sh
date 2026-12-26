@@ -13,7 +13,7 @@ flags=(-std=c++17 -O1 -fno-exceptions -fno-rtti -fno-strict-aliasing -fno-thread
 export HALO3_METAL_CACHE_DIR="$work/caches" HALO3_DATA="$work/data"
 export HALO3_METAL_WARM_CACHE=0 HALO3_METAL_KEY_PREWARM=0 MTL_DEBUG_LAYER=1
 failed=0
-for period in 4 0; do
+for period in 4 1 0; do
   HALO3_METAL_PASS_TRACE=$period "$work/pass_trace_test" 2>&1 | tee "$work/period-$period.txt" || failed=1
   if grep -q "aborted due to an error\|failed assertion" "$work/period-$period.txt"; then failed=1; fi
 done

@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
   -o "$work/pack_math_image_test"
 export HALO3_DATA="$work/data" MTL_DEBUG_LAYER=1
 if [ -z "${HALO3_MSL_ARCHIVE:-}" ]; then
-  "$work/pack_math_image_test" test "$work"
+  "$work/pack_math_image_test" test "$work" "$@"
 else
   export HALO3_METAL_MSL_ARCHIVE="$HALO3_MSL_ARCHIVE"
   "$work/pack_math_image_test" measure \

@@ -728,6 +728,9 @@ using Results = std::vector<ModuleResult>;
 void print_report(const Results &results, const Modes &modes);
 void print_reference(const Results &results);
 void print_mode(const Results &results, size_t mode);
+std::string repeat_note(uint64_t hash, const ModeResult &compared);
+std::string mode_summary(const Results &results, size_t mode);
+uint32_t failed_modules(const Results &results, size_t mode);
 void print_non_finite(const Results &results, size_t mode);
 void print_format(const Results &results, size_t mode, uint32_t format);
 void print_module(uint64_t hash, const Difference &difference);
@@ -777,25 +780,48 @@ void print_reference(const Results &results)
 void print_mode(const Results &results, size_t mode)
 {
     const ModuleResult *first = nullptr;
-    uint32_t unstable = 0;
     for (const ModuleResult &result : results) {
         if (!result.failure.empty())
             continue;
         first = &result;
-        const ModeResult &compared = result.modes[mode];
-        unstable += compared.repeat_differences != 0;
-        if (compared.repeat_differences != 0 || !compared.failure.empty())
-            printf("%s: %016llx: %llu pixels differ between two draws %s\n", compared.mode.c_str(),
-                   (unsigned long long)result.hash, (unsigned long long)compared.repeat_differences,
-                   compared.failure.c_str());
+        printf("%s", repeat_note(result.hash, result.modes[mode]).c_str());
     }
     if (first == nullptr)
         return;
     const char *name = first->modes[mode].mode.c_str();
-    printf("\n== %s against %s ==\n%s drawn twice: %u modules differ\n", name, k_reference_mode, name, unstable);
+    printf("\n== %s against %s ==\n%s drawn twice: %s\n", name, k_reference_mode, name,
+           mode_summary(results, mode).c_str());
     print_non_finite(results, mode);
     for (uint32_t f = 0; f < k_format_count; f++)
         print_format(results, mode, f);
+}
+
+std::string repeat_note(uint64_t hash, const ModeResult &compared)
+{
+    if (compared.failure.empty() && compared.repeat_differences == 0)
+        return "";
+    char module[24];
+    snprintf(module, sizeof(module), ": %016llx: ", (unsigned long long)hash);
+    const std::string what = compared.failure.empty()
+                                 ? std::to_string(compared.repeat_differences) + " pixels differ between two draws"
+                                 : "failed: " + compared.failure;
+    return compared.mode + module + what + "\n";
+}
+
+std::string mode_summary(const Results &results, size_t mode)
+{
+    uint32_t unstable = 0;
+    for (const ModuleResult &result : results)
+        unstable += result.failure.empty() && result.modes[mode].repeat_differences != 0;
+    return std::to_string(unstable) + " modules differ, " + std::to_string(failed_modules(results, mode)) + " failed";
+}
+
+uint32_t failed_modules(const Results &results, size_t mode)
+{
+    uint32_t failed = 0;
+    for (const ModuleResult &result : results)
+        failed += result.failure.empty() && !result.modes[mode].failure.empty();
+    return failed;
 }
 
 void print_non_finite(const Results &results, size_t mode)
@@ -1031,10 +1057,34 @@ void test_non_finite_pixels_are_counted_by_side()
     expect(excluded == std::vector<bool>({true, true, true, false}), "a pixel with a non-finite side is excluded");
 }
 
-void expect_repeats(const ModuleResult &result, const std::string &name)
+ModeResult mode_result(const std::string &failure, uint64_t repeat_differences)
+{
+    ModeResult result;
+    result.mode = "fast";
+    result.failure = failure;
+    result.repeat_differences = repeat_differences;
+    return result;
+}
+
+void test_a_failed_mode_is_reported_as_failed()
+{
+    const ModeResult failed = mode_result("no such function", 0), stable = mode_result("", 0);
+    const ModeResult unstable = mode_result("", 7);
+    expect(repeat_note(0xfeed, failed) == "fast: 000000000000feed: failed: no such function\n", "a failed mode says so");
+    expect(repeat_note(0xfeed, stable).empty(), "a mode that draws the same picture twice has no line");
+    expect(repeat_note(0xfeed, unstable) == "fast: 000000000000feed: 7 pixels differ between two draws\n",
+           "a mode that does not says how many pixels differ");
+    Results results(3);
+    results[0].modes = {failed};
+    results[1].modes = {stable};
+    results[2].modes = {unstable};
+    expect(mode_summary(results, 0) == "1 modules differ, 1 failed", "the summary counts failed modules apart");
+}
+
+void expect_repeats(const ModuleResult &result, const Modes &modes, const std::string &name)
 {
     expect(result.failure.empty(), name + " is measured: " + result.failure);
-    expect(result.modes.size() == k_synthetic_modes.size(), name + " is measured in every mode");
+    expect(result.modes.size() == modes.size(), name + " is measured in every mode");
     expect(result.reference_repeat_differences == 0, name + ": the reference drawn twice is one picture");
     for (const ModeResult &mode : result.modes) {
         expect(mode.failure.empty(), name + " compiles in " + mode.mode + ": " + mode.failure);
@@ -1042,9 +1092,9 @@ void expect_repeats(const ModuleResult &result, const std::string &name)
     }
 }
 
-void expect_transcendental(const ModuleResult &result)
+void expect_transcendental(const ModuleResult &result, const Modes &modes)
 {
-    expect_repeats(result, "transcendental");
+    expect_repeats(result, modes, "transcendental");
     bool is_moved = false;
     for (const ModeResult &mode : result.modes)
         for (uint32_t f = 0; f < k_format_count; f++) {
@@ -1060,9 +1110,9 @@ void expect_transcendental(const ModuleResult &result)
     expect(is_moved, "a mode moves the transcendental picture (the comparison sees differences)");
 }
 
-void expect_exact(const ModuleResult &result)
+void expect_exact(const ModuleResult &result, const Modes &modes)
 {
-    expect_repeats(result, "exact");
+    expect_repeats(result, modes, "exact");
     for (const ModeResult &mode : result.modes)
         for (uint32_t f = 0; f < k_format_count; f++) {
             expect(!result.is_flat[f], "the exact picture varies");
@@ -1071,23 +1121,23 @@ void expect_exact(const ModuleResult &result)
         }
 }
 
-void expect_shadow(const ModuleResult &result)
+void expect_shadow(const ModuleResult &result, const Modes &modes)
 {
-    expect_repeats(result, "shadow");
+    expect_repeats(result, modes, "shadow");
     expect(!result.is_flat[0], "the shadow picture varies");
     expect(result.unsaturated_values[0] == 0, "a depth texture is compared, less or equal");
 }
 
-void expect_minified(const ModuleResult &result)
+void expect_minified(const ModuleResult &result, const Modes &modes)
 {
-    expect_repeats(result, "minified");
+    expect_repeats(result, modes, "minified");
     expect(!result.is_flat[0], "the minified picture varies");
     expect(result.unsaturated_values[0] == 0, "no derivative chooses a texture level");
 }
 
-void expect_infinite(const ModuleResult &result)
+void expect_infinite(const ModuleResult &result, const Modes &modes)
 {
-    expect_repeats(result, "infinite");
+    expect_repeats(result, modes, "infinite");
     for (const ModeResult &mode : result.modes) {
         const uint64_t pixels = (uint64_t)k_seeds * k_target_size * k_target_size;
         expect(mode.non_finite.both == pixels, "infinite, " + mode.mode + ": every pixel is non-finite in both modes");
@@ -1112,7 +1162,7 @@ void expect_powers_follow_the_mode(uint64_t hash)
     expect(calls_exp2_power(backend, hash), "and compiles the powers as exp2");
 }
 
-SyntheticResults measure_synthetic_pack(const std::string &work)
+SyntheticResults measure_synthetic_pack(const std::string &work, const Modes &modes)
 {
     SyntheticPack synthetic;
     for (const char *source :
@@ -1126,26 +1176,51 @@ SyntheticResults measure_synthetic_pack(const std::string &work)
     s_shader_pack *pack = shader_pack_open_memory(file.data(), file.size());
     if (!expect(pack != nullptr, std::string("the pack opens: ") + shader_pack_last_error()))
         return {};
-    const std::vector<ModuleResult> results = measure_pack(pack, k_synthetic_modes);
+    const std::vector<ModuleResult> results = measure_pack(pack, modes);
     shader_pack_close(pack);
     if (!expect(results.size() == 6, std::to_string(results.size()) + " pixel modules found, expected 6"))
         return {};
-    print_report(results, k_synthetic_modes);
+    print_report(results, modes);
     return {results[0], results[1], results[2], results[3], results[4], results[5]};
 }
 
-int run_tests(const std::string &work)
+Modes with_synthetic_modes(const Modes &asked)
 {
+    Modes modes = k_synthetic_modes;
+    for (const std::string &mode : asked)
+        if (std::find(modes.begin(), modes.end(), mode) == modes.end())
+            modes.push_back(mode);
+    return modes;
+}
+
+bool are_known(const Modes &modes)
+{
+    for (const std::string &mode : modes) {
+        const ModeName name = mode_name(mode);
+        if (metal_math_mode(name.math.c_str()) != nullptr && metal_power_function(name.power.c_str()) != nullptr)
+            continue;
+        printf("%s is not a math mode, or a math mode, %c and a power function\n", mode.c_str(), k_power_separator);
+        return false;
+    }
+    return true;
+}
+
+int run_tests(const std::string &work, const Modes &asked)
+{
+    if (!are_known(asked))
+        return 1;
+    const Modes modes = with_synthetic_modes(asked);
     test_half_units_are_ordered();
     test_differences_are_counted();
     test_non_finite_pixels_are_counted_by_side();
-    const SyntheticResults results = measure_synthetic_pack(work);
-    expect_transcendental(results.transcendental);
+    test_a_failed_mode_is_reported_as_failed();
+    const SyntheticResults results = measure_synthetic_pack(work, modes);
+    expect_transcendental(results.transcendental, modes);
     expect_powers_follow_the_mode(results.transcendental.hash);
-    expect_exact(results.exact);
-    expect_shadow(results.shadow);
-    expect_minified(results.minified);
-    expect_infinite(results.infinite);
+    expect_exact(results.exact, modes);
+    expect_shadow(results.shadow, modes);
+    expect_minified(results.minified, modes);
+    expect_infinite(results.infinite, modes);
     expect(!results.undrawable.failure.empty(), "a module the game cannot draw is reported, not measured");
     printf("%u checks, %u failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
@@ -1159,15 +1234,14 @@ int measure_archive(int count, char **names)
         return 1;
     }
     const Modes modes = count > 1 ? Modes(names + 1, names + count) : k_other_modes;
-    for (const std::string &mode : modes) {
-        const ModeName name = mode_name(mode);
-        if (metal_math_mode(name.math.c_str()) == nullptr || metal_power_function(name.power.c_str()) == nullptr) {
-            printf("%s is not a math mode, or a math mode, %c and a power function\n", mode.c_str(),
-                   k_power_separator);
-            return 1;
-        }
+    if (!are_known(modes))
+        return 1;
+    const Results results = measure_pack(pack, modes);
+    print_report(results, modes);
+    for (size_t mode = 0; mode < modes.size(); mode++) {
+        const uint32_t failed = failed_modules(results, mode);
+        expect(failed == 0, modes[mode] + " fails for " + std::to_string(failed) + " modules");
     }
-    print_report(measure_pack(pack, modes), modes);
     shader_pack_close(pack);
     return g_failures == 0 ? 0 : 1;
 }
@@ -1179,11 +1253,11 @@ int main(int argc, char **argv)
     @autoreleasepool {
         g_device = MTLCreateSystemDefaultDevice();
         g_queue = [g_device newCommandQueue];
-        if (argc == 3 && strcmp(argv[1], "test") == 0)
-            return run_tests(argv[2]);
+        if (argc >= 3 && strcmp(argv[1], "test") == 0)
+            return run_tests(argv[2], Modes(argv + 3, argv + argc));
         if (argc >= 3 && strcmp(argv[1], "measure") == 0)
             return measure_archive(argc - 2, argv + 2);
-        printf("usage: pack_math_image_test test <work directory> | measure <version 2 pack> [mode...]\n");
+        printf("usage: pack_math_image_test test <work directory> [mode...] | measure <version 2 pack> [mode...]\n");
         return 2;
     }
 }

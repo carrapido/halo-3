@@ -62,6 +62,16 @@ s_target_entry g_target_entries[k_picture_targets];
 s_gpu_backend_ops g_watched_ops;
 void (*g_backend_draw)(s_gpu_backend *, uint32_t, uint32_t, uint32_t, uint32_t);
 uint32_t g_patches_drawn;
+void (*g_backend_bind_stream)(s_gpu_backend *, uint32_t, const s_gpu_buffer *, uint32_t, uint32_t);
+
+struct BoundPatches {
+    const s_gpu_buffer *buffer;
+    uint32_t offset, stride;
+};
+
+BoundPatches g_bound_patches;
+bool g_moves_patches;
+uint32_t g_bytes_past_the_end;
 std::vector<std::string> g_log;
 std::map<std::string, ShaderObjects> g_shader_objects;
 std::mt19937 g_random(20261225);
@@ -239,9 +249,11 @@ void test_edge_factors();
 void test_displaced_surface();
 void test_shared_edges();
 void test_draws_share_a_pass();
+void test_factors_outside_their_stream_are_not_drawn();
 void test_refused_patches_are_drawn_by_the_cpu();
 void test_pending_patches_are_drawn_by_the_cpu();
 void test_tessellation_can_be_turned_off();
+void test_the_switch_is_read_once();
 void test_the_cpu_tessellates_unless_asked();
 int run_with_pack(const std::string &path);
 
@@ -257,11 +269,14 @@ int run(const std::string &mode, const std::string &work)
         test_displaced_surface();
         test_shared_edges();
         test_draws_share_a_pass();
+        test_factors_outside_their_stream_are_not_drawn();
         test_refused_patches_are_drawn_by_the_cpu();
     } else if (mode == "pending") {
         test_pending_patches_are_drawn_by_the_cpu();
     } else if (mode == "disabled") {
         test_tessellation_can_be_turned_off();
+    } else if (mode == "changed") {
+        test_the_switch_is_read_once();
     } else if (mode == "unasked") {
         test_the_cpu_tessellates_unless_asked();
     } else {
@@ -399,9 +414,27 @@ void register_shaders()
     }
 }
 
+void note_stream(s_gpu_backend *gpu, uint32_t stream, const s_gpu_buffer *buffer, uint32_t offset, uint32_t stride)
+{
+    if (stream == 0)
+        g_bound_patches = {buffer, offset, stride};
+    g_backend_bind_stream(gpu, stream, buffer, offset, stride);
+}
+
+void move_patches_to_the_end(s_gpu_backend *gpu, uint32_t patches)
+{
+    const uint32_t bytes = patches * g_bound_patches.stride;
+    const uint32_t offset = k_ring_bytes - bytes + g_bytes_past_the_end;
+    uint8_t *mapped = (uint8_t *)gpu_buffer_mapped(gpu, const_cast<s_gpu_buffer *>(g_bound_patches.buffer));
+    memmove(mapped + offset, mapped + g_bound_patches.offset, bytes - g_bytes_past_the_end);
+    g_backend_bind_stream(gpu, 0, g_bound_patches.buffer, offset, g_bound_patches.stride);
+}
+
 void count_draw(s_gpu_backend *gpu, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance)
 {
     g_patches_drawn += vertices;
+    if (g_moves_patches)
+        move_patches_to_the_end(gpu, vertices);
     g_backend_draw(gpu, vertices, instances, first, first_instance);
 }
 
@@ -410,6 +443,8 @@ void watch_draws()
     g_watched_ops = *g_gpu->ops;
     g_backend_draw = g_watched_ops.cmd_draw;
     g_watched_ops.cmd_draw = count_draw;
+    g_backend_bind_stream = g_watched_ops.cmd_bind_vertex_buffer;
+    g_watched_ops.cmd_bind_vertex_buffer = note_stream;
     g_gpu->ops = &g_watched_ops;
 }
 
@@ -743,6 +778,30 @@ uint32_t logged(const std::string &text)
     return lines;
 }
 
+Picture picture_with_patches_at_the_end(const Water &water, uint32_t bytes_past_the_end)
+{
+    g_moves_patches = true;
+    g_bytes_past_the_end = bytes_past_the_end;
+    const Picture picture = gpu_picture_of(water, {}, "patches moved to the end of their stream");
+    g_moves_patches = false;
+    return picture;
+}
+
+void test_factors_outside_their_stream_are_not_drawn()
+{
+    const std::string skipped = "a tessellated draw without its pipeline, factors or rendering (skipped)";
+    const Water water = {large_patch(3, 5, 7), large_patch(7, 3, 5)};
+    const Picture cpu = picture_of(water, {}, Tessellator::cpu);
+    expect_same_picture(picture_with_patches_at_the_end(water, 0), cpu, k_affine_tolerance, 8,
+                        "factors that end with their stream");
+    g_checks.expect(logged(skipped) == 0, "factors that end with their stream are not refused");
+    const uint32_t covered = picture_with_patches_at_the_end(water, (uint32_t)sizeof(float)).covered();
+    g_checks.expect(covered == 0, "factors that end a word past their stream: nothing is drawn, " +
+                                      std::to_string(covered) + " pixels are");
+    g_checks.expect(logged(skipped) == 1, "and the log says the draw is skipped");
+    expect_same_picture(gpu_picture_of(water, {}, "the next draw"), cpu, k_affine_tolerance, 8, "the next draw");
+}
+
 void test_refused_patches_are_drawn_by_the_cpu()
 {
     for (const Template &refused : water_templates()) {
@@ -793,6 +852,29 @@ void test_tessellation_can_be_turned_off()
     const Picture picture = picture_of(water, {}, Tessellator::gpu);
     g_checks.expect(gpu_caps(g_gpu)->tessellation == 0, "HALO3_METAL_TESSELLATION=0 turns the tessellator off");
     g_checks.expect(g_patches_drawn == 0 && picture.covered() != 0, "the CPU draws the water");
+}
+
+uint32_t tessellation_of_another_backend()
+{
+    s_gpu_backend_create_info info = {};
+    info.device_index = -1;
+    info.log = keep_log;
+    info.shader_abi = SHADER_PACK_VERSION;
+    s_gpu_backend *another = nullptr;
+    if (!g_checks.expect(metal_gpu_backend_create(&info, &another) == k_gpu_ok, "another backend is made"))
+        return 0;
+    const uint32_t tessellation = gpu_caps(another)->tessellation;
+    gpu_backend_destroy(another);
+    return tessellation;
+}
+
+void test_the_switch_is_read_once()
+{
+    const Water water = {large_patch(3, 5, 7)};
+    gpu_picture_of(water, {}, "asked for at the start");
+    setenv("HALO3_METAL_TESSELLATION", "0", 1);
+    gpu_picture_of(water, {}, "switched off later in the process");
+    g_checks.expect(tessellation_of_another_backend() != 0, "a backend made after the change keeps the first reading");
 }
 
 void test_the_cpu_tessellates_unless_asked()

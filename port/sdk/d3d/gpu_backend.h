@@ -839,6 +839,8 @@ uint32_t gpu_renderer_requested(void);
 /* Whether a renderer that cannot start may fall back to the other: HALO3_RENDERER_FALLBACK=0 says no (the renderer
  * then stays off with the reason logged, as when no backend can start); anything else, or unset, yes. */
 int gpu_renderer_fallback_allowed(void);
+int gpu_environment_switch(const char *name, int otherwise);
+int gpu_metal_tessellation_switch(int otherwise);
 /* The backends to try for a request, best first, in out_kinds (e_gpu_backend_kind; at most 2; Metal is the only one).
  * Returns the count. */
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds);

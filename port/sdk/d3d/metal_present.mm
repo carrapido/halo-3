@@ -355,6 +355,8 @@ const char *const k_kernel_names[k_kernel_count] = {
 };
 
 NSString *const k_color_load_names[] = { @"h3_load_copy", @"h3_load_pwl_decode", @"h3_load_pwl_encode" };
+static_assert(sizeof(k_color_load_names) / sizeof(k_color_load_names[0]) == k_gpu_color_load_pwl_encode + 1,
+              "k_color_load_names has a name per e_gpu_color_load");
 
 // Threads per threadgroup (Apple GPUs: SIMD width 32): 8x8 tiles, 16x8 for the per-texel-cheap passes.
 MTLSize kernel_group(uint32_t kernel)

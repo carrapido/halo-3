@@ -1458,6 +1458,7 @@ void op_cmd_copy_buffer(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t sourc
         return;
     [blit copyFromBuffer:metal_buffer(source)->buffer sourceOffset:source_offset
                 toBuffer:metal_buffer(destination)->buffer destinationOffset:destination_offset size:size];
+    metal_buffer(destination)->content_serial = next_content_serial();
     blit_done(c, blit);
 }
 
@@ -1504,6 +1505,7 @@ void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image_handle, 
                sourceSize:MTLSizeMake(width, height, 1) toBuffer:metal_buffer(buffer)->buffer
         destinationOffset:offset destinationBytesPerRow:row destinationBytesPerImage:row * rows
                   options:depth ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
+    metal_buffer(buffer)->content_serial = next_content_serial();
     blit_done(c, blit);
 }
 
@@ -1961,12 +1963,22 @@ TessSource xenos_tess_source(const MetalCommandState &c, uint32_t patches, uint3
     return source;
 }
 
+bool holds_factors(const PackStream &stream, uint32_t factors_offset, uint32_t patches)
+{
+    constexpr NSUInteger k_factors_bytes = 3 * sizeof(float);
+    if (stream.buffer == nil || patches == 0)
+        return false;
+    const NSUInteger last_patch = stream.offset + (NSUInteger)(patches - 1u) * stream.stride;
+    return last_patch + factors_offset + k_factors_bytes <= stream.buffer.length;
+}
+
 TessSource pack_tess_source(MetalBackend &b, const MetalCommandState &c, const MetalPipeline &p, uint32_t patches)
 {
     constexpr float k_unclamped_levels[4] = {0.0f, 64.0f, 0.0f, 0.0f};
     const PackStream &stream = c.pack_streams[p.pack.factors.stream];
     MetalUploadAllocation levels = {};
-    if (stream.buffer == nil || !metal_upload_alloc(b, sizeof(k_unclamped_levels), sizeof(k_unclamped_levels), &levels))
+    if (!holds_factors(stream, p.pack.factors.offset, patches) ||
+        !metal_upload_alloc(b, sizeof(k_unclamped_levels), sizeof(k_unclamped_levels), &levels))
         return {};
     memcpy(levels.cpu, k_unclamped_levels, sizeof(k_unclamped_levels));
     TessSource source;

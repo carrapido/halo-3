@@ -15240,13 +15240,12 @@ struct s_xe_readback_range {
 
 bool xe_environment_switch(const char *name, bool otherwise)
 {
-    const char *setting = getenv(name);
-    return setting != 0 && setting[0] != '\0' ? setting[0] != '0' : otherwise;
+    return gpu_environment_switch(name, otherwise) != 0;
 }
 
 bool xe_water_tessellator_is_preferred()
 {
-    return g_gpu->caps.kind != k_gpu_backend_metal || xe_environment_switch("HALO3_METAL_TESSELLATION", false);
+    return g_gpu->caps.kind != k_gpu_backend_metal || gpu_metal_tessellation_switch(0) != 0;
 }
 
 bool xe_readback_prefetch_enabled()

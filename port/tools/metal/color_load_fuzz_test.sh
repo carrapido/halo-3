@@ -17,12 +17,20 @@ outcome_of() {
   HALO3_METAL_COLOR_LOAD=$color_load "$work/color_load_fuzz_test" $first_seed $last_seed "$is_version_3" "$scale"
 }
 
+in_pass_loads() {
+  sed -n 's/^in-pass loads \([0-9]*\),.*/\1/p' "$1"
+}
+
 for variant in "0 1" "1 1" "0 2"; do
   read -r is_version_3 scale <<<"$variant"
   outcome_of 0 "$is_version_3" "$scale" >"$work/before"
-  outcome_of 1 "$is_version_3" "$scale" >"$work/inside"
-  if diff "$work/before" "$work/inside"; then
-    echo "ok   version 3 pack $is_version_3, scale $scale: $(wc -l <"$work/before") results are the same on both routes"
+  outcome_of 1 "$is_version_3" "$scale" 2>&1 >"$work/inside" | tee "$work/inside-log" >&2
+  loads=$(in_pass_loads "$work/inside-log")
+  if [ "${loads:-0}" -eq 0 ]; then
+    echo "FAIL version 3 pack $is_version_3, scale $scale: no load happened inside a pass"
+    failures=$((failures + 1))
+  elif diff "$work/before" "$work/inside"; then
+    echo "ok   version 3 pack $is_version_3, scale $scale: $(wc -l <"$work/before") results are the same on both routes, $loads loads inside a pass"
   else
     echo "FAIL version 3 pack $is_version_3, scale $scale"
     failures=$((failures + 1))

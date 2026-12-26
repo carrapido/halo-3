@@ -788,6 +788,32 @@ void test_exports_of_a_skipped_dispatch_are_not_kept()
     expect(kept == nil, "the export of a dispatch that did not happen is released with its frame");
 }
 
+void test_a_copy_into_a_buffer_renews_its_serial()
+{
+    begin_frame();
+    s_gpu_image *image = color_target();
+    s_gpu_buffer *source = uploaded_buffer(pattern(170)), *destination = uploaded_buffer(pattern(180));
+    const uint64_t source_serial = metal_buffer(source)->content_serial;
+    const uint64_t uploaded_serial = metal_buffer(destination)->content_serial;
+    gpu_buffer_upload(g_gpu, destination, 0, pattern(190).data(), k_ripple_buffer_bytes);
+    const uint64_t second_upload_serial = metal_buffer(destination)->content_serial;
+    expect(second_upload_serial > uploaded_serial, "an upload into a buffer renews its content serial");
+    gpu_cmd_copy_buffer(g_gpu, source, 0, destination, 0, 0);
+    expect(metal_buffer(destination)->content_serial == second_upload_serial, "a copy of no bytes keeps it");
+    gpu_cmd_copy_buffer(g_gpu, source, 0, destination, 0, k_ripple_buffer_bytes);
+    const uint64_t copied_serial = metal_buffer(destination)->content_serial;
+    expect(copied_serial > second_upload_serial, "a copy from a buffer renews the destination's content serial");
+    expect(metal_buffer(source)->content_serial == source_serial, "and keeps the source's");
+    gpu_cmd_copy_image_to_buffer(g_gpu, image, 0, 0, 0, 0, 16, 16, destination, 0);
+    expect(metal_buffer(destination)->content_serial > copied_serial,
+           "a copy from an image renews the destination's content serial");
+    end_frame_and_wait();
+    end_frames_until_destroyed_buffers_are_released();
+    gpu_buffer_destroy(g_gpu, source);
+    gpu_buffer_destroy(g_gpu, destination);
+    gpu_image_destroy(g_gpu, image);
+}
+
 void keep_backend_log(void *, const char *text) { keep_log_line(text); }
 
 bool start_device()
@@ -847,6 +873,7 @@ int main()
             test_export_by_address_copied_in_a_later_frame();
             test_fast_export_after_a_slow_one_of_the_frame_before();
             test_exports_of_a_skipped_dispatch_are_not_kept();
+            test_a_copy_into_a_buffer_renews_its_serial();
             expect(no_frame_failed(), "no frame failed or timed out on the GPU");
             gpu_wait_idle(g_gpu);
         }

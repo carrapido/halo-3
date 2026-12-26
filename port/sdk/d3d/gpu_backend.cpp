@@ -40,6 +40,23 @@ bool equals_ignoring_case(const char *text, const char *word)
     return *text == '\0' && *word == '\0';
 }
 
+enum class e_switch_setting { unset, off, on };
+
+e_switch_setting switch_setting(const char *name)
+{
+    const char *text = getenv(name);
+    if (text == 0 || text[0] == '\0')
+        return e_switch_setting::unset;
+    return text[0] == '0' ? e_switch_setting::off : e_switch_setting::on;
+}
+
+int is_switched_on(e_switch_setting setting, int otherwise)
+{
+    if (setting == e_switch_setting::unset)
+        return otherwise;
+    return setting == e_switch_setting::on ? 1 : 0;
+}
+
 // ---- formats ----
 
 struct s_format_info {
@@ -112,6 +129,17 @@ int gpu_renderer_fallback_allowed(void)
 {
     const char *text = getenv("HALO3_RENDERER_FALLBACK");
     return !(text != 0 && text[0] == '0' && text[1] == '\0');
+}
+
+int gpu_environment_switch(const char *name, int otherwise)
+{
+    return is_switched_on(switch_setting(name), otherwise);
+}
+
+int gpu_metal_tessellation_switch(int otherwise)
+{
+    static const e_switch_setting setting = switch_setting("HALO3_METAL_TESSELLATION");
+    return is_switched_on(setting, otherwise);
 }
 
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)

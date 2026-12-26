@@ -50,14 +50,16 @@ id<MTLCounterSet> timestamp_counters(id<MTLDevice> device)
 uint32_t metal_pass_trace_period(const MetalBackend &b)
 {
     const char *setting = getenv("HALO3_METAL_PASS_TRACE");
-    const long period = setting != nullptr ? strtol(setting, nullptr, 10) : 0;
-    if (period <= 0)
+    const long asked = setting != nullptr ? strtol(setting, nullptr, 10) : 0;
+    if (asked <= 0)
         return 0;
     if (![b.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] || timestamp_counters(b.device) == nil) {
         metal_log(b, "metal: HALO3_METAL_PASS_TRACE: %s takes no timestamps at stage boundaries", b.device.name.UTF8String);
         return 0;
     }
-    return period == 1 ? k_default_period : (uint32_t)period;
+    const uint32_t period = asked == 1 ? k_default_period : (uint32_t)asked;
+    metal_log(b, "metal: HALO3_METAL_PASS_TRACE: one frame in %u is traced", period);
+    return period;
 }
 
 MetalPassTrace *metal_pass_trace_begin(const MetalBackend &b, uint64_t serial, id<MTLCommandBuffer> previous_frame)
@@ -272,6 +274,8 @@ double ms_per_gpu_tick(const MetalBackend &b, const MetalPassTrace &trace)
 {
     MTLTimestamp cpu_end = 0, gpu_end = 0;
     [b.device sampleTimestamps:&cpu_end gpuTimestamp:&gpu_end];
+    if (gpu_end <= trace.gpu_start)
+        return 0.0;
     return (double)(cpu_end - trace.cpu_start) / (double)(gpu_end - trace.gpu_start) * 1e-6;
 }
 
@@ -294,6 +298,8 @@ std::vector<PassTime> pass_times(const MetalBackend &b, const MetalPassTrace &tr
         return times;
     const MTLCounterResultTimestamp *samples = (const MTLCounterResultTimestamp *)resolved.bytes;
     const double ms_per_tick = ms_per_gpu_tick(b, trace);
+    if (ms_per_tick == 0.0)
+        return times;
     for (size_t i = 0; i < times.size(); i++)
         for (uint32_t s = 0; s < k_stages_max && trace.spans[i].kind->stages[s] != nullptr; s++)
             times[i].stages[s] = stage_time(samples + trace.spans[i].first_sample + s * k_samples_per_stage,

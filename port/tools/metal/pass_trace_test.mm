@@ -40,6 +40,7 @@ constexpr uint32_t k_width = 1600, k_height = 1000;
 constexpr uint32_t k_large_triangles = 10, k_large_draws = 2;
 constexpr uint32_t k_vertex_heavy_vertices = 30000;
 constexpr uint32_t k_prefix_bytes = 256;
+constexpr uint32_t k_default_period = 120;
 
 const char k_shaders[] = R"(
 #include <metal_stdlib>
@@ -68,6 +69,10 @@ s_gpu_backend *g_gpu;
 std::mutex g_log_lock;
 std::vector<std::string> g_log;
 std::atomic<uint32_t> g_counter_buffers{0};
+
+enum class GpuClock { real, stopped, backwards };
+std::atomic<GpuClock> g_gpu_clock{GpuClock::real};
+std::atomic<MTLTimestamp> g_faked_gpu_time{1000000000};
 
 bool expect(bool holds, const std::string &what)
 {
@@ -111,6 +116,19 @@ void count_counter_buffers(id<MTLDevice> device)
             g_counter_buffers++;
             return make(self, selector, descriptor, error);
         }));
+}
+
+void replace_gpu_clock(id<MTLDevice> device)
+{
+    using Sample = void (*)(id, SEL, MTLTimestamp *, MTLTimestamp *);
+    const SEL selector = @selector(sampleTimestamps:gpuTimestamp:);
+    Method method = class_getInstanceMethod(object_getClass(device), selector);
+    const Sample sample = (Sample)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id self, MTLTimestamp *cpu, MTLTimestamp *gpu) {
+        sample(self, selector, cpu, gpu);
+        if (g_gpu_clock != GpuClock::real)
+            *gpu = g_faked_gpu_time.fetch_sub(g_gpu_clock == GpuClock::backwards ? 1000 : 0);
+    }));
 }
 
 struct Scene {
@@ -362,6 +380,27 @@ void expect_total_consistent(const TracedFrame &frame, const std::string &name)
     expect(total.total_ms >= total.gpu_ms * 0.8f, name + "'s passes explain at least 80 % of the frame");
 }
 
+void test_the_period_is_logged(uint32_t period)
+{
+    std::lock_guard<std::mutex> guard(g_log_lock);
+    std::vector<std::string> lines;
+    for (const std::string &line : g_log)
+        if (line.find("HALO3_METAL_PASS_TRACE") != std::string::npos)
+            lines.push_back(line);
+    if (period == 0) {
+        expect(lines.empty(), "switched off: nothing is said about a period");
+        return;
+    }
+    const std::string said = "metal: HALO3_METAL_PASS_TRACE: one frame in " + std::to_string(period) + " is traced";
+    expect(lines.size() == 1 && lines[0].find(said) == 0, "the log says once: " + said);
+}
+
+void test_the_default_period_traces_one_frame(const Scene &scene)
+{
+    const std::vector<TracedFrame> frames = trace_of_frames(scene, k_default_period, clearing_pass_without_draws);
+    expect(frames.size() == 1, "HALO3_METAL_PASS_TRACE=1 traces one frame in " + std::to_string(k_default_period));
+}
+
 void test_one_frame_a_period_lists_its_passes(const Scene &scene, uint32_t period)
 {
     const uint32_t buffers_before = g_counter_buffers;
@@ -441,6 +480,33 @@ void test_switched_off_leaves_nothing(const Scene &scene)
     expect(g_counter_buffers == 0, "switched off: no counter buffer is made");
 }
 
+bool has_no_times(const TracedFrame &frame)
+{
+    return std::all_of(frame.lines.begin(), frame.lines.end(), [](const PassLine &line) {
+        const bool is_render = line.kind == "render_pass" || line.kind == "copy_draw";
+        const bool is_compute = line.kind == "compute";
+        return line.ms == 0.0f && says(line, is_render    ? std::vector<std::string>{"vertex=?", "fragment=?"}
+                                             : is_compute ? std::vector<std::string>{"compute=?"}
+                                                          : std::vector<std::string>{"blit=?"});
+    });
+}
+
+void test_no_times_without_a_running_gpu_clock(const Scene &scene, uint32_t period, GpuClock clock,
+                                               const std::string &name)
+{
+    g_gpu_clock = clock;
+    const std::vector<TracedFrame> frames = trace_of_frames(scene, period, record_every_kind_of_pass);
+    g_gpu_clock = GpuClock::real;
+    if (!expect(frames.size() == 1 && kinds_of(frames[0]) == k_every_kind_in_order, name + ": the passes are listed"))
+        return;
+    const TracedFrame &frame = frames[0];
+    expect(frame.unsampled == frame.passes, name + ": every pass is counted as unsampled");
+    expect(has_no_times(frame), name + ": no stage has a time and no pass a share");
+    expect(frame.totals.size() == 1 && frame.totals[0].total_ms == 0.0f && frame.totals[0].overlap_ms == 0.0f &&
+               frame.totals[0].gpu_ms > 0.0f,
+           name + ": the total is zero and the frame's own time is kept");
+}
+
 void record_split(const Scene &scene)
 {
     large_triangles_pass(scene);
@@ -495,13 +561,18 @@ bool start_backend()
 
 void test_all(uint32_t period)
 {
+    test_the_period_is_logged(period == 1 ? k_default_period : period);
     const Scene scene = make_scene();
     if (period == 0) {
         test_switched_off_leaves_nothing(scene);
+    } else if (period == 1) {
+        test_the_default_period_traces_one_frame(scene);
     } else {
         test_one_frame_a_period_lists_its_passes(scene, period);
         test_split_frame_is_traced_whole(scene, period);
         test_helper_kernels_and_the_present_are_named(scene, period);
+        test_no_times_without_a_running_gpu_clock(scene, period, GpuClock::stopped, "a stopped GPU clock");
+        test_no_times_without_a_running_gpu_clock(scene, period, GpuClock::backwards, "a GPU clock that went back");
     }
     test_split_frame_counts_no_moment_twice(scene);
     gpu_wait_idle(g_gpu);
@@ -517,6 +588,7 @@ int main()
     printf("period %u\n", period);
     @autoreleasepool {
         count_counter_buffers(MTLCreateSystemDefaultDevice());
+        replace_gpu_clock(MTLCreateSystemDefaultDevice());
         if (start_backend())
             test_all(period);
     }

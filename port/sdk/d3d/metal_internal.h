@@ -218,6 +218,8 @@ struct MetalBuffer {
     uint64_t content_serial;
 };
 
+uint64_t next_content_serial();
+
 // One entry of the gpu_view table.
 struct MetalViewEntry {
     id<MTLTexture> texture;     // what a shader binds: the image's texture or a texture view of it

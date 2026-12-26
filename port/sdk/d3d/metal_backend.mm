@@ -1279,8 +1279,7 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     // measurements) skips a version 3 pack's water. A version 2 pack's water is tessellated on the CPU unless the
     // switch is set to a value that does not start with 0 (gpu_device.cpp xe_water_tessellator_is_preferred):
     // every patch draw reopens the render pass
-    const char *tessellation = getenv("HALO3_METAL_TESSELLATION");
-    caps.tessellation = tessellation != nullptr && strcmp(tessellation, "0") == 0 ? 0u : 1u;
+    caps.tessellation = gpu_metal_tessellation_switch(1) != 0 ? 1u : 0u;
     caps.full_draw_index = 1;               // 32-bit indices are not clamped
     caps.sampler_mirror_clamp_to_edge = 1;  // MTLSamplerAddressModeMirrorClampToEdge (macOS)
     caps.pipeline_library = 0;              // no graphics pipeline libraries: whole pipelines only

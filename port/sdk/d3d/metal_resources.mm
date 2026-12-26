@@ -423,6 +423,12 @@ id<MTLSamplerState> metal_sampler_state(const MetalBackend &b, gpu_sampler sampl
     return e != nullptr ? e->sampler : nil;
 }
 
+uint64_t next_content_serial()
+{
+    static std::atomic<uint64_t> s_serial{0};
+    return s_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 namespace {
 
 gpu_view view_handle(uint64_t handle) { return (gpu_view)(uintptr_t)handle; }
@@ -436,12 +442,6 @@ gpu_view add_view(MetalBackend &b, id<MTLTexture> texture, MetalImage *image)
 }
 
 // ---- buffers ----
-
-uint64_t next_content_serial()
-{
-    static std::atomic<uint64_t> s_serial{0};
-    return s_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-}
 
 s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage, uint32_t memory_usage)
 {
