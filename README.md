@@ -30,7 +30,7 @@ Shader packs: the game draws with the Xenos pack that first-run setup builds (`s
 shaders_pack = shaders/halo3_shaders_performance.pack
 ```
 
-The first run with the Performance pack compiles each pipeline in the background when a draw first needs it, so some objects appear late until then; the game lists every pipeline it makes in `~/Library/Caches/Halo3/metal3-pack-pipeline-keys.bin` and rebuilds them at the next start, before the match needs them. A pack may come with a seed list, a copy of such a file named after the pack with `.pipeline-keys` added (`shaders/halo3_shaders_performance.pack.pipeline-keys`): the game adds the pipelines its own list lacks to that list and builds them the same way, so a first run finds them made too.
+The first run with the Performance pack compiles each pipeline in the background when a draw first needs it, so some objects appear late until then; the game lists every pipeline it makes in `~/Library/Caches/Halo3/metal3-pack-pipeline-keys.bin` and rebuilds them at the next start, before the match needs them. A pack may come with a seed list, a copy of such a file named after the pack with `.pipeline-keys` added (`shaders/halo3_shaders_performance.pack.pipeline-keys`): the game builds the pipelines its own list lacks the same way and adds them to that list, so a first run finds them made too.
 
 Common CLI flags (pass `--help` for all options):
 

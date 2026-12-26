@@ -102,8 +102,22 @@ run_with_seed misseeded "$(patched_list other-version "$version_offset" '\x7f')"
   fail "a seed list of another layout adds pipelines: $(prewarmed_count misseeded) prewarmed, $(prewarmed_count first) without it"
 grep -q "seed list .* is ignored" "$work/misseeded.txt" || fail "a seed list of another layout is reported"
 
-topology_class_offset=$((header_bytes + 32))
-color_format_offset=$((header_bytes + $(record_bytes) + 36))
-run_with_seed damaged "$(patched_list damaged "$topology_class_offset" '\x0b' "$color_format_offset" '\x03')"
-[ "$(prewarmed_count damaged)" -eq $(($(prewarmed_count second) - 2)) ] ||
-  fail "a seed list with two damaged keys prewarms $(prewarmed_count damaged), not the other $(($(prewarmed_count second) - 2))"
+record_offset() {
+  echo $((header_bytes + $1 * $(record_bytes) + $2))
+}
+
+topology_class=32
+color_format=36
+blend_enable=52
+unknown_class='\x0b' unknown_format='\x03' integer_format='\x49' off='\x00' on='\x01'
+run_with_seed damaged "$(patched_list damaged \
+  "$(record_offset 0 $topology_class)" "$unknown_class" \
+  "$(record_offset 1 $color_format)" "$unknown_format" \
+  "$(record_offset 2 $color_format)" "$integer_format" "$(record_offset 2 $blend_enable)" "$off" \
+  "$(record_offset 3 $color_format)" "$integer_format" "$(record_offset 3 $blend_enable)" "$on")"
+[ "$(prewarmed_count damaged)" -eq $(($(prewarmed_count second) - 3)) ] ||
+  fail "a seed list with three keys no draw gives prewarms $(prewarmed_count damaged), not the other $(($(prewarmed_count second) - 3))"
+
+HALO3_METAL_CACHE_DIR="$work/damaged-caches" run_test after_damaged
+[ "$(prewarmed_count after_damaged)" -eq "$(prewarmed_count second)" ] ||
+  fail "the run after a seed with a pipeline that does not build prewarms $(prewarmed_count after_damaged), not $(prewarmed_count second): it was listed"
