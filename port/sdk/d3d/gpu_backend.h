@@ -799,6 +799,8 @@ struct s_gpu_backend_ops {
     gpu_result (*swapchain_acquire)(s_gpu_backend *gpu, uint32_t *out_image_index);
     void (*cmd_blit_to_swapchain)(s_gpu_backend *gpu, s_gpu_render_target *target);
     gpu_result (*swapchain_present)(s_gpu_backend *gpu);
+    void (*cmd_xenos_vertex_input)(s_gpu_backend *gpu, const struct xe_vertex_fetch *fetch, uint32_t generation,
+                                   s_gpu_buffer *const *streams);
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */
@@ -1137,6 +1139,9 @@ GPU_INLINE void gpu_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer
 GPU_INLINE void gpu_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline,
                                           s_gpu_buffer *const *streams, s_gpu_buffer *const *exports)
 { gpu->ops->cmd_xenos_bind_memory(gpu, pipeline, streams, exports); }
+GPU_INLINE void gpu_cmd_xenos_vertex_input(s_gpu_backend *gpu, const struct xe_vertex_fetch *fetch, uint32_t generation,
+                                           s_gpu_buffer *const *streams)
+{ if (gpu->ops->cmd_xenos_vertex_input) gpu->ops->cmd_xenos_vertex_input(gpu, fetch, generation, streams); }
 GPU_INLINE void gpu_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                              uint32_t first_instance)
 { gpu->ops->cmd_draw(gpu, vertex_count, instance_count, first_vertex, first_instance); }
