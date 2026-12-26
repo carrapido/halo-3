@@ -45,6 +45,17 @@ link_pack() {
   ln -s "$(cd "$(dirname "$pack")" && pwd)/$(basename "$pack")" "$work/$1.pack"
 }
 
+patched_list() {
+  local patched="$work/patched-list-$1"
+  shift
+  cp "$work/first-list" "$patched"
+  while [ $# -ge 2 ]; do
+    printf '%b' "$2" | dd of="$patched" bs=1 seek="$1" conv=notrunc 2>/dev/null
+    shift 2
+  done
+  echo "$patched"
+}
+
 run_with_seed() {
   local name=$1 seed=$2
   link_pack "$name"
@@ -81,8 +92,18 @@ run_with_seed seeded "$work/first-list"
 [ "$(prewarmed_count seeded)" -eq "$(prewarmed_count second)" ] ||
   fail "a first run with the pack's seed list prewarms $(prewarmed_count seeded), not the $(prewarmed_count second) of a second run"
 
-printf 'not a key list' >"$work/other-layout"
-run_with_seed misseeded "$work/other-layout"
+HALO3_METAL_CACHE_DIR="$work/seeded-caches" run_test after_seeded
+[ "$(prewarmed_count after_seeded)" -eq "$(prewarmed_count second)" ] ||
+  fail "the run after a seeded one prewarms $(prewarmed_count after_seeded) without the seed, not the $(prewarmed_count second) the seed listed"
+
+version_offset=4
+run_with_seed misseeded "$(patched_list other-version "$version_offset" '\x7f')"
 [ "$(prewarmed_count misseeded)" -eq "$(prewarmed_count first)" ] ||
   fail "a seed list of another layout adds pipelines: $(prewarmed_count misseeded) prewarmed, $(prewarmed_count first) without it"
 grep -q "seed list .* is ignored" "$work/misseeded.txt" || fail "a seed list of another layout is reported"
+
+topology_class_offset=$((header_bytes + 32))
+color_format_offset=$((header_bytes + $(record_bytes) + 36))
+run_with_seed damaged "$(patched_list damaged "$topology_class_offset" '\x0b' "$color_format_offset" '\x03')"
+[ "$(prewarmed_count damaged)" -eq $(($(prewarmed_count second) - 2)) ] ||
+  fail "a seed list with two damaged keys prewarms $(prewarmed_count damaged), not the other $(($(prewarmed_count second) - 2))"

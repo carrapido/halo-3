@@ -19,7 +19,8 @@
 //     off), so the draws find them made; the archive's compute kernels (never deferred) and, with a Xenos pack, its
 //     vertex libraries are prewarmed with them. HALO3_METAL_PIPELINE_THREADS: worker count (default 3).
 //     A version 2 pack may bring a seed list, <pack path>.pipeline-keys (a copy of a metal3-pack-pipeline-keys.bin
-//     that play recorded): its pipelines are rebuilt the same way, so a first run finds them made too.
+//     that play recorded): the records the key list lacks are rebuilt the same way and added to it, so a first run
+//     finds them made too.
 //   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
 //     every archive module once at background QoS (one at a time, results dropped; marker
 //     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm, metal3-pack-shader-cache-... with a version 2
@@ -1277,6 +1278,34 @@ void pso_key(MetalBackend &b, const s_gpu_graphics_state &state, PsoKey &key)
     key.topology_class = (uint32_t)topology_class(state.topology);
 }
 
+constexpr uint32_t k_never_a_color_target =
+    k_metal_format_depth | k_metal_format_stencil | k_metal_format_compressed | k_metal_format_packed16;
+
+bool is_target_format(uint32_t pixel, uint32_t wanted_flags, uint32_t unwanted_flags)
+{
+    if (pixel == (uint32_t)MTLPixelFormatInvalid)
+        return true;
+    for (uint32_t format = 0; format < k_gpu_format_count; format++) {
+        const MetalFormatInfo &info = metal_format_info(format);
+        if ((uint32_t)info.pixel == pixel && (info.flags & wanted_flags) == wanted_flags &&
+            (info.flags & unwanted_flags) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool is_state_of_a_draw(const PsoKey &key)
+{
+    const bool is_drawn_class = key.topology_class == (uint32_t)MTLPrimitiveTopologyClassPoint ||
+                                key.topology_class == (uint32_t)MTLPrimitiveTopologyClassLine ||
+                                key.topology_class == (uint32_t)MTLPrimitiveTopologyClassTriangle;
+    bool are_targets_known = is_target_format(key.depth_format, k_metal_format_depth, 0) &&
+                             is_target_format(key.stencil_format, k_metal_format_stencil, 0);
+    for (const uint32_t format : key.color_formats)
+        are_targets_known = are_targets_known && is_target_format(format, 0, k_never_a_color_target);
+    return is_drawn_class && are_targets_known;
+}
+
 MTLRenderPipelineDescriptor *pso_descriptor(const PsoKey &key, id<MTLFunction> vertex, id<MTLFunction> fragment)
 {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -2470,10 +2499,10 @@ MetalPipelineJob *pack_job(MetalBackend &b, MetalPipelineState &s, PackRequest &
     return job;
 }
 
-void prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &request)
+bool prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &request)
 {
     if (!request.refusal.empty())
-        return;
+        return false;
     os_unfair_lock_lock(&s.lock);
     const bool is_new = s.jobs.find(request.key) == s.jobs.end();
     if (is_new)
@@ -2481,21 +2510,23 @@ void prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &reques
     os_unfair_lock_unlock(&s.lock);
     if (is_new)
         pack_job(b, s, request, false);
+    return is_new;
 }
 
-void prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack, const PackKeyRecord &record)
+bool prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack, const PackKeyRecord &record)
 {
     const bool is_intact = record.key.layout == hash64(&record.recipe, sizeof(record.recipe)) &&
-                           metal_pack_vertex_declaration_is_in_bounds(record.recipe.declaration);
-    if (!is_intact || record.key.topology_class == k_compute_key)
-        return;
+                           metal_pack_vertex_declaration_is_in_bounds(record.recipe.declaration) &&
+                           is_state_of_a_draw(record.key);
+    if (!is_intact)
+        return false;
     const MetalShaderModule *main = pack_module(b, record.key.vertex);
     PackRequest request = render_request(b, pack, record.recipe, main != nullptr && main->tess_eval != 0);
     if (!request.refusal.empty() || request.key.vertex != record.key.vertex ||
         request.key.fragment != record.key.fragment)
-        return;
+        return false;
     request.key = record.key;
-    prewarm_request(b, s, request);
+    return prewarm_request(b, s, request);
 }
 
 std::vector<PackKeyRecord> pack_seed_read(MetalBackend &b, const MetalPipelineState &s, s_shader_pack *pack)
@@ -2513,12 +2544,23 @@ std::vector<PackKeyRecord> pack_seed_read(MetalBackend &b, const MetalPipelineSt
     return pack_records_of(seed);
 }
 
+uint32_t prewarm_seed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
+{
+    uint32_t adopted = 0;
+    for (const PackKeyRecord &record : pack_seed_read(b, s, pack)) {
+        if (!prewarm_listed(b, s, pack, record))
+            continue;
+        keys_append(b, record.key, nullptr, [NSData dataWithBytes:&record length:sizeof(record)]);
+        adopted++;
+    }
+    return adopted;
+}
+
 void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
 {
     if (!s.key_prewarm || s.queue == nullptr)
         return;
     const std::vector<PackKeyRecord> records = pack_keys_read(s);
-    const std::vector<PackKeyRecord> seeded = pack_seed_read(b, s, pack);
     MetalPipelineState *state = &s;
     dispatch_async(s.queue, ^{
         for (const PackKeyRecord &record : records)
@@ -2534,10 +2576,9 @@ void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *p
     }
     for (const PackKeyRecord &record : records)
         prewarm_listed(b, s, pack, record);
-    for (const PackKeyRecord &record : seeded)
-        prewarm_listed(b, s, pack, record);
-    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s, %zu in the pack's seed list) in the "
-                 "background", s.prewarm_queued, records.size(), s.keys_url.path.UTF8String, seeded.size());
+    const uint32_t adopted = prewarm_seed(b, s, pack);
+    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s, %u more from the pack's seed list) in "
+                 "the background", s.prewarm_queued, records.size(), s.keys_url.path.UTF8String, adopted);
 }
 
 void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
