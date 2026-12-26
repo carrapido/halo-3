@@ -242,6 +242,7 @@ void test_draws_share_a_pass();
 void test_refused_patches_are_drawn_by_the_cpu();
 void test_pending_patches_are_drawn_by_the_cpu();
 void test_tessellation_can_be_turned_off();
+void test_the_cpu_tessellates_unless_asked();
 int run_with_pack(const std::string &path);
 
 int run(const std::string &mode, const std::string &work)
@@ -261,6 +262,8 @@ int run(const std::string &mode, const std::string &work)
         test_pending_patches_are_drawn_by_the_cpu();
     } else if (mode == "disabled") {
         test_tessellation_can_be_turned_off();
+    } else if (mode == "unasked") {
+        test_the_cpu_tessellates_unless_asked();
     } else {
         g_checks.expect(false, "a known mode, not " + mode);
     }
@@ -790,6 +793,15 @@ void test_tessellation_can_be_turned_off()
     const Picture picture = picture_of(water, {}, Tessellator::gpu);
     g_checks.expect(gpu_caps(g_gpu)->tessellation == 0, "HALO3_METAL_TESSELLATION=0 turns the tessellator off");
     g_checks.expect(g_patches_drawn == 0 && picture.covered() != 0, "the CPU draws the water");
+}
+
+void test_the_cpu_tessellates_unless_asked()
+{
+    const Water water = {large_patch(3, 5, 7)};
+    const Picture picture = picture_of(water, {}, Tessellator::gpu);
+    g_checks.expect(gpu_caps(g_gpu)->tessellation != 0, "the backend keeps its tessellator");
+    g_checks.expect(g_patches_drawn == 0 && picture.covered() != 0,
+                    "without HALO3_METAL_TESSELLATION=1 the CPU draws a version 2 pack's water");
 }
 
 s_gpu_graphics_state patch_state()

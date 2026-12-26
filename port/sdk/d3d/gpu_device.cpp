@@ -15244,6 +15244,11 @@ bool xe_environment_switch(const char *name, bool otherwise)
     return setting != 0 && setting[0] != '\0' ? setting[0] != '0' : otherwise;
 }
 
+bool xe_water_tessellator_is_preferred()
+{
+    return g_gpu->caps.kind != k_gpu_backend_metal || xe_environment_switch("HALO3_METAL_TESSELLATION", false);
+}
+
 bool xe_readback_prefetch_enabled()
 {
     return xe_environment_switch("HALO3_METAL_READBACK_SNAPSHOT", !g_xenos) && g_gpu->caps.kind == k_gpu_backend_metal;
@@ -19069,6 +19074,7 @@ void PORT_MS_ABI port_gpu_draw_tessellated(const s_port_gpu_draw *packet, uint64
         return;
     uint32_t patch_shaders[3];
     const bool gpu_tessellation = factors && patches <= k_water_vertex_budget && g_gpu->caps.tessellation &&
+                                  xe_water_tessellator_is_preferred() &&
                                   shader_pack_find_water_patch(g_pack, &vs_info, patch_shaders);
     const float minimum = factors != 0 ? minimum_level : 1.0f, maximum = factors != 0 ? maximum_level : 1.0f;
     g_water_patches_refused = false;

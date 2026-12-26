@@ -1276,7 +1276,8 @@ extern "C" gpu_result metal_gpu_backend_create(const s_gpu_backend_create_info *
     caps.geometry = 0;                      // no geometry stage (rect lists skipped by the frontend for now)
     // Halo 3's water: a factor kernel + drawPatches with the pack's evaluation (domain) shader as the
     // post-tessellation vertex function (metal_commands.mm draw_patches); HALO3_METAL_TESSELLATION=0 (A/B
-    // measurements) skips a version 3 pack's water and tessellates a version 2 pack's on the CPU
+    // measurements) skips a version 3 pack's water. A version 2 pack's water is tessellated on the CPU unless the
+    // switch is 1 (gpu_device.cpp port_gpu_draw_tessellated): every patch draw reopens the render pass
     const char *tessellation = getenv("HALO3_METAL_TESSELLATION");
     caps.tessellation = tessellation != nullptr && strcmp(tessellation, "0") == 0 ? 0u : 1u;
     caps.full_draw_index = 1;               // 32-bit indices are not clamped

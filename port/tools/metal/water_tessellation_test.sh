@@ -6,6 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HALO3_DATA="$work/data"
 export HALO3_METAL_BINARY_ARCHIVE=0 HALO3_METAL_WARM_CACHE=0 HALO3_METAL_STATS=1 MTL_DEBUG_LAYER=1
+unset HALO3_METAL_TESSELLATION
 failed=0
 
 main() {
@@ -13,9 +14,10 @@ main() {
   link_test xenos_tessellation_test
   link_test pack_water_test
   run_test HALO3_METAL_ASYNC_PIPELINES=0 "$work/xenos_tessellation_test" "$work"
-  run_test HALO3_METAL_ASYNC_PIPELINES=0 "$work/pack_water_test" ready "$work"
-  run_test HALO3_METAL_PIPELINE_WAIT_MS=0 "$work/pack_water_test" pending "$work"
+  run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=1 "$work/pack_water_test" ready "$work"
+  run_test HALO3_METAL_PIPELINE_WAIT_MS=0 HALO3_METAL_TESSELLATION=1 "$work/pack_water_test" pending "$work"
   run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_TESSELLATION=0 "$work/pack_water_test" disabled "$work"
+  run_test HALO3_METAL_ASYNC_PIPELINES=0 "$work/pack_water_test" unasked "$work"
   if [ $# -eq 2 ]; then
     run_test HALO3_METAL_ASYNC_PIPELINES=0 HALO3_METAL_MSL_ARCHIVE="$2" "$work/pack_water_test" pack "$1"
   fi
