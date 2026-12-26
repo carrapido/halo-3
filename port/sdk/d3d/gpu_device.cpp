@@ -4166,7 +4166,7 @@ s_gpu_image *color_load_source(s_target_entry *target, uint32_t *mode)
 bool find_color_load(s_target_entry *const *targets, s_gpu_image *const *colors, uint32_t count,
                      const s_target_entry *depth, s_gpu_color_load *load)
 {
-    if (!xe_environment_switch("HALO3_METAL_COLOR_LOAD", !g_xenos))
+    if (!xe_environment_switch("HALO3_METAL_COLOR_LOAD", true))
         return false;
     s_gpu_image *depth_image = depth != 0 ? depth->image : 0;
     for (load->slot = 0; load->slot < count; load->slot++) {

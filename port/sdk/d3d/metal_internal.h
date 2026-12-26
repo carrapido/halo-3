@@ -41,7 +41,7 @@
 // it is on for a version 2 pack and off for a version 3 pack, whose shaders read exports by address undeclared.
 // HALO3_METAL_COLOR_LOAD=1 / =0 forces on or off that a target whose pixels live in another image (the other view of a
 // gamma target, the texture a resolve handed them to) gets them from the first draw of the pass that uses it instead of
-// a helper kernel or a copy before that pass (gpu_device.cpp ensure_pass); unset, it is on for a version 2 pack only.
+// a helper kernel or a copy before that pass (gpu_device.cpp ensure_pass); unset, it is on for every pack.
 //
 // Retirement is keyed to command buffer completion, not to the frame event: an object retired while frame S is
 // recorded (or after S was submitted) is released at the first frame_begin after S's command buffer COMPLETED

@@ -639,23 +639,26 @@ void test_the_kernel_stays_the_fallback(Scene scene, const std::string &when)
     expect_same_pixels(fallback.pixels, kernel.pixels, when + ": the pixels do not change");
 }
 
-void test_version_3_pack_is_unchanged()
+void test_version_3_pack_loads_inside_the_pass_too()
 {
     g_xenos = true;
     const Outcome kernel = with_switch("0", codes_drawn_over_as_linear);
     const Outcome unset = with_switch(nullptr, codes_drawn_over_as_linear);
-    const Outcome asked = with_switch("1", codes_drawn_over_as_linear);
     g_snapshot_format = k_xenos_format_8_8_8_8 | k_gamma;
     g_snapshot_texels = every_16_bit_value();
+    const Outcome copied = with_switch("0", drawn_over_after_a_resolve);
     const Outcome snapshot = with_switch(nullptr, drawn_over_after_a_resolve);
     g_xenos = false;
-    expect(kernel_conversions(unset) == 1 && passes_saying(unset, "h3_load_") == 0,
-           "version 3 pack: the kernel converts unless the switch asks otherwise");
-    expect(copies(snapshot) == 1 && passes_saying(snapshot, "h3_load_") == 0,
-           "version 3 pack: a snapshot is copied back unless the switch asks otherwise");
-    expect_same_pixels(unset.pixels, kernel.pixels, "version 3 pack: the pixels do not change");
-    expect(kernel_conversions(asked) == 0, "version 3 pack: the switch set to 1 converts inside the pass");
-    expect_same_pixels(asked.pixels, kernel.pixels, "version 3 pack: and gives the same pixels");
+    expect(kernel_conversions(kernel) == 1 && passes_saying(kernel, "h3_load_") == 0,
+           "version 3 pack: the switch set to 0 leaves the conversion to the kernel");
+    expect(kernel_conversions(unset) == 0 && passes_saying(unset, "h3_load_") == 1,
+           "version 3 pack: the pass converts unless the switch asks otherwise");
+    expect_same_pixels(unset.pixels, kernel.pixels, "version 3 pack: the pixels are the kernel's");
+    expect(copies(copied) == 1 && passes_saying(copied, "h3_load_") == 0,
+           "version 3 pack: the switch set to 0 copies a snapshot back");
+    expect(copies(snapshot) == 0 && passes_saying(snapshot, " h3_load_copy") == 1,
+           "version 3 pack: the pass draws a snapshot back unless the switch asks otherwise");
+    expect_same_pixels(snapshot.pixels, copied.pixels, "version 3 pack: the pixels are the copy's");
 }
 
 void keep_backend_log(void *, const char *text) { keep_log_line(text); }
@@ -694,7 +697,7 @@ void test_all()
     test_the_kernel_stays_the_fallback(drawn_with_the_depth_view_of_the_same_target, "a depth view of the same target");
     test_the_kernel_stays_the_fallback(drawn_inside_an_occlusion_query, "an open occlusion query");
     test_the_kernel_stays_the_fallback(resolved_through_the_other_view, "a resolve, with no pass to follow");
-    test_version_3_pack_is_unchanged();
+    test_version_3_pack_loads_inside_the_pass_too();
 }
 
 }
