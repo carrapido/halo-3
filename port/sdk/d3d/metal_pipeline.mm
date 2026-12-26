@@ -28,7 +28,8 @@
 //   - New pipelines are added to binary archives on a background queue so the next run finds their GPU code
 //     without compiling: metal3-xenos-pipelines-v4.bin, and metal3-xenos-pipelines-nocolor-v4.bin for pipelines
 //     without a color-writing fragment stage (Metal may fail to pack those: "expecting 'fragment' stage"); with a
-//     version 2 pack metal3-pack-pipelines-v1.bin and metal3-pack-pipelines-nocolor-v1.bin. A failed
+//     version 2 pack metal3-pack-pipelines-v1.bin and metal3-pack-pipelines-nocolor-v1.bin; other compile settings
+//     than the default ones put their name before the extension (-relaxed-power-exp2.bin). A failed
 //     serialization drops only the additions that cannot be packed (each checked alone), never the whole archive.
 //     HALO3_METAL_BINARY_ARCHIVE=0 turns the archives off; HALO3_METAL_CACHE_DIR replaces <caches>/Halo3.
 //   - HALO3_METAL_MATH: safe (default: IEEE, as the SPIR-V), relaxed (MTLMathModeRelaxed, precise functions),
@@ -48,6 +49,7 @@
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <new>
 #include <stdio.h>
@@ -148,7 +150,7 @@ namespace {
 
 // A binary archive file: `lookup` (read by pipeline creation), `record` (written on the archive queue).
 struct ArchiveFile {
-    const char *name = nullptr;
+    std::string name;
     NSURL *url;
     id<MTLBinaryArchive> lookup, record;
     NSMutableArray *added;              // the descriptors added this run (re-added when the record is rebuilt)
@@ -252,6 +254,19 @@ const MetalPowerFunction &requested_power_function(MetalBackend &b)
     return *metal_power_function(nullptr);
 }
 
+VertexFetch requested_vertex_fetch(MetalBackend &b)
+{
+    const char *name = getenv("HALO3_METAL_VERTEX_FETCH");
+    if (name == nullptr || name[0] == '\0' || strcmp(name, "native") == 0)
+        return VertexFetch::native;
+    if (strcmp(name, "generic") == 0)
+        return VertexFetch::generic;
+    if (strcmp(name, "fixed") == 0)
+        return VertexFetch::fixed;
+    metal_log(b, "metal: HALO3_METAL_VERTEX_FETCH=%s is not a vertex fetch: native is used", name);
+    return VertexFetch::native;
+}
+
 MetalPipelineState &pstate(MetalBackend &b)
 {
     if (b.pipeline_state == nullptr) {
@@ -269,9 +284,7 @@ MetalPipelineState &pstate(MetalBackend &b)
             s->wait_budget_ns = (uint64_t)(strtod(wait, nullptr) * 1e6);
         const char *keys = getenv("HALO3_METAL_KEY_PREWARM");
         s->key_prewarm = keys != nullptr && strcmp(keys, "0") == 0 ? 0u : 1u;
-        if (const char *fetch = getenv("HALO3_METAL_VERTEX_FETCH"))
-            s->vertex_fetch = strcmp(fetch, "generic") == 0 ? VertexFetch::generic
-                              : strcmp(fetch, "fixed") == 0 ? VertexFetch::fixed : VertexFetch::native;
+        s->vertex_fetch = requested_vertex_fetch(b);
         if (const char *salt = getenv("HALO3_METAL_SHADER_SALT"))
             if (salt[0] != '\0')
                 s->salt = [NSString stringWithFormat:@"// h3 salt %s\n", salt];
@@ -863,10 +876,21 @@ struct VertexLayoutRecord {
     MetalVertexLayout layout;
 };
 
-void archive_file_open(MetalBackend &b, ArchiveFile &a, NSURL *dir, const char *name)
+NSString *compile_variant(const MetalPipelineState &s);
+
+std::string archive_name(const MetalPipelineState &s, const char *default_name)
+{
+    std::string name = default_name;
+    const bool is_default_variant = s.math == metal_math_mode(nullptr) && s.power == metal_power_function(nullptr);
+    if (!is_default_variant)
+        name.insert(name.rfind('.'), std::string("-") + compile_variant(s).UTF8String);
+    return name;
+}
+
+void archive_file_open(MetalBackend &b, ArchiveFile &a, NSURL *dir, const std::string &name)
 {
     a.name = name;
-    a.url = [dir URLByAppendingPathComponent:@(name)];
+    a.url = [dir URLByAppendingPathComponent:@(name.c_str())];
     a.added = [NSMutableArray array];
     const bool exists = [NSFileManager.defaultManager fileExistsAtPath:a.url.path];
     auto open = [&](bool from_file) -> id<MTLBinaryArchive> {
@@ -899,8 +923,8 @@ void archive_open(MetalBackend &b, MetalPipelineState &s)
     const char *setting = getenv("HALO3_METAL_BINARY_ARCHIVE");
     if (setting != nullptr && strcmp(setting, "0") == 0)
         return;
-    archive_file_open(b, s.archives[0], dir, names.color);
-    archive_file_open(b, s.archives[1], dir, names.no_color);
+    archive_file_open(b, s.archives[0], dir, archive_name(s, names.color));
+    archive_file_open(b, s.archives[1], dir, archive_name(s, names.no_color));
     NSMutableArray *lookups = [NSMutableArray array];
     for (ArchiveFile &a : s.archives)
         if (a.lookup != nil)
@@ -961,12 +985,12 @@ void archive_serialize(MetalBackend &b, MetalPipelineState &s, ArchiveFile &a)
         a.record = fresh;
         a.serialized = a.recorded;
         if (b.stats_log)
-            metal_log(b, "metal: %s rewritten from %u pipelines (the grown archive did not serialize)", a.name,
+            metal_log(b, "metal: %s rewritten from %u pipelines (the grown archive did not serialize)", a.name.c_str(),
                       (unsigned)a.added.count);
         return;
     }
     metal_log_error(b, [NSString stringWithFormat:@"serializing %s (rebuilding it without the pipelines that "
-                                                  @"cannot be packed)", a.name].UTF8String, error);
+                                                  @"cannot be packed)", a.name.c_str()].UTF8String, error);
     NSMutableArray *kept = [NSMutableArray array];
     NSURL *probe_url = [a.url URLByAppendingPathExtension:@"probe"];
     uint32_t dropped = 0;
@@ -988,11 +1012,11 @@ void archive_serialize(MetalBackend &b, MetalPipelineState &s, ArchiveFile &a)
     if (fresh != nil && archive_write(a, fresh, &error)) {
         a.record = fresh;
         a.recorded = a.serialized = (uint32_t)kept.count;
-        metal_log(b, "metal: %s rebuilt: %u pipelines kept, %u left out (cannot be packed)", a.name,
+        metal_log(b, "metal: %s rebuilt: %u pipelines kept, %u left out (cannot be packed)", a.name.c_str(),
                   (unsigned)kept.count, dropped);
     } else {
         metal_log_error(b, [NSString stringWithFormat:@"%s rebuilt but not saved (no more pipelines are added this run)",
-                                                      a.name].UTF8String, error);
+                                                      a.name.c_str()].UTF8String, error);
         a.record = nil;
     }
 }
@@ -1039,16 +1063,36 @@ void archive_add(MetalBackend &b, uint32_t which, id descriptor)
 
 uint32_t keys_version(const MetalPipelineState &s) { return s.draws_pack ? k_pack_keys_version : k_keys_version; }
 
-void drop_partial_record(FILE *list, uint32_t record_bytes)
+off_t file_bytes(FILE *file)
 {
-    const off_t size = ftello(list);
-    const off_t partial = size > k_keys_header_bytes ? (size - k_keys_header_bytes) % record_bytes : 0;
-    if (partial != 0)
-        ftruncate(fileno(list), size - partial);
+    struct stat info;
+    return fflush(file) == 0 && fstat(fileno(file), &info) == 0 ? info.st_size : -1;
 }
 
-// queue only: the key list file, opened for appending (a new file gets the header, a list that ends in a torn record
-// loses it). NULL when unavailable.
+bool start_key_list(const MetalPipelineState &s, FILE *list)
+{
+    const uint32_t header[4] = {k_keys_magic, keys_version(s), s.key_record_bytes, 0};
+    return ftruncate(fileno(list), 0) == 0 && fwrite(header, sizeof(header), 1, list) == 1 && fflush(list) == 0;
+}
+
+bool drop_partial_record(FILE *list, off_t size, uint32_t record_bytes)
+{
+    const off_t partial = (size - k_keys_header_bytes) % record_bytes;
+    return partial == 0 || ftruncate(fileno(list), size - partial) == 0;
+}
+
+bool mend_key_list(const MetalPipelineState &s, FILE *list)
+{
+    const off_t size = file_bytes(list);
+    if (size < 0)
+        return false;
+    if (size < (off_t)k_keys_header_bytes)
+        return start_key_list(s, list);
+    return drop_partial_record(list, size, s.key_record_bytes);
+}
+
+// queue only: the key list file, opened for appending (a new file, or one shorter than a header, gets the header; a
+// list that ends in a torn record loses it). NULL when unavailable, and when the list cannot be mended.
 FILE *keys_append_file(MetalPipelineState &s)
 {
     if (s.keys_file != nullptr || s.keys_url == nil)
@@ -1056,11 +1100,10 @@ FILE *keys_append_file(MetalPipelineState &s)
     FILE *f = fopen(s.keys_url.fileSystemRepresentation, s.keys_reset ? "wb" : "ab");
     if (f == nullptr)
         return nullptr;
-    if (ftell(f) == 0) {
-        const uint32_t header[4] = {k_keys_magic, keys_version(s), s.key_record_bytes, 0};
-        fwrite(header, sizeof(header), 1, f);
+    if (!mend_key_list(s, f)) {
+        fclose(f);
+        return nullptr;
     }
-    drop_partial_record(f, s.key_record_bytes);
     s.keys_file = f;
     return f;
 }
@@ -1128,7 +1171,7 @@ void keys_append(MetalBackend &b, const PsoKey &key, const MetalVertexLayout *la
         MetalPipelineState &q = *backend->pipeline_state;
         if (layout != nullptr)
             vertex_layout_append(q, listed.layout, *layout);
-        if (!q.keys_listed.insert(listed).second)
+        if (record.length != q.key_record_bytes || !q.keys_listed.insert(listed).second)
             return;
         if (FILE *f = keys_append_file(q)) {
             fwrite(record.bytes, record.length, 1, f);
@@ -1174,8 +1217,16 @@ std::vector<PackKeyRecord> pack_records_of(NSData *list)
 
 std::vector<PackKeyRecord> pack_keys_read(MetalPipelineState &s) { return pack_records_of(key_list(s)); }
 
-// The key list's keys (deduplicated); empty when it is missing or of another layout.
-std::vector<PsoKey> keys_read(MetalPipelineState &s)
+bool is_state_of_a_draw(MetalBackend &b, const PsoKey &key);
+
+bool is_state_of_a_pipeline(MetalBackend &b, const PsoKey &key)
+{
+    return key.topology_class == k_compute_key || is_state_of_a_draw(b, key);
+}
+
+// The key list's keys (deduplicated, without those no pipeline is made with); empty when it is missing or of another
+// layout.
+std::vector<PsoKey> keys_read(MetalBackend &b, MetalPipelineState &s)
 {
     std::vector<PsoKey> keys;
     NSData *data = key_list(s);
@@ -1188,7 +1239,8 @@ std::vector<PsoKey> keys_read(MetalPipelineState &s)
         PsoKey key;
         memcpy(&key, p + 16 + i * sizeof(PsoKey), sizeof(key));
         key.reserved = 0;
-        if (key.variant == 0 && key.is_pack == 0 && seen.insert(key).second)
+        const bool is_listed_by_draws = key.variant == 0 && key.is_pack == 0 && is_state_of_a_pipeline(b, key);
+        if (is_listed_by_draws && seen.insert(key).second)
             keys.push_back(key);
     }
     return keys;
@@ -1449,6 +1501,16 @@ MetalShaderModule *pack_module(MetalBackend &b, uint64_t hash)
     return m;
 }
 
+NSString *source_with_requested_power(MetalBackend &b, const MetalShaderModule &m, NSString *source)
+{
+    const MetalPowerFunction &power = *pstate(b).power;
+    if (NSString *rewritten = metal_pack_source_with_power(source, power))
+        return rewritten;
+    metal_log(b, "metal: pixel module %016llx has no place for the %s power function: its powers stay as they are",
+              (unsigned long long)m.hash, power.name);
+    return source;
+}
+
 NSString *pack_module_source(MetalBackend &b, const MetalShaderModule &m)
 {
     NSString *source = metal_shader_source_for_hash(b, m.hash);
@@ -1458,7 +1520,7 @@ NSString *pack_module_source(MetalBackend &b, const MetalShaderModule &m)
         return metal_pack_patch_source(source);
     if (m.type != MTLFunctionTypeFragment)
         return source;
-    return metal_pack_fragment_source(metal_pack_source_with_power(source, *pstate(b).power), function_name(m.hash));
+    return metal_pack_fragment_source(source_with_requested_power(b, m, source), function_name(m.hash));
 }
 
 id<MTLLibrary> new_pack_library(MetalBackend &b, NSString *source, NSError **error)
@@ -2054,12 +2116,16 @@ void run_job(MetalBackend &b, MetalPipelineJob &job)
     }
     const uint64_t now = metal_now_ns();
     const bool module_only = job.key.topology_class == k_module_key;
+    const bool is_seeded = job.pack != nullptr && job.pack->is_seeded;
     if (ok && !module_only) {
         b.pipelines_created.fetch_add(1);
-        const bool is_seeded = job.pack != nullptr && job.pack->is_seeded;
         if (!job.from_list || is_seeded)
             keys_append(b, job.key, job.layout, key_record(job));
     }
+    if (!ok && is_seeded)
+        metal_log(b, "metal: pipeline %016llx / %016llx of the pack's seed list was not built: it is tried again at "
+                     "every start with that seed", (unsigned long long)job.key.vertex,
+                  (unsigned long long)job.key.fragment);
     os_unfair_lock_lock(&s.lock);
     for (MetalPipeline *p : job.waiters) {
         if (ok)
@@ -2238,7 +2304,7 @@ void prewarm_start(MetalBackend &b, MetalPipelineState &s)
 {
     if (!s.key_prewarm || s.queue == nullptr)
         return;
-    std::vector<PsoKey> keys = keys_read(s);
+    std::vector<PsoKey> keys = keys_read(b, s);
     vertex_layouts_read(s);
     if (!keys.empty()) {
         // the listed keys are known to the appender (not written again)
@@ -2541,23 +2607,45 @@ bool prewarm_request(MetalBackend &b, MetalPipelineState &s, PackRequest &reques
 }
 
 enum class KeyList { own, seed };
+enum class ListedRecord { queued, not_needed, refused };
 
-bool prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack, const PackKeyRecord &record,
-                    KeyList list)
+struct ListedCount {
+    uint32_t queued = 0, refused = 0;
+};
+
+ListedRecord prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack, const PackKeyRecord &record,
+                            KeyList list)
 {
+    const bool is_a_draw = record.key.topology_class != k_compute_key && record.key.topology_class != k_module_key;
+    if (!is_a_draw)
+        return ListedRecord::not_needed;
     const bool is_intact = record.key.layout == hash64(&record.recipe, sizeof(record.recipe)) &&
                            metal_pack_vertex_declaration_is_in_bounds(record.recipe.declaration) &&
                            is_state_of_a_draw(b, record.key);
     if (!is_intact)
-        return false;
+        return ListedRecord::refused;
     const MetalShaderModule *main = pack_module(b, record.key.vertex);
     PackRequest request = render_request(b, pack, record.recipe, main != nullptr && main->tess_eval != 0);
     if (!request.refusal.empty() || request.key.vertex != record.key.vertex ||
         request.key.fragment != record.key.fragment)
-        return false;
+        return ListedRecord::refused;
+    const uint64_t rebuilt_layout = request.key.layout;
     request.key = record.key;
+    request.key.layout = rebuilt_layout;
     request.job->is_seeded = list == KeyList::seed;
-    return prewarm_request(b, s, request);
+    return prewarm_request(b, s, request) ? ListedRecord::queued : ListedRecord::not_needed;
+}
+
+ListedCount prewarm_records(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack,
+                            const std::vector<PackKeyRecord> &records, KeyList list)
+{
+    ListedCount count;
+    for (const PackKeyRecord &record : records) {
+        const ListedRecord outcome = prewarm_listed(b, s, pack, record, list);
+        count.queued += outcome == ListedRecord::queued ? 1u : 0u;
+        count.refused += outcome == ListedRecord::refused ? 1u : 0u;
+    }
+    return count;
 }
 
 std::vector<PackKeyRecord> pack_seed_read(MetalBackend &b, const MetalPipelineState &s, s_shader_pack *pack)
@@ -2573,14 +2661,6 @@ std::vector<PackKeyRecord> pack_seed_read(MetalBackend &b, const MetalPipelineSt
         return {};
     }
     return pack_records_of(seed);
-}
-
-uint32_t prewarm_seed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
-{
-    uint32_t queued = 0;
-    for (const PackKeyRecord &record : pack_seed_read(b, s, pack))
-        queued += prewarm_listed(b, s, pack, record, KeyList::seed) ? 1u : 0u;
-    return queued;
 }
 
 void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
@@ -2601,11 +2681,11 @@ void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *p
         PackRequest request = compute_request(b, pack, i);
         prewarm_request(b, s, request);
     }
-    for (const PackKeyRecord &record : records)
-        prewarm_listed(b, s, pack, record, KeyList::own);
-    const uint32_t seeded = prewarm_seed(b, s, pack);
-    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s, %u more from the pack's seed list) in "
-                 "the background", s.prewarm_queued, records.size(), s.keys_url.path.UTF8String, seeded);
+    const ListedCount own = prewarm_records(b, s, pack, records, KeyList::own);
+    const ListedCount seed = prewarm_records(b, s, pack, pack_seed_read(b, s, pack), KeyList::seed);
+    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s, %u more from the pack's seed list, %u "
+                 "records refused) in the background", s.prewarm_queued, records.size(),
+              s.keys_url.path.UTF8String, seed.queued, own.refused + seed.refused);
 }
 
 void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)

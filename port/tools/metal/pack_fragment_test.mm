@@ -308,6 +308,18 @@ void test_precise_power_keeps_the_source()
                std::string(name) + " leaves a source without powr as it is");
 }
 
+void test_a_power_definition_without_its_place_gives_no_source()
+{
+    NSString *metal_namespace = @"using namespace metal;\n";
+    NSString *without_place = [k_power_fragment stringByReplacingOccurrencesOfString:metal_namespace withString:@""];
+    if (!expect(![without_place isEqualToString:k_power_fragment], "the source opens the metal namespace"))
+        return;
+    expect(metal_pack_source_with_power(without_place, power_named("exp2")) == nil,
+           "exp2 gives no source when its definition has no place");
+    expect(metal_pack_source_with_power(without_place, power_named("fast")) != nil,
+           "fast, which defines nothing, still gives a source");
+}
+
 void test_power_calls_are_rewritten()
 {
     NSString *const bare_call = @"(?<![:\\w])powr\\(";
@@ -366,6 +378,7 @@ constexpr Test k_tests[] = {
     {"unexpected shapes are refused", test_unexpected_shapes_are_refused},
     {"power function names", test_power_function_names},
     {"precise power keeps the source", test_precise_power_keeps_the_source},
+    {"a power definition without its place gives no source", test_a_power_definition_without_its_place_gives_no_source},
     {"power calls are rewritten", test_power_calls_are_rewritten},
     {"rewritten powers draw the same values", test_rewritten_powers_draw_the_same_values},
 };

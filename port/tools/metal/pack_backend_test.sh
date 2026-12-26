@@ -41,6 +41,10 @@ prewarmed_count() {
   sed -n 's/.*prewarmed [0-9]* of \([0-9]*\) .*/\1/p' "$work/$1.txt"
 }
 
+record_count() {
+  echo $((($(stat -f %z "$1") - header_bytes) / $(record_bytes)))
+}
+
 link_pack() {
   ln -s "$(cd "$(dirname "$pack")" && pwd)/$(basename "$pack")" "$work/$1.pack"
 }
@@ -54,6 +58,27 @@ patched_list() {
     shift 2
   done
   echo "$patched"
+}
+
+denormalised_list() {
+  local denormalised="$work/denormalised-list"
+  python3 - "$work/first-list" "$denormalised" "$header_bytes" "$(record_bytes)" <<'PY'
+import sys
+
+source, target = sys.argv[1], sys.argv[2]
+header_bytes, record_bytes = int(sys.argv[3]), int(sys.argv[4])
+key_bytes, layout_offset = 200, 16
+records = bytearray(open(source, "rb").read())
+first_record_end = header_bytes + record_bytes
+records[first_record_end - 1] = 1
+layout = 14695981039346656037
+for byte in records[header_bytes + key_bytes:first_record_end]:
+    layout = ((layout ^ byte) * 1099511628211) % 2**64
+layout_at = header_bytes + layout_offset
+records[layout_at:layout_at + 8] = layout.to_bytes(8, "little")
+open(target, "wb").write(records)
+PY
+  echo "$denormalised"
 }
 
 run_with_seed() {
@@ -121,3 +146,27 @@ run_with_seed damaged "$(patched_list damaged \
 HALO3_METAL_CACHE_DIR="$work/damaged-caches" run_test after_damaged
 [ "$(prewarmed_count after_damaged)" -eq "$(prewarmed_count second)" ] ||
   fail "the run after a seed with a pipeline that does not build prewarms $(prewarmed_count after_damaged), not $(prewarmed_count second): it was listed"
+grep -q "700 more from the pack's seed list, 3 records refused" "$work/damaged.txt" ||
+  fail "the prewarm line counts the three seed records that were refused"
+grep -q "of the pack's seed list was not built" "$work/damaged.txt" ||
+  fail "a seeded pipeline that does not build is named in the log"
+grep -q "0 records refused" "$work/second.txt" || fail "a whole list has no refused record"
+
+run_with_seed denormalised "$(denormalised_list)"
+[ "$(prewarmed_count denormalised)" -eq "$(prewarmed_count second)" ] ||
+  fail "a seed record with padding set in its recipe prewarms $(prewarmed_count denormalised), not $(prewarmed_count second)"
+[ "$(record_count "$work/denormalised-caches/metal3-pack-pipeline-keys.bin")" -eq "$(record_count "$work/first-list")" ] ||
+  fail "a seed record with padding set in its recipe is listed twice: $(record_count "$work/denormalised-caches/metal3-pack-pipeline-keys.bin") records, not the $(record_count "$work/first-list") of the seed"
+
+HALO3_METAL_VERTEX_FETCH=quick HALO3_METAL_CACHE_DIR="$work/fetch-caches" run_test unknown_fetch
+grep -q "HALO3_METAL_VERTEX_FETCH=quick is not a vertex fetch: native is used" "$work/unknown_fetch.txt" ||
+  fail "an unknown vertex fetch is reported"
+
+HALO3_METAL_MATH=relaxed HALO3_METAL_BINARY_ARCHIVE=1 HALO3_METAL_CACHE_DIR="$work/relaxed-caches" run_test relaxed
+[ -e "$work/relaxed-caches/metal3-pack-pipelines-v1-relaxed-power-exp2.bin" ] ||
+  fail "a relaxed run writes no binary archive named after its compile variant: $(ls "$work/relaxed-caches" | tr '\n' ' ')"
+[ ! -e "$work/relaxed-caches/metal3-pack-pipelines-v1.bin" ] ||
+  fail "a relaxed run writes the binary archive of the default compile variant"
+HALO3_METAL_BINARY_ARCHIVE=1 HALO3_METAL_CACHE_DIR="$work/default-caches" run_test default_archive
+[ -e "$work/default-caches/metal3-pack-pipelines-v1.bin" ] ||
+  fail "a run of the default compile variant keeps the archive name it had: $(ls "$work/default-caches" | tr '\n' ' ')"

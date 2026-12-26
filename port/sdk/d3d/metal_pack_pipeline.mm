@@ -258,7 +258,7 @@ NSString *metal_pack_source_with_power(NSString *source, const MetalPowerFunctio
         return rewritten;
     const NSRange metal_namespace = [rewritten rangeOfString:k_metal_namespace];
     if (metal_namespace.location == NSNotFound)
-        return source;
+        return nil;
     return [rewritten stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(metal_namespace), 0)
                                               withString:@(power.definition)];
 }
