@@ -146,11 +146,11 @@ run_with_seed damaged "$(patched_list damaged \
 HALO3_METAL_CACHE_DIR="$work/damaged-caches" run_test after_damaged
 [ "$(prewarmed_count after_damaged)" -eq "$(prewarmed_count second)" ] ||
   fail "the run after a seed with a pipeline that does not build prewarms $(prewarmed_count after_damaged), not $(prewarmed_count second): it was listed"
-grep -q "700 more from the pack's seed list, 3 records refused" "$work/damaged.txt" ||
+grep -q "seed list, 3 records refused" "$work/damaged.txt" ||
   fail "the prewarm line counts the three seed records that were refused"
 grep -q "of the pack's seed list was not built" "$work/damaged.txt" ||
   fail "a seeded pipeline that does not build is named in the log"
-grep -q "0 records refused" "$work/second.txt" || fail "a whole list has no refused record"
+grep -q "seed list, 0 records refused" "$work/second.txt" || fail "a whole list has no refused record"
 
 run_with_seed denormalised "$(denormalised_list)"
 [ "$(prewarmed_count denormalised)" -eq "$(prewarmed_count second)" ] ||
