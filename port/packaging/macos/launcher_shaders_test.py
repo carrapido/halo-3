@@ -18,6 +18,8 @@ from shaders_test import (COMPUTE, FRAGMENT, GEOMETRY, TESS_CONTROL, TESS_EVALUA
 ALL_STAGES = (VERTEX, TESS_CONTROL, TESS_EVALUATION, GEOMETRY, FRAGMENT, COMPUTE)
 MSL_BODY = "[[clang::optnone]] spvFMul float4 gl_Position [[position]]; set0 [[buffer(0)]]"
 ARCHIVE_REVISION_WORD = 13
+IGNORED_FOR_ONE_FAILURE_OF_TWO = (r"Ignoring .*halo3_shaders_performance\.pack: "
+                                  r"1 of 2 shaders could not be translated")
 
 FAKE_SHADERPACK = """#!/bin/sh
 while [ "$1" != --out ]; do shift; done
@@ -44,6 +46,13 @@ if {function!r} in sys.argv:
     sys.exit(1)
 os.execv({spirv_cross!r}, [{spirv_cross!r}, *sys.argv[1:]])
 """
+SPIRV_CROSS_REFUSING_A_MODULE = """#!{python}
+import os
+import sys
+if {function!r} in sys.argv:
+    sys.exit("unsupported instruction")
+os.execv({spirv_cross!r}, [{spirv_cross!r}, *sys.argv[1:]])
+"""
 
 launcher = None
 
@@ -61,6 +70,7 @@ class LauncherTest(shaders_test.ToolTest):
         super().setUp()
         self.data = self.scratch / "data"
         self.installed_archive = self.data / "shaders" / "halo3_xenos.msl.pack"
+        self.installed_xenos_pack = self.data / "shaders" / "halo3_shaders.pack"
         self.performance_pack = self.data / "shaders" / "halo3_shaders_performance.pack"
         self.performance_pack.parent.mkdir(parents=True)
         self.xenos_pack = self.write_pack("xenos.pack", version_3_pack(*every_stage("xenos")))
@@ -167,11 +177,49 @@ class SetupTest(LauncherTest):
         self.assertTrue((self.data / "disc" / "maps" / "mainmenu.map").is_file())
 
 
+class FailedModulesTest(LauncherTest):
+    def test_a_few_failures_of_the_main_pack_are_left_out_and_listed(self):
+        refused, translated = spirv(VERTEX, "refused"), kernels(19)
+        self.write_pack("xenos.pack", version_3_pack(refused, *translated))
+
+        self.set_up_game_refusing(refused)
+
+        self.assertEqual(read_archive(self.installed_archive).keys, sorted(map(module_hash, translated)))
+        report = failures_report(self.installed_archive)
+        self.assertIn("# 1 failures of 20 unique modules\n", report)
+        self.assertIn(function_name(module_hash(refused)), report)
+
+    def test_performance_modules_do_not_make_up_for_failures_of_the_main_pack(self):
+        self.performance_pack.write_bytes(version_2_pack(*kernels(20)))
+
+        result = self.set_up_game_refusing(spirv(VERTEX, "xenos"), expected_status=1)
+
+        self.assertIn("1 of 4 shaders could not be translated", result.stderr)
+        self.assertFalse(self.installed_archive.exists())
+        self.assertFalse((self.data / "setup.ready").exists())
+
+    def test_main_modules_do_not_make_up_for_failures_of_the_performance_pack(self):
+        refused = spirv(VERTEX, "performance")
+        self.write_pack("xenos.pack", version_3_pack(*kernels(24)))
+        self.performance_pack.write_bytes(version_2_pack(refused, spirv(COMPUTE, "performance")))
+
+        result = self.set_up_game_refusing(refused)
+
+        self.assertRegex(result.stderr, IGNORED_FOR_ONE_FAILURE_OF_TWO)
+        self.assert_archive_matches_tool(self.xenos_pack)
+
+    def set_up_game_refusing(self, module, expected_status=0):
+        refusing = self.write_spirv_cross_wrapper(SPIRV_CROSS_REFUSING_A_MODULE,
+                                                  function=function_name(module_hash(module)))
+        return self.finish_launcher(self.start_launcher("--setup-only", str(self.disc), spirv_cross=refusing),
+                                    expected_status)
+
+
 class VertexStreamBufferTest(LauncherTest):
     def setUp(self):
         super().setUp()
         self.vertex = spirv(VERTEX, "performance")
-        self.kernels = [spirv(COMPUTE, f"kernel{index}") for index in range(20)]
+        self.kernels = kernels(20)
         self.performance_pack.write_bytes(version_2_pack(self.vertex, *self.kernels))
 
     def test_module_using_the_first_vertex_stream_buffer_is_refused(self):
@@ -209,7 +257,7 @@ class RefreshTest(LauncherTest):
         self.assert_refresh_keeps_the_archive()
 
     def test_archive_of_an_older_revision_is_rebuilt(self):
-        self.installed_archive.write_bytes(with_word(self.installed_archive.read_bytes(), ARCHIVE_REVISION_WORD, 0))
+        self.make_the_archive_stale()
 
         self.refresh_shaders()
 
@@ -244,16 +292,45 @@ class RefreshTest(LauncherTest):
         self.refresh_shaders()
         self.assert_archive_matches_tool(self.xenos_pack, self.performance_pack)
 
+    def test_mostly_untranslatable_performance_pack_is_tried_once_until_it_is_replaced(self):
+        refused = spirv(VERTEX, "refused")
+        self.performance_pack.write_bytes(version_2_pack(refused, spirv(COMPUTE, "translated")))
+
+        result = self.run_launcher("--refresh-shaders", msl_body="constant x& [[buffer(2)]]")
+
+        self.assertRegex(result.stderr, IGNORED_FOR_ONE_FAILURE_OF_TWO)
+        self.assertIn(function_name(module_hash(refused)), failures_report(self.installed_archive))
+        self.assert_archive_matches_tool(self.xenos_pack)
+        self.assert_refresh_keeps_the_archive()
+
+        self.performance_pack.write_bytes(version_2_pack(*every_stage("replacement")))
+        self.refresh_shaders()
+        self.assert_archive_matches_tool(self.xenos_pack, self.performance_pack)
+
+    def test_main_pack_of_another_version_is_refused(self):
+        for version in (2, 9):
+            with self.subTest(version=version):
+                stale = self.make_the_archive_stale()
+                self.installed_xenos_pack.write_bytes(with_word(version_2_pack(spirv(COMPUTE)), 1, version))
+
+                result = self.refresh_shaders(expected_status=1)
+
+                self.assertRegex(result.stderr, rf"halo3_shaders\.pack.*version {version}\b")
+                self.assertEqual(self.installed_archive.read_bytes(), stale)
+
     def test_failed_refresh_exits_with_status_1_and_keeps_the_archive(self):
-        stale = with_word(self.installed_archive.read_bytes(), ARCHIVE_REVISION_WORD, 0)
-        self.installed_archive.write_bytes(stale)
-        installed_xenos_pack = self.data / "shaders" / "halo3_shaders.pack"
-        installed_xenos_pack.write_bytes(installed_xenos_pack.read_bytes()[:-1])
+        stale = self.make_the_archive_stale()
+        self.installed_xenos_pack.write_bytes(self.installed_xenos_pack.read_bytes()[:-1])
 
         result = self.refresh_shaders(expected_status=1)
 
         self.assertIn("could not update the Metal shaders", result.stderr)
         self.assertEqual(self.installed_archive.read_bytes(), stale)
+
+    def make_the_archive_stale(self):
+        stale = with_word(self.installed_archive.read_bytes(), ARCHIVE_REVISION_WORD, 0)
+        self.installed_archive.write_bytes(stale)
+        return stale
 
     def assert_refresh_keeps_the_archive(self):
         before = self.installed_archive.stat()
@@ -266,7 +343,7 @@ class ScratchTest(LauncherTest):
     def setUp(self):
         super().setUp()
         self.set_up_game()
-        self.kernels = [spirv(COMPUTE, f"kernel{index}") for index in range(24)]
+        self.kernels = kernels(24)
         self.performance_pack.write_bytes(version_2_pack(*self.kernels))
 
     def test_two_launchers_at_once_both_translate_every_module(self):
@@ -318,6 +395,10 @@ class ScratchTest(LauncherTest):
 
 def every_stage(name):
     return [spirv(stage, name) for stage in ALL_STAGES]
+
+
+def kernels(count):
+    return [spirv(COMPUTE, f"kernel{index}") for index in range(count)]
 
 
 def dead_process_id():

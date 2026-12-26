@@ -446,6 +446,7 @@ typedef struct {
     uint32_t version, headerWords, moduleCountWord, moduleOffsetWord, blobSizeWord, blobOffsetWord, tableCrcWord;
 } PackLayout;
 
+enum { kPackMagic = 0x50533348 };
 enum { kPerformancePackVersion = 2, kXenosPackVersion = 3, kXenosAbiWord = 4, kMaxPackHeaderWords = 24 };
 
 static const PackLayout kPackLayouts[] = {
@@ -479,7 +480,7 @@ static BOOL ReadPackHeader(NSData *data, PackHeader *header, NSString **why) {
     uint32_t h[kMaxPackHeaderWords] = { 0 };
     [data getBytes:h length:sizeof h];
     if (data.length < 8) return *why = @"The shader pack is missing or truncated.", NO;
-    if (h[0] != 0x50533348) return *why = @"Expected an H3SP SPIR-V shader pack.", NO;
+    if (h[0] != kPackMagic) return *why = @"Expected an H3SP SPIR-V shader pack.", NO;
     const PackLayout *layout = FindPackLayout(h[1]);
     if (!layout)
         return *why = [NSString stringWithFormat:@"Unsupported H3SP shader pack version %u (need version 2 or 3).", h[1]], NO;
@@ -707,21 +708,49 @@ static void RecordPerformancePackStamp(NSString *stamp) {
     if (!recorded) LogText([NSString stringWithFormat:@"Cannot update %@: %@\n", PerformanceStampPath(), error.localizedDescription]);
 }
 
+static NSUInteger CountFailures(NSArray<MslModule *> *mods) {
+    NSUInteger count = 0;
+    for (MslModule *m in mods) count += m.error != nil;
+    return count;
+}
+
 static NSUInteger CountIoFailures(NSArray<MslModule *> *mods) {
     NSUInteger count = 0;
     for (MslModule *m in mods) count += m.failedOnIo;
     return count;
 }
 
-static ShaderPack *ReadPerformancePack(NSMutableSet<NSNumber *> *seen, ProgressBlock progress) {
-    NSString *why = nil;
-    ShaderPack *pack = ReadShaderPack(PerformancePackPath(), seen, &why);
-    if (pack) return pack;
+static BOOL IsMostlyUntranslatable(NSArray<MslModule *> *mods) {
+    return CountFailures(mods) * 20 > mods.count;
+}
+
+static NSString *TranslationFailure(NSArray<MslModule *> *mods, NSString *reportPath) {
+    return [NSString stringWithFormat:@"%lu of %lu shaders could not be translated. See %@.",
+                                      (unsigned long)CountFailures(mods), (unsigned long)mods.count, reportPath];
+}
+
+static ShaderPack *ReadMainPack(NSString *path, NSMutableSet<NSNumber *> *seen, NSString **why) {
+    uint32_t magicAndVersion[2] = { 0 };
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    [data getBytes:magicAndVersion length:sizeof magicAndVersion];
+    if (magicAndVersion[0] == kPackMagic && magicAndVersion[1] != kXenosPackVersion)
+        return *why = [NSString stringWithFormat:@"%@ is an H3SP shader pack of version %u (need version %d).", path,
+                                                 magicAndVersion[1], kXenosPackVersion], nil;
+    return ReadShaderPack(path, seen, why);
+}
+
+static void ReportIgnoredPerformancePack(NSString *why, ProgressBlock progress) {
     NSString *warning = [NSString stringWithFormat:@"Ignoring %@: %@", PerformancePackPath(), why];
     LogText([warning stringByAppendingString:@"\n"]);
     if (progress) progress(-1, warning);
     fprintf(stderr, "Halo3Launcher: %s\n", warning.UTF8String);
-    return nil;
+}
+
+static ShaderPack *ReadPerformancePack(NSMutableSet<NSNumber *> *seen, ProgressBlock progress) {
+    NSString *why = nil;
+    ShaderPack *pack = ReadShaderPack(PerformancePackPath(), seen, &why);
+    if (!pack) ReportIgnoredPerformancePack(why, progress);
+    return pack;
 }
 
 // Run after shaderpack produced the Xenos SPIR-V pack: writes <data>/shaders/halo3_xenos.msl.pack.
@@ -745,7 +774,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
     NSString *why = nil;
     NSString *performanceStamp = PerformancePackStamp();
     NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
-    ShaderPack *xenos = ReadShaderPack(spirvPack, seen, &why);
+    ShaderPack *xenos = ReadMainPack(spirvPack, seen, &why);
     if (!xenos) {
         *error = SetupError(@"Metal Shader Translation Failed", why);
         return NO;
@@ -809,11 +838,14 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
                                                        (unsigned long)lost, (unsigned long)total, reportPath]);
         return NO;
     }
-    // Tolerate a few untranslatable modules (those draws are skipped); refuse a mostly broken translation.
-    if (!ok.count || failed * 20 > total) {
-        *error = SetupError(@"Metal Shader Translation Failed",
-                            [NSString stringWithFormat:@"%lu of %lu shaders could not be translated. See %@.",
-                                                       (unsigned long)failed, (unsigned long)total, reportPath]);
+    // Tolerate a few untranslatable modules (those draws are skipped); leave out a mostly broken Performance pack and
+    // refuse a mostly broken main pack.
+    if (IsMostlyUntranslatable(performance.modules)) {
+        ReportIgnoredPerformancePack(TranslationFailure(performance.modules, reportPath), progress);
+        [ok removeObjectsInArray:performance.modules];
+    }
+    if (!ok.count || IsMostlyUntranslatable(xenos.modules)) {
+        *error = SetupError(@"Metal Shader Translation Failed", TranslationFailure(xenos.modules, reportPath));
         return NO;
     }
     if (!WriteMslArchive(MslArchivePath(), ok, cacheDir, xenos.tableCrc, &why)) {
@@ -844,15 +876,10 @@ static BOOL IsMslArchiveCurrent(void) {
 // An archive from an older setup lacks modules the game now draws (revision 3: the water's tessellation evaluation
 // shaders), and one built before the Performance pack was installed, replaced or removed does not match it: it is
 // translated again from the installed SPIR-V packs before launching (seconds, no disc access). On failure the old
-// archive stays and the game runs without those modules.
-static BOOL RefreshMslArchive(ProgressBlock progress) {
+// archive stays and Play shows the error instead of launching.
+static BOOL RefreshMslArchive(ProgressBlock progress, NSError **error) {
     if (IsMslArchiveCurrent() || FileSize(PackPath()) == 0) return YES;
-    NSError *error = nil;
-    ProgressBlock stage = StageProgress(progress, kMetalStageLabel, 0, 1);
-    if (runMetalShaderStep(nil, nil, PackPath(), stage, NO, &error)) return YES;
-    fprintf(stderr, "Halo3Launcher: could not update the Metal shaders: %s\n",
-            error.localizedRecoverySuggestion.UTF8String ?: error.localizedDescription.UTF8String ?: "?");
-    return NO;
+    return runMetalShaderStep(nil, nil, PackPath(), StageProgress(progress, kMetalStageLabel, 0, 1), NO, error);
 }
 
 // Returns the disc path recorded in setup.ready, or nil with *error set.
@@ -1335,10 +1362,16 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
     [self showWindow];
     ProgressBlock progress = [self windowProgress];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        RefreshMslArchive(progress);
+        NSError *error = nil;
+        BOOL refreshed = RefreshMslArchive(progress, &error);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
             [self refreshButtons];
+            if (!refreshed) {
+                self.bar.doubleValue = 0;
+                [self showError:error];
+                return;
+            }
             [self launchGame:disc];
         });
     });
@@ -1416,7 +1449,13 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
 
-        if (refreshShaders) return RefreshMslArchive(nil) ? 0 : 1;
+        if (refreshShaders) {
+            NSError *error = nil;
+            if (RefreshMslArchive(nil, &error)) return 0;
+            fprintf(stderr, "Halo3Launcher: could not update the Metal shaders: %s\n",
+                    error.localizedRecoverySuggestion.UTF8String ?: error.localizedDescription.UTF8String ?: "?");
+            return 1;
+        }
 
         BOOL forceSetup = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
         NSString *disc = forceSetup ? nil : ReadyDiscPath();
