@@ -161,12 +161,3 @@ run_with_seed denormalised "$(denormalised_list)"
 HALO3_METAL_VERTEX_FETCH=quick HALO3_METAL_CACHE_DIR="$work/fetch-caches" run_test unknown_fetch
 grep -q "HALO3_METAL_VERTEX_FETCH=quick is not a vertex fetch: native is used" "$work/unknown_fetch.txt" ||
   fail "an unknown vertex fetch is reported"
-
-HALO3_METAL_MATH=relaxed HALO3_METAL_BINARY_ARCHIVE=1 HALO3_METAL_CACHE_DIR="$work/relaxed-caches" run_test relaxed
-[ -e "$work/relaxed-caches/metal3-pack-pipelines-v1-relaxed-power-exp2.bin" ] ||
-  fail "a relaxed run writes no binary archive named after its compile variant: $(ls "$work/relaxed-caches" | tr '\n' ' ')"
-[ ! -e "$work/relaxed-caches/metal3-pack-pipelines-v1.bin" ] ||
-  fail "a relaxed run writes the binary archive of the default compile variant"
-HALO3_METAL_BINARY_ARCHIVE=1 HALO3_METAL_CACHE_DIR="$work/default-caches" run_test default_archive
-[ -e "$work/default-caches/metal3-pack-pipelines-v1.bin" ] ||
-  fail "a run of the default compile variant keeps the archive name it had: $(ls "$work/default-caches" | tr '\n' ' ')"

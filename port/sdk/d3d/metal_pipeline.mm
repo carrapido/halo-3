@@ -198,6 +198,7 @@ struct MetalPipelineState {
     NSURL *keys_url;
     FILE *keys_file = nullptr;
     uint32_t keys_reset = 0;            // the file is of another layout: rewritten on the first append
+    uint32_t listed_keys_refused = 0;
     uint32_t key_record_bytes = sizeof(PsoKey);
     std::unordered_set<PsoKey, PsoKeyHash, PsoKeyEqual> keys_listed; // queue only
     // shader sources: the H3MS archive (mapped) and the source directories
@@ -1239,8 +1240,10 @@ std::vector<PsoKey> keys_read(MetalBackend &b, MetalPipelineState &s)
         PsoKey key;
         memcpy(&key, p + 16 + i * sizeof(PsoKey), sizeof(key));
         key.reserved = 0;
-        const bool is_listed_by_draws = key.variant == 0 && key.is_pack == 0 && is_state_of_a_pipeline(b, key);
-        if (is_listed_by_draws && seen.insert(key).second)
+        const bool is_listed_by_draws = key.variant == 0 && key.is_pack == 0;
+        const bool is_refused = is_listed_by_draws && !is_state_of_a_pipeline(b, key);
+        s.listed_keys_refused += is_refused ? 1u : 0u;
+        if (is_listed_by_draws && !is_refused && seen.insert(key).second)
             keys.push_back(key);
     }
     return keys;
@@ -2366,8 +2369,9 @@ void prewarm_start(MetalBackend &b, MetalPipelineState &s)
             modules += queue(key, vs, nullptr) ? 1u : 0u;
         }
     }
-    metal_log(b, "metal: prewarming %u pipelines (%zu listed in %s, %zu kernels) and %u vertex libraries in the "
-                 "background", queued, keys.size(), s.keys_url.path.UTF8String, kernels.size(), modules);
+    metal_log(b, "metal: prewarming %u pipelines (%zu listed in %s, %u keys refused, %zu kernels) and %u vertex "
+                 "libraries in the background", queued, keys.size(), s.keys_url.path.UTF8String, s.listed_keys_refused,
+              kernels.size(), modules);
 }
 
 struct PackShader {

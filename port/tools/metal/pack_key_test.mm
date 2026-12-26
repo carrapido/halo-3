@@ -16,6 +16,7 @@ void test_every_state_a_draw_keys_is_the_state_of_a_draw();
 void test_depth_and_stencil_of_a_listed_key_are_one_image();
 void test_a_list_shorter_than_its_header_is_started_again();
 void test_a_record_of_another_length_is_not_appended();
+void test_an_archive_is_named_after_its_compile_variant();
 uint32_t refused_states_of(MetalBackend &b, uint32_t color_format);
 PsoKey drawn_key(MetalBackend &b, uint32_t color_format, uint32_t blends, uint32_t topology);
 MetalBackend &backend_blending_every_format();
@@ -64,6 +65,8 @@ void test_a_listed_key_no_draw_gives_is_not_read()
     const std::vector<PsoKey> keys = keys_read(backend_blending_every_format(), state);
     expect(keys.size() == 2, std::to_string(keys.size()) +
                                  " keys read from a draw's key, a kernel's key and a key of a class no draw has");
+    expect(state.listed_keys_refused == 1,
+           std::to_string(state.listed_keys_refused) + " keys counted as refused, for the one no draw gives");
 }
 
 void test_the_record_keeps_its_layout()
@@ -139,6 +142,19 @@ void test_a_record_of_another_length_is_not_appended()
     expect(listed_bytes == k_keys_header_bytes + sizeof(key),
            "half a record and then a whole one leave " + std::to_string(listed_bytes) + " bytes, not a header and " +
                "one record");
+}
+
+void test_an_archive_is_named_after_its_compile_variant()
+{
+    MetalPipelineState state;
+    state.math = metal_math_mode(nullptr);
+    state.power = metal_power_function(nullptr);
+    expect(archive_name(state, "metal3-pack-pipelines-v1.bin") == "metal3-pack-pipelines-v1.bin",
+           "the default compile settings keep an archive's name");
+    state.math = metal_math_mode("relaxed");
+    const std::string relaxed = archive_name(state, "metal3-pack-pipelines-v1.bin");
+    expect(relaxed == "metal3-pack-pipelines-v1-relaxed-power-exp2.bin",
+           "relaxed math names its archive " + relaxed);
 }
 
 uint32_t refused_states_of(MetalBackend &b, uint32_t color_format)
@@ -232,6 +248,7 @@ int main()
         test_depth_and_stencil_of_a_listed_key_are_one_image();
         test_a_list_shorter_than_its_header_is_started_again();
         test_a_record_of_another_length_is_not_appended();
+        test_an_archive_is_named_after_its_compile_variant();
     }
     printf("%u checks, %u failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
