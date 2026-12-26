@@ -876,7 +876,7 @@ static BOOL IsMslArchiveCurrent(void) {
 // An archive from an older setup lacks modules the game now draws (revision 3: the water's tessellation evaluation
 // shaders), and one built before the Performance pack was installed, replaced or removed does not match it: it is
 // translated again from the installed SPIR-V packs before launching (seconds, no disc access). On failure the old
-// archive stays and Play shows the error instead of launching.
+// archive stays and Play shows the error, then offers the game with that archive.
 static BOOL RefreshMslArchive(ProgressBlock progress, NSError **error) {
     if (IsMslArchiveCurrent() || FileSize(PackPath()) == 0) return YES;
     return runMetalShaderStep(nil, nil, PackPath(), StageProgress(progress, kMetalStageLabel, 0, 1), NO, error);
@@ -1367,14 +1367,32 @@ static NSArray<NSURL *> *DraggedFileURLs(id<NSDraggingInfo> info) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
             [self refreshButtons];
-            if (!refreshed) {
-                self.bar.doubleValue = 0;
-                [self showError:error];
+            if (refreshed) {
+                [self launchGame:disc];
                 return;
             }
-            [self launchGame:disc];
+            self.bar.doubleValue = 0;
+            if (ReadyDiscPath()) [self offerGameWithOlderShaders:disc afterFailure:error];
+            else [self showError:error];
         });
     });
+}
+
+- (void)offerGameWithOlderShaders:(NSString *)disc afterFailure:(NSError *)failure {
+    NSString *reason = failure.localizedRecoverySuggestion ?: @"";
+    [self appendLog:[NSString stringWithFormat:@"Warning: %@ %@", failure.localizedDescription, reason]];
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = failure.localizedDescription;
+    alert.informativeText = [NSString stringWithFormat:@"%@\n\nHalo 3 can start with the Metal shaders of the last "
+                                                       @"update. Some surfaces may be drawn wrong or not at all.",
+                                                       reason];
+    [alert addButtonWithTitle:@"Play"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      if (response == NSAlertFirstButtonReturn && !self.busy) [self launchGame:disc];
+                  }];
 }
 
 - (void)launchGame:(NSString *)disc {
