@@ -18,6 +18,8 @@
 //     next start the workers rebuild every listed pipeline in the background (HALO3_METAL_KEY_PREWARM=0 turns it
 //     off), so the draws find them made; the archive's compute kernels (never deferred) and, with a Xenos pack, its
 //     vertex libraries are prewarmed with them. HALO3_METAL_PIPELINE_THREADS: worker count (default 3).
+//     A version 2 pack may bring a seed list, <pack path>.pipeline-keys (a copy of a metal3-pack-pipeline-keys.bin
+//     that play recorded): its pipelines are rebuilt the same way, so a first run finds them made too.
 //   - The system's Metal shader cache is per executable, so the first run of a game binary on an OS build compiles
 //     every archive module once at background QoS (one at a time, results dropped; marker
 //     <caches>/Halo3/metal3-shader-cache-<uuid>-<os>-<math>-<n>.warm, metal3-pack-shader-cache-... with a version 2
@@ -1141,27 +1143,34 @@ NSData *key_record(const MetalPipelineJob &job)
     return [NSData dataWithBytes:&record length:sizeof(record)];
 }
 
+bool is_key_list(const MetalPipelineState &s, NSData *data)
+{
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    return data.length >= k_keys_header_bytes && rd32(p) == k_keys_magic && rd32(p + 4) == keys_version(s) &&
+           rd32(p + 8) == s.key_record_bytes;
+}
+
 NSData *key_list(MetalPipelineState &s)
 {
     NSData *data = s.keys_url != nil ? [NSData dataWithContentsOfURL:s.keys_url] : nil;
-    const uint8_t *p = (const uint8_t *)data.bytes;
-    if (data.length >= 16 && rd32(p) == k_keys_magic && rd32(p + 4) == keys_version(s) &&
-        rd32(p + 8) == s.key_record_bytes)
+    if (is_key_list(s, data))
         return data;
     s.keys_reset = data != nil ? 1u : 0u;
     return nil;
 }
 
-std::vector<PackKeyRecord> pack_keys_read(MetalPipelineState &s)
+std::vector<PackKeyRecord> pack_records_of(NSData *list)
 {
-    NSData *data = key_list(s);
-    std::vector<PackKeyRecord> records(data != nil ? (data.length - 16) / sizeof(PackKeyRecord) : 0);
+    const size_t count = list != nil ? (list.length - k_keys_header_bytes) / sizeof(PackKeyRecord) : 0;
+    std::vector<PackKeyRecord> records(count);
     if (!records.empty())
-        memcpy(records.data(), (const uint8_t *)data.bytes + 16, records.size() * sizeof(PackKeyRecord));
+        memcpy(records.data(), (const uint8_t *)list.bytes + k_keys_header_bytes, count * sizeof(PackKeyRecord));
     for (PackKeyRecord &record : records)
         record.key.reserved = 0;
     return records;
 }
+
+std::vector<PackKeyRecord> pack_keys_read(MetalPipelineState &s) { return pack_records_of(key_list(s)); }
 
 // The key list's keys (deduplicated); empty when it is missing or of another layout.
 std::vector<PsoKey> keys_read(MetalPipelineState &s)
@@ -2489,11 +2498,27 @@ void prewarm_listed(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack,
     prewarm_request(b, s, request);
 }
 
+std::vector<PackKeyRecord> pack_seed_read(MetalBackend &b, const MetalPipelineState &s, s_shader_pack *pack)
+{
+    const char *pack_path = shader_pack_path(pack);
+    if (pack_path == nullptr)
+        return {};
+    NSString *path = [[NSString stringWithUTF8String:pack_path] stringByAppendingString:@".pipeline-keys"];
+    NSData *seed = path != nil ? [NSData dataWithContentsOfFile:path] : nil;
+    if (seed != nil && !is_key_list(s, seed)) {
+        metal_log(b, "metal: the seed list %s is ignored (not a version %u key list of %u byte records)",
+                  path.UTF8String, keys_version(s), s.key_record_bytes);
+        return {};
+    }
+    return pack_records_of(seed);
+}
+
 void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)
 {
     if (!s.key_prewarm || s.queue == nullptr)
         return;
     const std::vector<PackKeyRecord> records = pack_keys_read(s);
+    const std::vector<PackKeyRecord> seeded = pack_seed_read(b, s, pack);
     MetalPipelineState *state = &s;
     dispatch_async(s.queue, ^{
         for (const PackKeyRecord &record : records)
@@ -2509,8 +2534,10 @@ void pack_prewarm_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *p
     }
     for (const PackKeyRecord &record : records)
         prewarm_listed(b, s, pack, record);
-    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s) in the background", s.prewarm_queued,
-              records.size(), s.keys_url.path.UTF8String);
+    for (const PackKeyRecord &record : seeded)
+        prewarm_listed(b, s, pack, record);
+    metal_log(b, "metal: prewarming %u version 2 pipelines (%zu listed in %s, %zu in the pack's seed list) in the "
+                 "background", s.prewarm_queued, records.size(), s.keys_url.path.UTF8String, seeded.size());
 }
 
 void pipelines_start(MetalBackend &b, MetalPipelineState &s, s_shader_pack *pack)

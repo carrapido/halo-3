@@ -17,7 +17,7 @@ fail() {
 
 run_test() {
   echo "$1 run"
-  HALO3_METAL_ASYNC_PIPELINES=0 "$work/pack_backend_test" "$pack" 2>&1 | tee "$work/$1.txt"
+  HALO3_METAL_ASYNC_PIPELINES=0 "$work/pack_backend_test" "${2:-$work/unseeded.pack}" 2>&1 | tee "$work/$1.txt"
   if grep -q "aborted due to an error\|failed assertion" "$work/$1.txt"; then
     fail "the $1 run tripped the Metal validation layer"
   fi
@@ -41,6 +41,17 @@ prewarmed_count() {
   sed -n 's/.*prewarmed [0-9]* of \([0-9]*\) .*/\1/p' "$work/$1.txt"
 }
 
+link_pack() {
+  ln -s "$(cd "$(dirname "$pack")" && pwd)/$(basename "$pack")" "$work/$1.pack"
+}
+
+run_with_seed() {
+  local name=$1 seed=$2
+  link_pack "$name"
+  cp "$seed" "$work/$name.pack.pipeline-keys"
+  HALO3_METAL_CACHE_DIR="$work/$name-caches" run_test "$name" "$work/$name.pack"
+}
+
 "${CXX:-clang++}" "${game_flags[@]}" -fno-threadsafe-statics -fobjc-arc "$here/pack_backend_test.mm" \
   "$port"/sdk/d3d/metal_*.mm "$port/sdk/d3d/gpu_backend.cpp" "$port/sdk/d3d/xenos_vertex.cpp" \
   "$port/data/geometry_swap.cpp" "$port/shaders/shader_pack.cpp" "$here/pack_inflate.cpp" -framework Foundation \
@@ -50,7 +61,9 @@ export HALO3_METAL_MSL_ARCHIVE="$archive" HALO3_METAL_CACHE_DIR="$work/caches" H
 export HALO3_METAL_BINARY_ARCHIVE=${HALO3_METAL_BINARY_ARCHIVE:-0}
 export HALO3_METAL_WARM_CACHE=0 HALO3_METAL_STATS=1 MTL_DEBUG_LAYER=1
 
+link_pack unseeded
 run_test first
+cp "$list" "$work/first-list"
 run_test second
 grep -q "prewarmed [1-9]" "$work/second.txt" || fail "the second run prewarms the pipelines the first one listed"
 
@@ -61,3 +74,15 @@ run_test torn
 run_test mended
 [ "$(prewarmed_count mended)" -eq "$(prewarmed_count second)" ] ||
   fail "the run after a torn list prewarms $(prewarmed_count mended), not the $(prewarmed_count second) of a whole list"
+
+run_with_seed seeded "$work/first-list"
+[ "$(prewarmed_count first)" -lt "$(prewarmed_count seeded)" ] ||
+  fail "a first run with the pack's seed list prewarms $(prewarmed_count seeded), no more than the $(prewarmed_count first) of a run without it"
+[ "$(prewarmed_count seeded)" -eq "$(prewarmed_count second)" ] ||
+  fail "a first run with the pack's seed list prewarms $(prewarmed_count seeded), not the $(prewarmed_count second) of a second run"
+
+printf 'not a key list' >"$work/other-layout"
+run_with_seed misseeded "$work/other-layout"
+[ "$(prewarmed_count misseeded)" -eq "$(prewarmed_count first)" ] ||
+  fail "a seed list of another layout adds pipelines: $(prewarmed_count misseeded) prewarmed, $(prewarmed_count first) without it"
+grep -q "seed list .* is ignored" "$work/misseeded.txt" || fail "a seed list of another layout is reported"
