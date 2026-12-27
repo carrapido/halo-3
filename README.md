@@ -32,6 +32,25 @@ shaders_pack = shaders/halo3_shaders_performance.pack
 
 The first run with the Performance pack compiles each pipeline in the background when a draw first needs it, so some objects appear late until then; the game lists every pipeline it makes in `~/Library/Caches/Halo3/metal3-pack-pipeline-keys.bin` and rebuilds them at the next start, before the match needs them. A pack may come with a seed list, a copy of such a file named after the pack with `.pipeline-keys` added (`shaders/halo3_shaders_performance.pack.pipeline-keys`): the game builds the pipelines its own list lacks the same way and adds them to that list, so a first run finds them made too.
 
+### Off by default
+
+The app ships with the settings that keep the image exactly as the game computes it. These are off until you turn them on:
+
+| Setting | Default | Turn it on with | What it changes |
+|---|---|---|---|
+| Performance pack | the Xenos pack built from your disc | your copy of the pack and `[paths] shaders_pack` in `halo3.ini` (see above) | lighter shaders: the largest gain in frame rate |
+| Relaxed shader math | `HALO3_METAL_MATH=safe` | `HALO3_METAL_MATH=relaxed` | Metal may reorder floating-point operations in shaders: faster, and a result can differ from `safe` in its last bits |
+| Metal performance HUD | off | `MTL_HUD_ENABLED=1` | Apple's overlay with frame rate, frame time and GPU time |
+| Frame rate cap | `0`, unlocked | **Start Menu > Settings > FPS Cap** (see above) | `30` shows every frame for exactly two refreshes of a 60 Hz panel |
+
+`HALO3_METAL_MATH` and `MTL_HUD_ENABLED` are environment variables: the game reads them when the app starts from Terminal.
+
+```sh
+HALO3_METAL_MATH=relaxed MTL_HUD_ENABLED=1 "/Applications/Halo 3.app/Contents/MacOS/Halo3Launcher"
+```
+
+On a MacBook Air M1 at 2560x1600, a five-minute play session on Last Resort with the Performance pack and `HALO3_METAL_MATH=relaxed` averaged about 36 fps. That figure does not describe the defaults.
+
 Common CLI flags (pass `--help` for all options):
 
 | Flag | Description |
