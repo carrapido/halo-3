@@ -9,7 +9,8 @@
 //   <data>/shaders/halo3_shaders.pack     shaderpack --xenos --xenos-abi 5 --all
 //   <data>/shaders/halo3_shaders_performance.pack   optional, installed by the user: its modules join the archive
 //   <data>/shaders/halo3_xenos.msl.pack   H3MS archive: MSL per shader module (bundled spirv-cross; see below)
-//   <data>/shaders/halo3_xenos.msl.pack.performance   size and date of the Performance pack the archive was built with
+//   <data>/shaders/halo3_xenos.msl.pack.performance   size and date of the Performance pack the archive was built with,
+//                                         followed by " ignored" when its modules were left out
 //   <data>/shaders/msl-cache/msl3/        per-module MSL cache (h3_module_<hash>.metal), shared with shaders.py;
 //                                         msl-work.<pid>.tmp/ in it is the scratch of the launcher that translates
 //   <data>/setup.ready                    "1\n<disc path>\n" (first line is SETUP_VERSION)
@@ -695,15 +696,34 @@ static NSString *PerformancePackStamp(void) {
                                       info.st_mtimespec.tv_nsec];
 }
 
-static NSString *ArchivedPerformancePackStamp(void) {
+static NSString *const kIgnoredPackMark = @" ignored";
+
+static NSString *ArchivedPerformancePackRecord(void) {
     return [NSString stringWithContentsOfFile:PerformanceStampPath() encoding:NSUTF8StringEncoding error:nil] ?: @"";
 }
 
-static void RecordPerformancePackStamp(NSString *stamp) {
-    if ([stamp isEqualToString:ArchivedPerformancePackStamp()]) return;
+static BOOL WasArchivedPerformancePackIgnored(void) {
+    return [ArchivedPerformancePackRecord() hasSuffix:kIgnoredPackMark];
+}
+
+static NSString *ArchivedPerformancePackStamp(void) {
+    NSString *record = ArchivedPerformancePackRecord();
+    if (!WasArchivedPerformancePackIgnored()) return record;
+    return [record substringToIndex:record.length - kIgnoredPackMark.length];
+}
+
+static BOOL IsPerformancePackInTheArchive(void) {
+    NSString *stamp = PerformancePackStamp();
+    return stamp.length && [stamp isEqualToString:ArchivedPerformancePackStamp()] &&
+           !WasArchivedPerformancePackIgnored();
+}
+
+static void RecordPerformancePackStamp(NSString *stamp, BOOL ignored) {
+    NSString *record = stamp.length && ignored ? [stamp stringByAppendingString:kIgnoredPackMark] : stamp;
+    if ([record isEqualToString:ArchivedPerformancePackRecord()]) return;
     NSError *error = nil;
-    BOOL recorded = stamp.length
-                        ? [stamp writeToFile:PerformanceStampPath() atomically:YES encoding:NSUTF8StringEncoding error:&error]
+    BOOL recorded = record.length
+                        ? [record writeToFile:PerformanceStampPath() atomically:YES encoding:NSUTF8StringEncoding error:&error]
                         : [[NSFileManager defaultManager] removeItemAtPath:PerformanceStampPath() error:&error];
     if (!recorded) LogText([NSString stringWithFormat:@"Cannot update %@: %@\n", PerformanceStampPath(), error.localizedDescription]);
 }
@@ -780,6 +800,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
         return NO;
     }
     ShaderPack *performance = performanceStamp.length ? ReadPerformancePack(seen, progress) : nil;
+    BOOL performanceIgnored = performanceStamp.length && !performance;
     NSArray<MslModule *> *mods = [xenos.modules arrayByAddingObjectsFromArray:performance.modules ?: @[]];
     NSUInteger skipped = xenos.skipped + performance.skipped;
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -843,6 +864,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
     if (IsMostlyUntranslatable(performance.modules)) {
         ReportIgnoredPerformancePack(TranslationFailure(performance.modules, reportPath), progress);
         [ok removeObjectsInArray:performance.modules];
+        performanceIgnored = YES;
     }
     if (!ok.count || IsMostlyUntranslatable(xenos.modules)) {
         *error = SetupError(@"Metal Shader Translation Failed", TranslationFailure(xenos.modules, reportPath));
@@ -852,7 +874,7 @@ static BOOL runMetalShaderStep(NSString *disc, NSString *pe, NSString *spirvPack
         *error = SetupError(@"Cannot Save the Metal Shaders", why);
         return NO;
     }
-    RecordPerformancePackStamp(performanceStamp);
+    RecordPerformancePackStamp(performanceStamp, performanceIgnored);
     return YES;
 }
 
@@ -995,6 +1017,7 @@ static NSArray<NSString *> *PrepareLaunch(NSString *disc, NSArray<NSString *> *g
     setenv("HALO3_RENDERER", "metal", 0);
     setenv("HALO3_RENDERER_FALLBACK", "0", 1);
     setenv("HALO3_METAL_MSL_ARCHIVE", MslArchivePath().fileSystemRepresentation, 1);
+    if (IsPerformancePackInTheArchive()) setenv("HALO3_SHADER_PACK", PerformancePackPath().fileSystemRepresentation, 0);
     NSMutableArray *argv = [NSMutableArray arrayWithObject:[MacOSDir() stringByAppendingPathComponent:@"halo3"]];
     for (NSString *arg in gameArgs)
         if (!IsLauncherArg(arg)) [argv addObject:arg];
@@ -1484,7 +1507,7 @@ int main(int argc, const char *argv[]) {
             }
             NSArray<NSString *> *cmd = PrepareLaunch(disc, gameArgs);
             const char *keys[] = { "HALO3_DISC", "HALO3_DATA", "HALO3_RENDERER", "HALO3_RENDERER_FALLBACK",
-                                   "HALO3_METAL_MSL_ARCHIVE" };
+                                   "HALO3_METAL_MSL_ARCHIVE", "HALO3_SHADER_PACK" };
             for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
                 printf("%s=%s\n", keys[k], getenv(keys[k]) ?: "(unset)");
             printf("exec %s\n", [cmd componentsJoinedByString:@" "].UTF8String);

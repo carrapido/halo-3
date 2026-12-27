@@ -23,22 +23,17 @@ Settings save automatically to `halo3.ini` under `~/Library/Application Support/
 
 Frame rate (`[display] fps_cap` in `halo3.ini`, **Start Menu > Settings > FPS Cap**, `HALO3_FPS`, `--fps`): the default `0` leaves it unlocked, with vsync `auto` on, so frames come as fast as the GPU and the display allow. `30` locks it: the game's frame clock follows the display's refresh (a display link) and every frame is shown for exactly two refreshes of a 60 Hz panel (33.3 ms), with no judder as long as the GPU keeps each frame under 33.3 ms. A cap that divides the refresh (60 on 60 Hz, 60 or 120 on 120 Hz) is paced the same way. `HALO3_DISPLAY_CLOCK=0` goes back to the software frame clock.
 
-Shader packs: the game draws with the Xenos pack that first-run setup builds (`shaders/halo3_shaders.pack` under `~/Library/Application Support/Halo3/`). An optional **Performance pack** (shader pack version 2) goes in `~/Library/Application Support/Halo3/shaders/halo3_shaders_performance.pack`. The launcher translates it to Metal at the next **Play**, into the same archive as the Xenos shaders (`shaders/halo3_xenos.msl.pack`), and again after the file is replaced or removed. With the Xenos pack installed the game still selects Xenos: the Performance pack draws only when `HALO3_SHADER_PACK` or `[paths] shaders_pack` in `halo3.ini` names its file (a relative path is taken from `halo3.ini`'s folder):
-
-```ini
-[paths]
-shaders_pack = shaders/halo3_shaders_performance.pack
-```
+Shader packs: the game draws with the Xenos pack that first-run setup builds (`shaders/halo3_shaders.pack` under `~/Library/Application Support/Halo3/`). An optional **Performance pack** (shader pack version 2) goes in `~/Library/Application Support/Halo3/shaders/halo3_shaders_performance.pack`. The launcher translates it to Metal at the next **Play**, into the same archive as the Xenos shaders (`shaders/halo3_xenos.msl.pack`), and again after the file is replaced or removed. Once the archive holds its modules, the app draws with the Performance pack: the launcher names it to the game at **Play** (`HALO3_SHADER_PACK`). A pack the launcher could not read or translate is reported, left out, and the game keeps drawing with the Xenos pack. To keep the Xenos shaders with the Performance pack installed, remove the file, or start the launcher with `HALO3_SHADER_PACK` naming `shaders/halo3_shaders.pack`: a pack named by the launch is kept. The launcher's choice is a launch option, so it wins over `[paths] shaders_pack` in `halo3.ini`. The game started without the launcher still selects the Xenos pack unless `HALO3_SHADER_PACK` or `[paths] shaders_pack` names another.
 
 The first run with the Performance pack compiles each pipeline in the background when a draw first needs it, so some objects appear late until then; the game lists every pipeline it makes in `~/Library/Caches/Halo3/metal3-pack-pipeline-keys.bin` and rebuilds them at the next start, before the match needs them. A pack may come with a seed list, a copy of such a file named after the pack with `.pipeline-keys` added (`shaders/halo3_shaders_performance.pack.pipeline-keys`): the game builds the pipelines its own list lacks the same way and adds them to that list, so a first run finds them made too.
 
 ### Off by default
 
-The app ships with the settings that keep the image exactly as the game computes it. These are off until you turn them on:
+The Performance pack is not part of the app, and the other settings here change speed or the image. These are off until you turn them on:
 
 | Setting | Default | Turn it on with | What it changes |
 |---|---|---|---|
-| Performance pack | the Xenos pack built from your disc | your copy of the pack and `[paths] shaders_pack` in `halo3.ini` (see above) | lighter shaders: the largest gain in frame rate |
+| Performance pack | not installed: the Xenos pack built from your disc | your copy of the pack in `shaders/halo3_shaders_performance.pack` (see above); the app then uses it by itself | lighter shaders: the largest gain in frame rate |
 | Relaxed shader math | `HALO3_METAL_MATH=safe` | `HALO3_METAL_MATH=relaxed` | Metal may reorder floating-point operations in shaders: faster, and a result can differ from `safe` in its last bits |
 | Metal performance HUD | off | `MTL_HUD_ENABLED=1` | Apple's overlay with frame rate, frame time and GPU time |
 | Frame rate cap | `0`, unlocked | **Start Menu > Settings > FPS Cap** (see above) | `30` shows every frame for exactly two refreshes of a 60 Hz panel |

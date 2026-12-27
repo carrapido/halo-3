@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -337,6 +338,51 @@ class RefreshTest(LauncherTest):
         self.refresh_shaders()
         after = self.installed_archive.stat()
         self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+
+class DefaultPackTest(LauncherTest):
+    def test_installed_performance_pack_is_the_pack_the_game_draws_with(self):
+        self.performance_pack.write_bytes(version_2_pack(*every_stage("performance")))
+        self.set_up_game()
+
+        self.assertTrue(Path(self.launch_setting("HALO3_SHADER_PACK")).samefile(self.performance_pack))
+
+    def test_without_a_performance_pack_the_launch_names_no_pack(self):
+        self.set_up_game()
+
+        self.assertEqual(self.launch_setting("HALO3_SHADER_PACK"), "(unset)")
+
+    def test_damaged_performance_pack_is_not_selected(self):
+        complete = version_2_pack(*every_stage("performance"))
+        self.performance_pack.write_bytes(with_flipped_last_table_byte(complete))
+        self.set_up_game()
+
+        self.assertEqual(self.launch_setting("HALO3_SHADER_PACK"), "(unset)")
+
+    def test_mostly_untranslatable_performance_pack_is_not_selected(self):
+        self.performance_pack.write_bytes(version_2_pack(spirv(VERTEX, "refused"), spirv(COMPUTE, "translated")))
+        self.set_up_game(msl_body="constant x& [[buffer(2)]]")
+
+        self.assertEqual(self.launch_setting("HALO3_SHADER_PACK"), "(unset)")
+
+    def test_performance_pack_replaced_since_the_archive_was_built_is_not_selected(self):
+        self.performance_pack.write_bytes(version_2_pack(*every_stage("performance")))
+        self.set_up_game()
+        self.performance_pack.write_bytes(version_2_pack(*every_stage("replacement"), spirv(COMPUTE, "more")))
+
+        self.assertEqual(self.launch_setting("HALO3_SHADER_PACK"), "(unset)")
+
+    def test_pack_named_by_the_launch_is_kept(self):
+        self.performance_pack.write_bytes(version_2_pack(*every_stage("performance")))
+        self.set_up_game()
+
+        with unittest.mock.patch.dict(os.environ, {"HALO3_SHADER_PACK": str(self.installed_xenos_pack)}):
+            self.assertEqual(self.launch_setting("HALO3_SHADER_PACK"), str(self.installed_xenos_pack))
+
+    def launch_setting(self, name):
+        printed = self.run_launcher("--print-launch", msl_body=MSL_BODY).stdout
+        settings = dict(line.split("=", 1) for line in printed.splitlines() if "=" in line)
+        return settings.get(name)
 
 
 class ScratchTest(LauncherTest):
