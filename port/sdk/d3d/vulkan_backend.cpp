@@ -697,7 +697,11 @@ static vulkan_policy::s_overrides read_policy_overrides(const s_vulkan_backend_c
     if (environment_integer("HALO3_VULKAN_ASYNC_SUBMIT", &v)) ov.async_submit = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_VULKAN_SOURCE_TABLES", &v)) ov.source_tables = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_PIPELINE_LIBRARY", &v)) ov.pipeline_library = v != 0 ? 1 : 0;
+    if (environment_integer("HALO3_VULKAN_DYNAMIC_RENDERING", &v)) ov.dynamic_rendering = v != 0 ? 1 : 0;
+    if (environment_integer("HALO3_VULKAN_EXTENDED_DYNAMIC_STATE", &v)) ov.extended_dynamic_state = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_VULKAN_DYNAMIC_BLEND", &v)) ov.dynamic_blend = v != 0 ? 1 : 0;
+    if (environment_integer("HALO3_VULKAN_LOAD_STORE_OP_NONE", &v)) ov.load_store_op_none = v != 0 ? 1 : 0;
+    if (environment_integer("HALO3_VULKAN_INVARIANT_POSITION", &v)) ov.invariant_position = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_VULKAN_ROBUST_IMAGE", &v)) ov.robust_image_access = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_VULKAN_RT_GFX", &v)) ov.gfx_rt_helpers = v != 0 ? 1 : 0;
     if (environment_integer("HALO3_VULKAN_PRE_TRANSFORM", &v)) ov.swapchain_pre_transform = v != 0 ? 1 : 0;
@@ -1120,6 +1124,44 @@ static void create_source_layouts(s_vulkan_backend *backend)
     }
 }
 
+static uint32_t adreno_model_number(const char *device_name)
+{
+    if (!device_name)
+        return 0u;
+    const char *p = device_name;
+    const char *match = nullptr;
+    while (*p) {
+        const char *a = p;
+        const char *b = "adreno";
+        while (*a && *b) {
+            char ca = *a;
+            if (ca >= 'A' && ca <= 'Z')
+                ca = (char)(ca - 'A' + 'a');
+            if (ca != *b)
+                break;
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') {
+            match = a;
+            break;
+        }
+        ++p;
+    }
+    if (!match)
+        return 0u;
+    while (*match && (*match < '0' || *match > '9'))
+        ++match;
+    uint32_t model = 0u;
+    uint32_t digits = 0u;
+    while (*match >= '0' && *match <= '9' && digits < 4u) {
+        model = model * 10u + (uint32_t)(*match - '0');
+        ++match;
+        ++digits;
+    }
+    return digits >= 3u ? model : 0u;
+}
+
 static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_overrides &policy_overrides,
                               const s_vulkan_backend_create_info *info, bool validation)
 {
@@ -1128,6 +1170,15 @@ static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_
         backend->driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY || backend->properties.vendorID == 0x1010u;
     const bool is_qualcomm =
         backend->driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || backend->properties.vendorID == 0x5143u;
+    // Match stock Qualcomm proprietary drivers only (exclude Mesa Turnip, which reports driverID != 8 and != 0).
+    const bool is_qualcomm_proprietary =
+        backend->driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
+        (backend->driver_id == 0 && backend->properties.vendorID == 0x5143u);
+    const uint32_t adreno_model = is_qualcomm_proprietary ? adreno_model_number(backend->properties.deviceName) : 0u;
+    const bool is_adreno_6xx = (adreno_model >= 600u && adreno_model < 700u);
+    const bool is_adreno_740 = (adreno_model == 740u);
+    const bool is_arm_mali =
+        backend->driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || backend->properties.vendorID == 0x13b5u;
     vulkan_policy::s_context policy_ctx = {};
 #ifdef __ANDROID__
     policy_ctx.is_android = true;
@@ -1137,6 +1188,9 @@ static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_
     policy_ctx.compile_only = info->compile_only != 0;
     policy_ctx.validation = validation;
     policy_ctx.is_qualcomm = is_qualcomm;
+    policy_ctx.is_adreno_6xx = is_adreno_6xx;
+    policy_ctx.is_adreno_740 = is_adreno_740;
+    policy_ctx.is_arm_mali = is_arm_mali;
     policy_ctx.is_powervr = is_powervr;
     policy_ctx.has_known_device = true;
     policy_ctx.device_type = (uint32_t)backend->properties.deviceType;
@@ -1184,8 +1238,9 @@ static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_
     normalize_features(&supported, effective_api);
 
     const bool use_dyn_render =
-        effective_api >= VK_API_VERSION_1_3 ? (supported.vulkan13.dynamicRendering != 0)
-                                            : (has_dyn_render_ext && supported.dynamic_rendering.dynamicRendering != 0);
+        policy.dynamic_rendering &&
+        (effective_api >= VK_API_VERSION_1_3 ? (supported.vulkan13.dynamicRendering != 0)
+                                             : (has_dyn_render_ext && supported.dynamic_rendering.dynamicRendering != 0));
     const bool use_sync2 =
         effective_api >= VK_API_VERSION_1_3 ? (supported.vulkan13.synchronization2 != 0)
                                             : (has_sync2_ext && supported.sync2.synchronization2 != 0);
@@ -1193,10 +1248,11 @@ static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_
         effective_api >= VK_API_VERSION_1_3 ? (supported.vulkan13.shaderDemoteToHelperInvocation != 0)
                                             : (has_demote_ext && supported.demote.shaderDemoteToHelperInvocation != 0);
     const bool use_eds =
-        effective_api >= VK_API_VERSION_1_3
-            ? true
-            : (has_eds1_ext && has_eds2_ext && supported.eds1.extendedDynamicState != 0 &&
-               supported.eds2.extendedDynamicState2 != 0);
+        policy.extended_dynamic_state &&
+        (effective_api >= VK_API_VERSION_1_3
+             ? true
+             : (has_eds1_ext && has_eds2_ext && supported.eds1.extendedDynamicState != 0 &&
+                supported.eds2.extendedDynamicState2 != 0));
     const bool use_bda_ext = effective_api < VK_API_VERSION_1_2 && has_bda_ext && supported.bda.bufferDeviceAddress != 0;
 
     void **pnext_tail = chain_features_for_version(&enabled, effective_api,
@@ -1408,7 +1464,8 @@ static VkResult create_device(s_vulkan_backend *backend, const vulkan_policy::s_
                 backend->load_op_none = true;
             }
         }
-        backend->store_op_none = (effective_api >= VK_API_VERSION_1_3 || backend->load_op_none) ? 1u : 0u;
+        backend->store_op_none =
+            (policy.load_store_op_none && (effective_api >= VK_API_VERSION_1_3 || backend->load_op_none)) ? 1u : 0u;
         if (vk.vkGetPhysicalDeviceMemoryProperties2 != 0 &&
             has_extension(available, avail_count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
             extensions[extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -2802,7 +2859,7 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
     }
     const VkPhysicalDeviceProperties &properties = backend->properties;
     vulkan_log(backend,
-               "vulkan: using %s (%s, Vulkan %u.%u.%u, profile=%s, vendor=0x%04x, driver=%u/0x%08x, source_tables=%u)%s%s%s%s%s%s%s%s",
+               "vulkan: using %s (%s, Vulkan %u.%u.%u, profile=%s, vendor=0x%04x, driver=%u/0x%08x, source_tables=%u)%s%s%s%s%s%s%s%s%s%s",
                properties.deviceName, device_type_name(properties.deviceType),
                VK_API_VERSION_MAJOR(properties.apiVersion), VK_API_VERSION_MINOR(properties.apiVersion),
                VK_API_VERSION_PATCH(properties.apiVersion), vulkan_policy::profile_name(backend->policy.profile),
@@ -2814,7 +2871,9 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
                backend->pipeline_library ? ", gpl" : "",
                backend->dynamic_blend ? ", dyn_blend" : "",
                !backend->dynamic_rendering ? ", legacy_renderpass" : "",
-               !backend->extended_dynamic_state ? ", static_pso" : "");
+               !backend->extended_dynamic_state ? ", static_pso" : "",
+               !backend->policy.load_store_op_none ? ", no_ls_none" : "",
+               backend->policy.invariant_position ? ", invariant_pos" : "");
     // Pre-compile the GPU-compute BC->ETC2 transcoder once at backend init (backed by pipeline_cache)
     // so the very first compressed texture upload never incurs a driver compile stall.
     if (backend->gpu_etc2 && !backend->has_bc)
@@ -5042,14 +5101,15 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
+    const bool use_dynamic = source && backend->extended_dynamic_state;
     VkPipelineRasterizationStateCreateInfo raster = {};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = backend->fill_mode_non_solid ? (VkPolygonMode)state->polygon_mode : VK_POLYGON_MODE_FILL;
-    raster.cullMode = state->cull_mode;
-    raster.frontFace = (VkFrontFace)state->front_face;
-    raster.depthBiasEnable = state->depth_bias_enable ? VK_TRUE : VK_FALSE;
-    raster.depthBiasConstantFactor = state->depth_bias_constant;
-    raster.depthBiasSlopeFactor = state->depth_bias_slope;
+    raster.cullMode = use_dynamic ? (VkCullModeFlags)VK_CULL_MODE_BACK_BIT : state->cull_mode;
+    raster.frontFace = use_dynamic ? VK_FRONT_FACE_CLOCKWISE : (VkFrontFace)state->front_face;
+    raster.depthBiasEnable = (!use_dynamic && state->depth_bias_enable) ? VK_TRUE : VK_FALSE;
+    raster.depthBiasConstantFactor = use_dynamic ? 0.0f : state->depth_bias_constant;
+    raster.depthBiasSlopeFactor = use_dynamic ? 0.0f : state->depth_bias_slope;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample = {};
     multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
@@ -5058,14 +5118,22 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     multisample.alphaToCoverageEnable = state->alpha_to_coverage ? VK_TRUE : VK_FALSE;
     VkPipelineDepthStencilStateCreateInfo depth = {};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depth.depthTestEnable = state->depth_test ? VK_TRUE : VK_FALSE;
-    depth.depthWriteEnable = state->depth_write ? VK_TRUE : VK_FALSE;
-    depth.depthCompareOp = (VkCompareOp)state->depth_compare;
+    if (use_dynamic && state->depth_format != VK_FORMAT_UNDEFINED) {
+        // Static raster/depth fields are ignored when EDS1+EDS2 states are dynamic, but keep valid
+        // reversed-Z Halo 3 defaults so mobile TBDR/LRZ compilers never bake degenerate state
+        // (frontFace=CCW, depthTest=FALSE, depthCompareOp=NEVER) from zeroed static pipeline keys.
+        depth.depthTestEnable = VK_TRUE;
+        depth.depthWriteEnable = VK_TRUE;
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    } else {
+        depth.depthTestEnable = state->depth_test ? VK_TRUE : VK_FALSE;
+        depth.depthWriteEnable = state->depth_write ? VK_TRUE : VK_FALSE;
+        depth.depthCompareOp = (VkCompareOp)state->depth_compare;
+    }
     depth.stencilTestEnable = state->stencil_test ? VK_TRUE : VK_FALSE;
     depth.front = stencil_state(state->stencil_front);
     depth.back = stencil_state(state->stencil_back);
     depth.maxDepthBounds = 1.0f;
-    const bool use_dynamic = source && backend->extended_dynamic_state;
     const bool has_dyn_blend_const = use_dynamic || shader_libraries != nullptr;
     const bool has_dyn_blend = has_dyn_blend_const && backend->dynamic_blend && state->color_attachment_count > 0;
     VkPipelineColorBlendAttachmentState attachments[VULKAN_MAX_COLOR_ATTACHMENTS] = {};
@@ -5750,11 +5818,14 @@ static void set_dynamic_state(s_vulkan_backend *backend, VkCommandBuffer command
         stencil && (stencil_unset ||
                     memcmp((const uint8_t *)&last + stencil_offset, (const uint8_t *)&s + stencil_offset,
                            2 * sizeof(s_vulkan_stencil_face)) != 0);
-    // Vulkan 1.3 requires vkCmdSetDepthWriteEnable, vkCmdSetDepthCompareOp, and vkCmdSetStencilOp at least
-    // once per command buffer whenever the bound pipeline lists those dynamic states, even when tests are off.
-    // Leave k_dynamic_depth_test / k_dynamic_stencil unset so turning the test on later still emits real state.
+    // Vulkan 1.3 requires vkCmdSetDepthBias, vkCmdSetDepthWriteEnable, vkCmdSetDepthCompareOp, and
+    // vkCmdSetStencilOp at least once per command buffer whenever the bound pipeline lists those dynamic
+    // states, even when tests/bias are off. Leave k_dynamic_* unset so turning them on still emits real state.
+    const bool seed_bias = all && !bias;
     const bool seed_depth = all && !depth;
     const bool seed_stencil = all && !stencil;
+    // Never leave depthWriteEnable=TRUE while depthTestEnable transitions to FALSE (TBDR/LRZ hazard).
+    const bool clear_depth_write = !all && !depth && !depth_unset && last.depth_write != 0;
 
     const bool set_blend_const =
         pipeline->dynamic_blend_constants &&
@@ -5790,8 +5861,8 @@ static void set_dynamic_state(s_vulkan_backend *backend, VkCommandBuffer command
     }
 
     if (!(set_cull || set_front || set_bias_enable || set_depth_enable || set_stencil_enable ||
-          set_bias || set_depth_write || set_depth_compare || set_stencil || seed_depth || seed_stencil ||
-          set_blend_const || set_blend_enable || set_blend_eq || set_blend_mask))
+          set_bias || seed_bias || set_depth_write || clear_depth_write || set_depth_compare || set_stencil ||
+          seed_depth || seed_stencil || set_blend_const || set_blend_enable || set_blend_eq || set_blend_mask))
         return;
     backend->bind_counters.dynamic_states++;
     if (set_cull) {
@@ -5811,6 +5882,8 @@ static void set_dynamic_state(s_vulkan_backend *backend, VkCommandBuffer command
         last.depth_bias_constant = s.depth_bias_constant;
         last.depth_bias_slope = s.depth_bias_slope;
         valid |= k_dynamic_depth_bias;
+    } else if (seed_bias) {
+        backend->commands.emit_set_depth_bias(command_buffer, 0.0f, 0.0f);
     }
     if (set_depth_enable) {
         backend->commands.emit_set_dyn_u32(command_buffer, s_vulkan_command_stream::k_dyn_depth_test_enable, depth);
@@ -5820,8 +5893,9 @@ static void set_dynamic_state(s_vulkan_backend *backend, VkCommandBuffer command
         const bool write = s.depth_write != 0;
         backend->commands.emit_set_dyn_u32(command_buffer, s_vulkan_command_stream::k_dyn_depth_write_enable, write);
         last.depth_write = write;
-    } else if (seed_depth) {
+    } else if (seed_depth || clear_depth_write) {
         backend->commands.emit_set_dyn_u32(command_buffer, s_vulkan_command_stream::k_dyn_depth_write_enable, VK_FALSE);
+        last.depth_write = 0;
     }
     if (set_depth_compare) {
         backend->commands.emit_set_dyn_u32(command_buffer, s_vulkan_command_stream::k_dyn_depth_compare_op, s.depth_compare);
@@ -7569,7 +7643,9 @@ static void cmd_bind_pipeline(s_vulkan_backend *backend, VkCommandBuffer command
     backend->bound_pipeline_layouts[point] = pipeline->layout;
     if (point == 0) {
         // A pipeline bind invalidates the dynamic values that the new pipeline specifies statically.
-        if (!pipeline->dynamic) {
+        // On Qualcomm proprietary drivers, also re-emit dynamic raster/depth state after pipeline switches
+        // so TBDR/LRZ hardware registers cannot carry stale or static-baked values across binds.
+        if (!pipeline->dynamic || backend->driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
             backend->dynamic_valid = 0;
             backend->dynamic_blend_count = 0;
         } else {

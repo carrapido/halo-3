@@ -1,6 +1,7 @@
 // port/sdk/d3d/vulkan_swapchain.cpp: window-system surfaces, swapchain lifecycle, Android preTransform
 // rotation detection, and hardened acquire/present/surface-loss recovery.
 #include "vulkan_internal.h"
+#include "vulkan_host.h"
 #include "gpu_crt.h"
 #include "gpu_host.h"
 
@@ -384,7 +385,18 @@ extern "C" VkResult vulkan_swapchain_acquire(s_vulkan_backend *backend, uint32_t
     uint32_t image = 0;
     vulkan_submit_worker_drain(backend);
     // Android can stop consuming buffers while the activity is losing its window.
-    const uint64_t timeout = backend->window_system == k_vulkan_window_system_android ? 50000000ull : ~0ull;
+    // Keep the timeout well below Android's 2 s surface-retirement deadline while leaving
+    // ample headroom for 30 FPS display-timed FIFO queues (2-3 queued frames span 67-100 ms;
+    // a 50 ms timeout caused false VK_TIMEOUT drops that locked 30 FPS into a 5-12 FPS loop).
+    uint64_t timeout = ~0ull;
+    if (backend->window_system == k_vulkan_window_system_android) {
+        const uint64_t target_ns = __atomic_load_n(&backend->present_period_ns, __ATOMIC_RELAXED);
+        timeout = target_ns * 4ull;
+        if (timeout < 150000000ull)
+            timeout = 150000000ull;
+        if (timeout > 250000000ull)
+            timeout = 250000000ull;
+    }
     VkResult result = backend->vk.vkAcquireNextImageKHR(backend->device, backend->swapchain, timeout,
                                                         frame.acquire_semaphore, VK_NULL_HANDLE, &image);
     if (result == VK_TIMEOUT)
@@ -425,44 +437,46 @@ VkResult vulkan_swapchain_submit_present(s_vulkan_backend *backend, VkSwapchainK
         present_time.desiredPresentTime = 0;
 
         // Refresh the display's hardware refresh period on first present and periodically (LTPO mode switches).
-        if (backend->present_refresh_ns == 0 || (backend->present_refresh_counter++ % 60u) == 0u) {
+        if (backend->present_refresh_ns == 0 || (backend->present_refresh_counter++ % 30u) == 0u) {
             VkRefreshCycleDurationGOOGLE cycle = {};
             if (backend->vk.vkGetRefreshCycleDurationGOOGLE(backend->device, swapchain, &cycle) == VK_SUCCESS &&
                 cycle.refreshDuration >= 1000000ull && cycle.refreshDuration <= 100000000ull) {
+                const uint64_t prev_refresh = backend->present_refresh_ns;
                 backend->present_refresh_ns = cycle.refreshDuration;
+                if (prev_refresh > 0) {
+                    const uint64_t delta = prev_refresh > cycle.refreshDuration
+                                               ? (prev_refresh - cycle.refreshDuration)
+                                               : (cycle.refreshDuration - prev_refresh);
+                    if (delta * 20ull > prev_refresh)
+                        backend->present_last_desired_ns = 0;
+                }
             }
         }
-        // Drain completed presentation timestamps to stay phase-locked to real hardware VSync
-        // and detect late presents so the next frame does not snap back at half-period (8.3 ms).
-        uint32_t past_count = 8u;
-        VkPastPresentationTimingGOOGLE past[8];
-        uint64_t late_slip_ns = 0;
-        if (backend->vk.vkGetPastPresentationTimingGOOGLE(backend->device, swapchain, &past_count, past) == VK_SUCCESS &&
-            past_count > 0u) {
+        // Drain all completed presentation timestamps so stale pre-pause records never accumulate
+        // and we stay phase-locked to real hardware VSync. Never add cumulative overrun slips back
+        // into present_last_desired_ns: HWC scanout offsets (+1-2 VSyncs) or stall bursts otherwise
+        // create a positive feedback loop that pushes desiredPresentTime far into the future.
+        for (uint32_t batch = 0; batch < 4u; ++batch) {
+            uint32_t past_count = 8u;
+            VkPastPresentationTimingGOOGLE past[8];
+            const VkResult past_res =
+                backend->vk.vkGetPastPresentationTimingGOOGLE(backend->device, swapchain, &past_count, past);
+            if ((past_res != VK_SUCCESS && past_res != VK_INCOMPLETE) || past_count == 0u)
+                break;
             uint64_t latest = backend->present_last_actual_ns;
-            const uint64_t r_ns = backend->present_refresh_ns;
             for (uint32_t i = 0; i < past_count; ++i) {
                 if (past[i].actualPresentTime > latest)
                     latest = past[i].actualPresentTime;
-                if (r_ns > 0 && past[i].desiredPresentTime > 0 &&
-                    past[i].presentID > backend->present_last_slipped_id) {
-                    const uint64_t intended_vsync = past[i].desiredPresentTime + (r_ns / 2u);
-                    if (past[i].actualPresentTime > intended_vsync + (r_ns / 2u)) {
-                        const uint64_t overrun = past[i].actualPresentTime - intended_vsync;
-                        const uint64_t slip = ((overrun + r_ns / 2u) / r_ns) * r_ns;
-                        if (slip > late_slip_ns)
-                            late_slip_ns = slip;
-                        backend->present_last_slipped_id = past[i].presentID;
-                    }
-                }
             }
             backend->present_last_actual_ns = latest;
+            if (past_res == VK_SUCCESS && past_count < 8u)
+                break;
         }
 
         const uint64_t target_ns = __atomic_load_n(&backend->present_period_ns, __ATOMIC_RELAXED);
         const uint64_t refresh_ns = backend->present_refresh_ns;
         // Engage display-timed pacing whenever fps_cap is slower than the display refresh rate
-        // (e.g. 60 FPS on a 120 Hz LTPO panel, or 30 FPS on 60/90/120 Hz). When uncapped or
+        // (e.g. 60 FPS on a 120 Hz LTPO panel, or 30 FPS on 60/90/120/144 Hz). When uncapped or
         // running at native display Hz, leave desiredPresentTime = 0 for lowest latency.
         if (target_ns > 0 && refresh_ns > 0 && target_ns > refresh_ns + (refresh_ns / 4u)) {
             const uint64_t now_ns = port_gpu_monotonic_ns();
@@ -472,10 +486,20 @@ VkResult vulkan_swapchain_submit_present(s_vulkan_backend *backend, VkSwapchainK
                 const uint64_t diff = target_ns > snapped_ns ? (target_ns - snapped_ns) : (snapped_ns - target_ns);
                 const uint64_t step_ns = (vsyncs >= 2u && diff <= refresh_ns / 8u) ? snapped_ns : target_ns;
 
+                // Re-anchor cleanly whenever the effective step changes (e.g. live 60 <-> 30 FPS switch).
+                const uint32_t step_us = (uint32_t)(step_ns / 1000ull);
+                if (backend->present_last_slipped_id != step_us) {
+                    backend->present_last_slipped_id = step_us;
+                    backend->present_last_desired_ns = 0;
+                }
+
+                const uint64_t max_queue_slots =
+                    backend->swapchain_image_count > 2u ? (uint64_t)backend->swapchain_image_count : 3ull;
+                const uint64_t max_lead_ns = step_ns * max_queue_slots + refresh_ns;
                 uint64_t next_target = 0;
                 const uint64_t prev = backend->present_last_desired_ns;
-                if (prev == 0 || now_ns > prev + step_ns * 2u || prev > now_ns + step_ns * 4u) {
-                    // Cold start or recovery after a stall/load: anchor to recent actual VSync if available.
+                if (prev == 0 || now_ns > prev + step_ns * 2u || prev > now_ns + max_lead_ns) {
+                    // Cold start or recovery after pause/unpause/load: anchor to recent actual VSync if available.
                     const uint64_t actual = backend->present_last_actual_ns;
                     if (actual > 0 && now_ns >= actual && (now_ns - actual) < 500000000ull) {
                         const uint64_t elapsed = now_ns - actual;
@@ -485,18 +509,17 @@ VkResult vulkan_swapchain_submit_present(s_vulkan_backend *backend, VkSwapchainK
                         next_target = now_ns + refresh_ns;
                     }
                 } else {
-                    // If a prior frame actually landed late on hardware, shift the phase forward by its
-                    // overrun so we resume steady step_ns pacing instead of snapping back at 1 VSync (8.3 ms).
-                    next_target = prev + late_slip_ns + step_ns;
-                    // Correct sub-VSync phase drift against actual hardware VSync ticks.
+                    next_target = prev + step_ns;
+                    // Correct sub-VSync phase drift against recent actual hardware VSync ticks (modulo refresh_ns only).
                     const uint64_t actual = backend->present_last_actual_ns;
-                    if (actual > 0 && next_target > actual && step_ns == snapped_ns) {
+                    if (actual > 0 && next_target > actual && now_ns >= actual &&
+                        (now_ns - actual) < 500000000ull && step_ns == snapped_ns) {
                         int64_t rem = (int64_t)((next_target - actual) % refresh_ns);
                         if (rem > (int64_t)(refresh_ns / 2u))
                             rem -= (int64_t)refresh_ns;
                         next_target = (uint64_t)((int64_t)next_target - rem);
                     }
-                    // Never target a VSync already in the past (prevents burst catch-up).
+                    // Never target a VSync already in the past (prevents burst catch-up after stalls).
                     if (next_target < now_ns + (refresh_ns / 2u)) {
                         const uint64_t behind = (now_ns + (refresh_ns / 2u)) - next_target;
                         const uint64_t skip = (behind + refresh_ns - 1u) / refresh_ns;
@@ -510,6 +533,7 @@ VkResult vulkan_swapchain_submit_present(s_vulkan_backend *backend, VkSwapchainK
             }
         } else {
             backend->present_last_desired_ns = 0;
+            backend->present_last_slipped_id = 0;
         }
         times_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
         times_info.swapchainCount = 1;
@@ -518,6 +542,8 @@ VkResult vulkan_swapchain_submit_present(s_vulkan_backend *backend, VkSwapchainK
     }
 
     const VkResult res = backend->vk.vkQueuePresentKHR(backend->queue, &present);
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
+        port_vk_notify_frame_presented();
     if (res == VK_ERROR_DEVICE_LOST)
         vulkan_report_device_loss(backend);
     return res;

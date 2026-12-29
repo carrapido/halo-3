@@ -15,6 +15,7 @@ import android.provider.Settings;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
+import java.text.SimpleDateFormat;
 import java.util.*;
 
 public final class Halo3LauncherActivity extends Activity implements LauncherModel.Listener {
@@ -44,6 +45,9 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
             return;
         }
         model = LauncherModel.get(this);
+        GpuDriverManager.applyEnvironment(this);
+        String driverRecovery = GpuDriverManager.checkAndRecover(this);
+        if (driverRecovery != null) model.message = driverRecovery;
         autoPending = state == null ? !SETUP.equals(getIntent().getAction()) : state.getBoolean("auto");
         if (state != null) {
             requestedTag = state.getString("requestedTag");
@@ -73,6 +77,8 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
         if (isFinishing()) return;
         resumed = true;
         model.listener = this;
+        String driverNotice = GpuDriverManager.checkAndRecover(this);
+        if (driverNotice != null) model.message = driverNotice;
         changed(false);
     }
     @Override protected void onPause() { resumed = false; super.onPause(); }
@@ -303,7 +309,7 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
         if (model.busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout hero = card(primary, true);
-        String title = model.optimizing ? "Optimizing shaders" : model.busy ? (model.installing ? "Installing update" : model.cancellable ? "Importing files" : "Preparing library")
+        String title = model.optimizing ? "Optimizing shaders" : model.busy ? (model.installing ? "Installing update" : model.exporting ? "Exporting files" : model.cancellable ? "Importing files" : "Preparing library")
                 : activePack != null && activePack.equals(model.incompatiblePack) ? "Graphics compatibility"
                 : ready ? "Ready to play" : hasDisc ? "Add a shader pack" : "Set up Halo 3";
         label(hero, title, 28, TEXT);
@@ -315,7 +321,7 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
             transfer = label(hero, "", 14, MUTED);
             transfer.setPadding(0, dp(10), 0, 0);
             updateProgress();
-            if (model.cancellable) action(hero, model.optimizing ? "Cancel" : "Cancel import", false, () -> model.canceled = true);
+            if (model.cancellable) action(hero, model.optimizing ? "Cancel" : model.exporting ? "Cancel export" : "Cancel import", false, () -> model.canceled = true);
         } else if (ready) {
             label(hero, mapCount + " map files   ·   " + packLabel(activePack), 15, MUTED);
             action(hero, "Play Halo 3", true, this::play);
@@ -356,7 +362,18 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
             LinearLayout settings = card(secondary, false);
             label(settings, "Settings", 19, TEXT);
             label(settings, "Display, language and launch preferences", 15, MUTED);
+            label(settings, "GPU driver: " + GpuDriverManager.getActiveLabel(this), 14, CYAN);
             action(settings, "Open settings", false, this::settings);
+            action(settings, "GPU driver", false, this::gpuDrivers);
+            LinearLayout dataCard = card(secondary, false);
+            label(dataCard, "Saves & Logs", 19, TEXT);
+            label(dataCard, "Back up saves, settings & SlopBox accounts, or export logs", 15, MUTED);
+            LinearLayout backupRow = new LinearLayout(this);
+            backupRow.setOrientation(LinearLayout.HORIZONTAL);
+            dataCard.addView(backupRow);
+            action(backupRow, "Export Backup", false, this::exportBackupPicker);
+            action(backupRow, "Import Backup", false, this::confirmImportBackup);
+            action(dataCard, "Export Log", false, this::exportLogPicker);
         }
     }
 
@@ -378,10 +395,73 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
                 percent, model.bytes / 1048576., model.total / 1048576.) :
                 model.bytes > 0 ? String.format(Locale.ROOT, "\n%.1f MiB copied", model.bytes / 1048576.) : ""));
     }
+    private void gpuDrivers() {
+        autoPending = false;
+        GpuDriverManager.showManagerDialog(this, () -> pick(LauncherModel.GPU_DRIVER), () -> changed(false));
+    }
     private void importMenu() {
         String[] labels = {"Halo 3 disc ISO", "Extracted folder", "Shader pack"};
         int[] kinds = {LauncherModel.ISO, LauncherModel.TREE, LauncherModel.PACK};
         new AlertDialog.Builder(this).setTitle("Import game files").setItems(labels, (d, i) -> pick(kinds[i])).show();
+    }
+    private File findLogFile() {
+        File[] dirs = new File[]{userData, getFilesDir(), model.root};
+        for (File dir : dirs) {
+            if (dir == null) continue;
+            File log = new File(dir, "halo3.log");
+            if (log.isFile() && log.length() > 0) return log;
+        }
+        for (File dir : dirs) {
+            if (dir == null) continue;
+            File prev = new File(dir, "halo3.prev.log");
+            if (prev.isFile() && prev.length() > 0) return prev;
+        }
+        return null;
+    }
+    private void exportLogPicker() {
+        autoPending = false;
+        File log = findLogFile();
+        if (log == null) {
+            model.message = "No halo3.log found yet. Launch Halo 3 at least once to generate a log.";
+            changed(false);
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_TITLE, "halo3.log");
+        try { startActivityForResult(intent, LauncherModel.EXPORT_LOG); }
+        catch (ActivityNotFoundException e) { showError("Install or enable an Android document picker to export logs."); }
+    }
+    private void exportBackupPicker() {
+        autoPending = false;
+        if (UserBackup.collectBackupFiles(getFilesDir(), userData).isEmpty()) {
+            model.message = "No saves, settings, or profiles found to back up yet.";
+            changed(false);
+            return;
+        }
+        String stamp = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date());
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/zip")
+                .putExtra(Intent.EXTRA_TITLE, "halo3-backup-" + stamp + ".zip");
+        try { startActivityForResult(intent, LauncherModel.EXPORT_BACKUP); }
+        catch (ActivityNotFoundException e) { showError("Install or enable an Android document picker to export backups."); }
+    }
+    private void confirmImportBackup() {
+        autoPending = false;
+        new AlertDialog.Builder(this).setTitle("Import Backup (.zip)")
+                .setMessage("Restoring a backup replaces local saves, settings, and SlopBox Live accounts with the contents of the selected ZIP.")
+                .setPositiveButton("Choose ZIP", (d, i) -> {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("*/*")
+                            .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                                    "application/zip", "application/x-zip-compressed", "application/octet-stream"})
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    try { startActivityForResult(intent, LauncherModel.IMPORT_BACKUP); }
+                    catch (ActivityNotFoundException e) { showError("Install or enable an Android document picker to import backups."); }
+                }).setNegativeButton("Cancel", null).show();
     }
     private void pick(int kind) {
         autoPending = false;
@@ -408,7 +488,14 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
         if (request == INSTALL_PERMISSION) {
             installGranted = getPackageManager().canRequestPackageInstalls() && requestedTag != null;
             changed(false);
-        } else if (request >= LauncherModel.ISO && request <= LauncherModel.PACK &&
+        } else if (request == LauncherModel.EXPORT_LOG && result == RESULT_OK && data != null && data.getData() != null) {
+            model.exportLog(findLogFile(), data.getData());
+        } else if (request == LauncherModel.EXPORT_BACKUP && result == RESULT_OK && data != null && data.getData() != null) {
+            model.exportBackup(userData, data.getData());
+        } else if (request == LauncherModel.IMPORT_BACKUP && result == RESULT_OK && data != null && data.getData() != null) {
+            model.importBackup(userData, data.getData());
+        } else if (((request >= LauncherModel.ISO && request <= LauncherModel.PACK)
+                || request == LauncherModel.GPU_DRIVER) &&
                 result == RESULT_OK && data != null && data.getData() != null) model.importDocument(request, data.getData());
     }
     private void showError(String text) {
@@ -440,7 +527,18 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
             String[] values = sizes.labels.keySet().toArray(new String[0]);
             Spinner resolution = choice(form, "Resolution", sizes.labels.get(sizes.selected),
                     sizes.labels.values().toArray(new String[0]));
-            Spinner fps = choice(form, "FPS cap", snapshot.get("display", "fps_cap", "60"), "30", "60", "120", "240");
+            Map<String, String> fpsMap = new LinkedHashMap<>();
+            fpsMap.put("30", "30 FPS");
+            fpsMap.put("60", "60 FPS");
+            fpsMap.put("90", "90 FPS");
+            fpsMap.put("120", "120 FPS");
+            fpsMap.put("240", "240 FPS");
+            fpsMap.put("0", "Uncapped");
+            String rawFps = snapshot.get("display", "fps_cap", "60").trim();
+            final String curFps = rawFps.isEmpty() ? "60" : rawFps;
+            if (!fpsMap.containsKey(curFps)) fpsMap.put(curFps, curFps + " FPS");
+            String[] fpsValues = fpsMap.keySet().toArray(new String[0]);
+            Spinner fps = choice(form, "FPS cap", fpsMap.get(curFps), fpsMap.values().toArray(new String[0]));
             Spinner shadow = choice(form, "Shadow resolution", snapshot.get("display", "shadow_resolution", "512"), "512", "1024");
             String mapsDirCfg = snapshot.get("paths", "maps_dir", "");
             File discDir = mapsDirCfg.isEmpty() ? model.root : resolve(mapsDirCfg);
@@ -506,8 +604,12 @@ public final class Halo3LauncherActivity extends Activity implements LauncherMod
                     String value = values[resolution.getSelectedItemPosition()];
                     boolean edited = !value.equals(sizes.selected);
                     if (edited) ini.set("display", "resolution", value);
-                    edited |= applyChoice(ini, snapshot, "fps_cap", fps, "60");
-                    edited |= applyChoice(ini, snapshot, "shadow_resolution", shadow, "1024");
+                    String chosenFps = fpsValues[fps.getSelectedItemPosition()];
+                    if (!chosenFps.equals(curFps)) {
+                        ini.set("display", "fps_cap", chosenFps);
+                        edited = true;
+                    }
+                    edited |= applyChoice(ini, snapshot, "shadow_resolution", shadow, "512");
                     String chosenLang = language.getSelectedItem().toString();
                     if (!chosenLang.equals(originalLang)) {
                         String code = langMap.get(chosenLang);

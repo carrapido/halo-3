@@ -2,6 +2,7 @@
 #include "port_runtime.h"
 #include "port_window.h"
 #include "../input/port_input.h"
+#include "../xam/guide.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -60,6 +61,7 @@ static int64_t g_adpf_last_present_ns;
 static int64_t g_adpf_present_ema_ns;
 static int64_t g_adpf_main_sleep_ns;
 static int64_t g_adpf_prev_work_ns;
+static unsigned long g_adpf_last_fps_cap = (unsigned long)-1;
 static ANativeWindow *g_frame_rate_window;
 static unsigned long g_frame_rate_fps = (unsigned long)-1;
 
@@ -148,8 +150,16 @@ void port_android_frame_hint(int64_t work_duration_ns, unsigned long fps_cap)
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
     const int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL + (int64_t)now_ts.tv_nsec;
     const int64_t sleep_ns = __atomic_exchange_n(&g_adpf_main_sleep_ns, 0, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_adpf_lock);
+    if (fps_cap != g_adpf_last_fps_cap) {
+        g_adpf_last_fps_cap = fps_cap;
+        g_adpf_last_present_ns = 0;
+        g_adpf_present_ema_ns = 0;
+        g_adpf_prev_work_ns = 0;
+    }
+    int64_t dt_ns = 0;
     if (g_adpf_last_present_ns > 0) {
-        const int64_t dt_ns = now_ns - g_adpf_last_present_ns;
+        dt_ns = now_ns - g_adpf_last_present_ns;
         if (dt_ns > 1000000LL && dt_ns < 200000000LL) {
             g_adpf_present_ema_ns =
                 g_adpf_present_ema_ns > 0 ? ((g_adpf_present_ema_ns * 7LL + dt_ns) / 8LL) : dt_ns;
@@ -160,21 +170,28 @@ void port_android_frame_hint(int64_t work_duration_ns, unsigned long fps_cap)
             const int64_t active_dt_ns = dt_ns - clamped_sleep;
             if (fps_cap > 30 && fps_cap < 1000 && active_dt_ns > work_duration_ns)
                 work_duration_ns = active_dt_ns;
+        } else {
+            dt_ns = 0;
         }
     }
     g_adpf_last_present_ns = now_ns;
-    int64_t target_ns = fps_cap > 0 ? (1000000000LL / (int64_t)fps_cap) : 8333333LL;
-    if (target_ns < 16666667LL && g_adpf_present_ema_ns >= 15000000LL && work_duration_ns < 12000000LL)
-        target_ns = 16666667LL;
+    // At 30 FPS, work_duration_ns covers render+submit only (not the 30 Hz sim tick preceding
+    // begin_frame). Keep a ~26 ms target budget so ADPF does not park threads on lowest efficiency
+    // clocks, and surface deadline misses (> 38 ms cadence) immediately so clocks boost on stalls.
+    int64_t target_ns = fps_cap == 30 ? 26000000LL : (fps_cap > 0 ? (1000000000LL / (int64_t)fps_cap) : 8333333LL);
+    if (fps_cap == 30 && dt_ns > 38000000LL && work_duration_ns < target_ns)
+        work_duration_ns = target_ns;
     if (work_duration_ns > 250000000LL)
         work_duration_ns = 250000000LL;
-    // Above 30 FPS, simulation ticks run on alternating (even) frames while odd frames only
-    // interpolate. Report the 2-frame peak so ADPF's EMA does not average a slow sim frame
-    // with a fast interp frame and leave CPU clocks starved during combat.
+    // Report the 2-frame peak so alternating sim/interp frames (above 30 FPS) or brief light
+    // frames (at 30 FPS) do not average down ADPF's EMA and starve CPU clocks during combat.
     const int64_t prev_work_ns = g_adpf_prev_work_ns;
     g_adpf_prev_work_ns = work_duration_ns;
-    const int64_t report_ns = (fps_cap > 30 && prev_work_ns > work_duration_ns) ? prev_work_ns : work_duration_ns;
-    pthread_mutex_lock(&g_adpf_lock);
+    const int64_t report_ns = prev_work_ns > work_duration_ns ? prev_work_ns : work_duration_ns;
+    // Evaluate OEM 60 Hz display clamp using the 2-frame peak (report_ns) so fast odd interpolation
+    // frames on 120 Hz panels do not falsely clamp target_ns to 16.67 ms while running 70-110 FPS.
+    if (target_ns < 16666667LL && g_adpf_present_ema_ns >= 15800000LL && report_ns < 10000000LL)
+        target_ns = 16666667LL;
     if (g_adpf_tid_count > 0) {
         if (!g_adpf_session) {
             g_adpf_session = g_fn_adpf_create_session(g_adpf_manager, g_adpf_tids, g_adpf_tid_count, target_ns);
@@ -256,11 +273,24 @@ void PORT_MS_ABI port_android_sleep_until_frame_counter(long long counter)
 void port_window_input_lock(void) { pthread_mutex_lock(&g_input_lock); }
 void port_window_input_unlock(void) { pthread_mutex_unlock(&g_input_lock); }
 
+static int g_capture_seen = -1;
+
+static void sync_pointer_capture(void)
+{
+    const int want = __atomic_load_n(&g_focused, __ATOMIC_ACQUIRE) &&
+                     __atomic_load_n(&g_resumed, __ATOMIC_ACQUIRE) &&
+                     !__atomic_load_n(&g_ended, __ATOMIC_ACQUIRE) &&
+                     port_input_mouse_capture();
+    if (__atomic_exchange_n(&g_capture_seen, want, __ATOMIC_ACQ_REL) != want)
+        port_android_set_pointer_capture(want);
+}
+
 static void release_input(void)
 {
     port_window_input_lock();
     port_input_release_all();
     port_window_input_unlock();
+    guide_keys_released();
     port_input_hardware_shutdown();
 }
 
@@ -273,8 +303,13 @@ static void availability_changed(void)
 {
     int foreground = active();
     if (!foreground) {
+        g_frame_rate_window = NULL;
         pthread_mutex_lock(&g_adpf_lock);
         adpf_close_locked();
+        g_adpf_last_present_ns = 0;
+        g_adpf_present_ema_ns = 0;
+        g_adpf_prev_work_ns = 0;
+        __atomic_store_n(&g_adpf_main_sleep_ns, 0, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_adpf_lock);
         if (!g_suspended_at) {
             long long now;
@@ -374,10 +409,11 @@ void port_android_window_terminate(void)
 void port_android_window_resumed(int resumed)
 {
     pthread_mutex_lock(&g_window_lock);
-    g_resumed = resumed;
+    __atomic_store_n(&g_resumed, resumed, __ATOMIC_RELEASE);
     availability_changed();
     pthread_mutex_unlock(&g_window_lock);
     if (!resumed) release_input();
+    sync_pointer_capture();
 }
 
 void port_android_window_wait(int presenter)
@@ -407,10 +443,11 @@ void port_android_window_resize(void)
 void port_android_window_focus(int focused)
 {
     pthread_mutex_lock(&g_window_lock);
-    g_focused = focused;
+    __atomic_store_n(&g_focused, focused, __ATOMIC_RELEASE);
     availability_changed();
     pthread_mutex_unlock(&g_window_lock);
     if (!focused) release_input();
+    sync_pointer_capture();
 }
 
 int port_window_system(void) { return PORT_WINDOW_SYSTEM_ANDROID; }
@@ -472,9 +509,8 @@ int port_window_pump(void)
 
 int port_window_key_code(__UINTPTR_TYPE__ host_key, __INTPTR_TYPE__ host_flags)
 {
-    (void)host_key;
     (void)host_flags;
-    return 0;
+    return port_android_key_code((int32_t)host_key);
 }
 
 int port_window_is_focused(void)
@@ -488,9 +524,10 @@ int port_window_is_focused(void)
 void port_android_window_end(void)
 {
     pthread_mutex_lock(&g_window_lock);
-    g_ended = 1;
+    __atomic_store_n(&g_ended, 1, __ATOMIC_RELEASE);
     availability_changed();
     pthread_mutex_unlock(&g_window_lock);
+    sync_pointer_capture();
 }
 
 void port_window_close(void)
@@ -505,6 +542,7 @@ void port_window_close(void)
     port_window_input_unlock();
 }
 
-// The NativeActivity looper dispatches input independently of the game threads.
-void port_window_poll_input(void) {}
-void port_window_cursor_mode_changed(void) {}
+// The NativeActivity looper dispatches input independently of the game threads; keep Android pointer
+// capture synchronized whenever gameplay vs menu/Guide cursor mode changes.
+void port_window_poll_input(void) { sync_pointer_capture(); }
+void port_window_cursor_mode_changed(void) { sync_pointer_capture(); }

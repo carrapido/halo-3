@@ -69,7 +69,18 @@ void *port_gpu_thread_start(void (*entry)(void *parameter), void *parameter)
         return 0;
     start->entry = entry;
     start->parameter = parameter;
+#if defined(__ANDROID__) || defined(__APPLE__)
+    // Bionic (1 MiB) and Darwin (512 KiB) default pthread stacks are tight for mobile Vulkan
+    // drivers' shader compilers and command recording workers.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u * 1024u * 1024u);
+    const int failed = pthread_create(&start->thread, &attr, thread_main, start);
+    pthread_attr_destroy(&attr);
+    if (failed != 0) {
+#else
     if (pthread_create(&start->thread, 0, thread_main, start) != 0) {
+#endif
         free(start);
         return 0;
     }

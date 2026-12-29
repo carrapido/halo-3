@@ -12,7 +12,7 @@ import java.util.concurrent.*;
 // Owned by the launcher process. A picker, rotation or new shortcut activity
 // can reconnect to an import without duplicating its file or network workers.
 final class LauncherModel {
-    static final int ISO = 1, TREE = 2, ODST = 3, PACK = 4;
+    static final int ISO = 1, TREE = 2, ODST = 3, PACK = 4, GPU_DRIVER = 6, EXPORT_LOG = 7, EXPORT_BACKUP = 8, IMPORT_BACKUP = 9;
     private static LauncherModel instance;
     static LauncherModel get(Context context) {
         if (instance == null) instance = new LauncherModel(context);
@@ -26,7 +26,7 @@ final class LauncherModel {
     final Context app;
     File root;
     boolean busy, cancellable, prepared, checking, installing;
-    boolean optimizing;
+    boolean optimizing, exporting;
     File launchPack, launchData;
     volatile boolean canceled;
     String message = "", progressFile = "", updateStatus = "Check for a new version";
@@ -69,6 +69,7 @@ final class LauncherModel {
             main.post(() -> {
                 busy = false;
                 cancellable = false;
+                exporting = false;
                 if (result == null) success.run();
                 else {
                     message = result;
@@ -233,9 +234,16 @@ final class LauncherModel {
             try {
                 updates.bundleHdMapIcons(data, Updates.SILENT);
                 updates.bundleNavmeshes(data, Updates.SILENT);
+                GpuDriverManager.applyEnvironment(app);
                 String file = pack.getAbsolutePath(), dir = data.getAbsolutePath();
                 String content = root.getAbsolutePath(), apk = app.getApplicationInfo().sourceDir;
-                long stamp = PipelinePrewarm.probe(file, dir, content, apk);
+                long stamp;
+                GpuDriverManager.armCrashGuard(app, "probe");
+                try {
+                    stamp = PipelinePrewarm.probe(file, dir, content, apk);
+                } finally {
+                    GpuDriverManager.clearCrashGuard(app, "probe");
+                }
                 if (stamp != 0) {
                     main.post(() -> {
                         optimizing = cancellable = true;
@@ -243,35 +251,49 @@ final class LauncherModel {
                         total = -1;
                         changed(false);
                     });
-                    while (stamp != 0) {
-                        int chunkBegin = 0, priorBuilt = 0, priorFailures = 0;
-                        int chunkSize = PREWARM_CHUNK_SIZE;
-                        int result = 0;
-                        while (true) {
-                            ChunkResult chunk = runPrewarmChunk(file, dir, content, stamp,
-                                    chunkBegin, chunkSize, priorBuilt, priorFailures);
-                            if (canceled || chunk.canceled)
-                                throw new InterruptedIOException("Shader optimization canceled.");
-                            if (chunk.died && chunkSize > MIN_PREWARM_CHUNK_SIZE) {
-                                chunkSize = Math.max(MIN_PREWARM_CHUNK_SIZE, chunkSize / 2);
-                                android.util.Log.w("Halo3", "Prewarm worker exited under memory pressure; retrying from "
-                                        + chunkBegin + " with chunk size " + chunkSize);
-                                continue;
+                    GpuDriverManager.armCrashGuard(app, "prewarm");
+                    try {
+                        while (stamp != 0) {
+                            int chunkBegin = 0, priorBuilt = 0, priorFailures = 0;
+                            int chunkSize = PREWARM_CHUNK_SIZE;
+                            int result = 0;
+                            while (true) {
+                                ChunkResult chunk = runPrewarmChunk(file, dir, content, stamp,
+                                        chunkBegin, chunkSize, priorBuilt, priorFailures);
+                                if (canceled || chunk.canceled)
+                                    throw new InterruptedIOException("Shader optimization canceled.");
+                                if (chunk.died && chunkSize > MIN_PREWARM_CHUNK_SIZE) {
+                                    chunkSize = Math.max(MIN_PREWARM_CHUNK_SIZE, chunkSize / 2);
+                                    android.util.Log.w("Halo3", "Prewarm worker exited under memory pressure; retrying from "
+                                            + chunkBegin + " with chunk size " + chunkSize);
+                                    continue;
+                                }
+                                result = chunk.status;
+                                if (result == 0) {
+                                    String err = chunk.error != null ? chunk.error
+                                            : "Could not prepare graphics for this device.";
+                                    if (chunk.died && GpuDriverManager.getActive(app) != null) {
+                                        GpuDriverManager.DriverInfo active = GpuDriverManager.getActive(app);
+                                        String dName = active != null ? active.name : "Custom driver";
+                                        GpuDriverManager.selectDriver(app, null);
+                                        err = "Custom GPU driver \"" + dName
+                                                + "\" crashed during shader optimization and was reset to System Default.";
+                                    }
+                                    throw new IOException(err);
+                                }
+                                priorBuilt += chunk.built;
+                                priorFailures += chunk.failures;
+                                if (result != 3) break;
+                                chunkBegin = chunk.nextBegin;
                             }
-                            result = chunk.status;
-                            if (result == 0)
-                                throw new IOException(chunk.error != null ? chunk.error
-                                        : "Could not prepare graphics for this device.");
-                            priorBuilt += chunk.built;
-                            priorFailures += chunk.failures;
-                            if (result != 3) break;
-                            chunkBegin = chunk.nextBegin;
+                            if (result == 2) break; // Custom pack with no applicable pipelines.
+                            // A release download can atomically replace a pack or seed while we compile.
+                            long current = PipelinePrewarm.probe(file, dir, content, apk);
+                            if (current == stamp) throw new IOException("Could not verify the saved shader cache.");
+                            stamp = current;
                         }
-                        if (result == 2) break; // Custom pack with no applicable pipelines.
-                        // A release download can atomically replace a pack or seed while we compile.
-                        long current = PipelinePrewarm.probe(file, dir, content, apk);
-                        if (current == stamp) throw new IOException("Could not verify the saved shader cache.");
-                        stamp = current;
+                    } finally {
+                        GpuDriverManager.clearCrashGuard(app, "prewarm");
                     }
                     android.util.Log.i("Halo3", "Launcher shader optimization completed in " +
                             (SystemClock.elapsedRealtimeNanos() - start) / 1e6 + " ms");
@@ -342,7 +364,13 @@ final class LauncherModel {
             if (!busy) prepare();
             return;
         }
-        job("Reading selected document", true, () -> {
+        final String[] importedDriverName = { null };
+        job(kind == GPU_DRIVER ? "Installing GPU driver" : "Reading selected document", true, () -> {
+            if (kind == GPU_DRIVER) {
+                GpuDriverManager.DriverInfo info = GpuDriverManager.importZip(app, uri, this::progress);
+                if (info != null) importedDriverName[0] = info.shortLabel();
+                return;
+            }
             DiscImport.recover(root);
             if (kind == PACK) importPack(uri);
             else {
@@ -353,7 +381,9 @@ final class LauncherModel {
                 } else DocumentImport.iso(app.getContentResolver(), uri, disc, root, this::progress);
             }
             updates.defaultPack(root);
-        }, () -> message = kind == ODST ? "13 multiplayer maps imported." : "Import complete.");
+        }, () -> message = kind == GPU_DRIVER
+                ? ("GPU driver active: " + (importedDriverName[0] != null ? importedDriverName[0] : "Custom driver"))
+                : kind == ODST ? "13 multiplayer maps imported." : "Import complete.");
     }
 
     private void importPack(Uri uri) throws IOException {
@@ -376,6 +406,47 @@ final class LauncherModel {
             if (!DiscImport.validPack(tmp)) throw new IOException("This shader pack has an invalid header or is incomplete.");
             Files.move(tmp.toPath(), new File(root, name).toPath(), StandardCopyOption.ATOMIC_MOVE);
         } finally { Files.deleteIfExists(tmp.toPath()); }
+    }
+
+    void exportLog(File logFile, Uri dest) {
+        if (logFile == null || !logFile.isFile()) {
+            message = "No halo3.log found yet. Launch Halo 3 at least once to generate a log.";
+            changed(false);
+            return;
+        }
+        exporting = true;
+        job("Exporting " + logFile.getName(), true, () -> {
+            long size = logFile.length();
+            byte[] buf = new byte[65536];
+            long copied = 0;
+            try (InputStream in = new FileInputStream(logFile);
+                 OutputStream out = app.getContentResolver().openOutputStream(dest, "wt")) {
+                if (out == null) throw new IOException("Cannot write to the selected location.");
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    copied += n;
+                    progress(logFile.getName(), copied, size);
+                }
+                out.flush();
+            }
+        }, () -> message = "Exported " + logFile.getName() + ".");
+    }
+
+    void exportBackup(File userData, Uri dest) {
+        exporting = true;
+        final int[] count = {0};
+        job("Exporting backup", true, () -> {
+            count[0] = UserBackup.exportBackup(app.getContentResolver(), dest, app.getFilesDir(), userData, this::progress);
+        }, () -> message = "Backup exported (" + count[0] + (count[0] == 1 ? " file)." : " files)."));
+    }
+
+    void importBackup(File userData, Uri src) {
+        final int[] count = {0};
+        job("Restoring backup", true, () -> {
+            count[0] = UserBackup.importBackup(app.getContentResolver(), src, app.getFilesDir(), userData, this::progress);
+            if (root != null) updates.defaultPack(root);
+        }, () -> message = "Backup restored (" + count[0] + (count[0] == 1 ? " file)." : " files)."));
     }
 
     void feedChanged() {

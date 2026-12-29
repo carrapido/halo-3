@@ -63,7 +63,11 @@ struct s_overrides {
     int32_t async_submit = -1;                // HALO3_VULKAN_ASYNC_SUBMIT
     int32_t source_tables = -1;               // HALO3_VULKAN_SOURCE_TABLES
     int32_t pipeline_library = -1;            // HALO3_PIPELINE_LIBRARY
+    int32_t dynamic_rendering = -1;           // HALO3_VULKAN_DYNAMIC_RENDERING
+    int32_t extended_dynamic_state = -1;      // HALO3_VULKAN_EXTENDED_DYNAMIC_STATE
     int32_t dynamic_blend = -1;               // HALO3_VULKAN_DYNAMIC_BLEND
+    int32_t load_store_op_none = -1;          // HALO3_VULKAN_LOAD_STORE_OP_NONE
+    int32_t invariant_position = -1;          // HALO3_VULKAN_INVARIANT_POSITION
     int32_t robust_image_access = -1;         // HALO3_VULKAN_ROBUST_IMAGE
     int32_t gfx_rt_helpers = -1;              // HALO3_VULKAN_RT_GFX
     int32_t swapchain_pre_transform = -1;     // HALO3_VULKAN_PRE_TRANSFORM
@@ -80,6 +84,9 @@ struct s_context {
     bool compile_only = false;
     bool validation = false;
     bool is_qualcomm = false;
+    bool is_adreno_6xx = false;
+    bool is_adreno_740 = false;
+    bool is_arm_mali = false;
     bool is_powervr = false;
     bool has_known_device = false;             // true once physical device properties/memory are known
     uint32_t device_type = k_device_discrete;  // VkPhysicalDeviceType
@@ -99,7 +106,10 @@ struct s_policy {
     uint32_t source_table_max_page;
     bool pipeline_library;
     bool pipeline_library_require_fast_link;
+    bool dynamic_rendering;
+    bool extended_dynamic_state;
     bool dynamic_blend;
+    bool invariant_position;
     bool robust_image_access;
     bool load_store_op_none;
     bool gfx_rt_helpers;
@@ -162,13 +172,31 @@ inline s_policy resolve(const s_context &ctx, const s_overrides &ov)
     p.pipeline_library = apply_override(!baseline, ov.pipeline_library);
     // Require fast linking unless the user explicitly forced HALO3_PIPELINE_LIBRARY=1.
     p.pipeline_library_require_fast_link = (ov.pipeline_library <= 0);
+    // Qualcomm proprietary Adreno 6xx (e.g. Adreno 619/650 on Vulkan 1.1) has buggy early
+    // VK_KHR_dynamic_rendering, VK_EXT_extended_dynamic_state{,2}, and VK_EXT_load_store_op_none
+    // tile-binning paths that can produce black/blank frames in-game.
+    // Qualcomm proprietary Adreno 740 (SD 8 Gen 2 / 0676.xx) has TBDR binning and LRZ state-tracking
+    // bugs with EDS1+EDS2 dynamic raster/depth state when ubershaders share a single VkPipeline across
+    // draws (causing Z-fighting, angle-dependent backface culling, and see-through weapons/NPCs).
+    p.dynamic_rendering =
+        apply_override(!p.force_vulkan_1_1 && !(ctx.is_adreno_6xx && ctx.api_version < k_api_version_1_3),
+                       ov.dynamic_rendering);
+    p.extended_dynamic_state =
+        apply_override(!p.force_vulkan_1_1 && !ctx.is_adreno_740 && !ctx.is_adreno_6xx,
+                       ov.extended_dynamic_state);
     p.dynamic_blend = apply_override(!baseline && !ctx.is_qualcomm && !ctx.is_powervr, ov.dynamic_blend);
+
+    // Decorate vertex shader BuiltIn Position with SPIR-V Invariant on Arm Mali and Android GPUs so
+    // Halo 3's two-pass opaque renderer (albedo depth prepass + static_* lighting pass with GREATER_EQUAL)
+    // produces bit-exact clip-space Z across differing FMA schedules (fixes missing opaque geometry on Mali-G57).
+    p.invariant_position = apply_override(ctx.is_arm_mali || ctx.is_android, ov.invariant_position);
 
     // WebGPU-grade memory safety: keep robustImageAccess on by default across all profiles/GPUs.
     p.robust_image_access = apply_override(true, ov.robust_image_access);
 
-    // Core TBDR/DCC bandwidth wins that work uniformly across Vulkan 1.3+ drivers (disabled under force_vulkan_1_1).
-    p.load_store_op_none = !p.force_vulkan_1_1;
+    // Core TBDR/DCC bandwidth wins that work uniformly across Vulkan 1.3+ drivers (disabled under force_vulkan_1_1
+    // and on Qualcomm proprietary Adreno 6xx where LOAD_OP_NONE/STORE_OP_NONE can drop tile stores).
+    p.load_store_op_none = apply_override(!p.force_vulkan_1_1 && !ctx.is_adreno_6xx, ov.load_store_op_none);
     p.gfx_rt_helpers = apply_override(!p.force_vulkan_1_1, ov.gfx_rt_helpers);
     p.swapchain_pre_transform = apply_override(ctx.is_android && !p.force_vulkan_1_1, ov.swapchain_pre_transform);
 

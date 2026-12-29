@@ -78,7 +78,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "auto (match your display), 16:9, 16:10, or 21:9 (ultrawide)" },
     { k_section_display, "resolution", "HALO3_RESOLUTION", k_kind_resolution, 1, 0, 0, 0, "native",
       "native (the game's own 1152x640, shown 16:9; res_scale applies) or the size the game renders at:\n"
-      "1280x720, 1920x1080, 2560x1440, 3840x2160, ultrawide 2560x1080 or 3440x1440, ... (res_scale is then 1)" },
+      "568x320, 640x360, 960x540, 1280x720, 1920x1080, 2560x1440, 3840x2160, ultrawide 2560x1080 or 3440x1440, ... (res_scale is then 1)" },
     { k_section_display, "res_scale", "HALO3_RES_SCALE", k_kind_number, 0, 1, 3, 0, "1",
       "with resolution = native: 1 (the game's own 1152x640), 2 (about 1440p) or 3 (about 4K)" },
     { k_section_display, "fps_cap", "HALO3_FPS", k_kind_rate, 1, 30, 1000, 0, "60",
@@ -1521,7 +1521,7 @@ PORT_MS_ABI int port_config_resolution(unsigned int *width, unsigned int *height
         if (!__atomic_test_and_set(&reported, __ATOMIC_RELAXED)) {
             port_write_error("port: config: HALO3_RESOLUTION ");
             port_write_error(value);
-            port_write_error(" is not native or an even WxH from 640x360 to 7680x4320 (at most 5120x2160's pixels): native\n");
+            port_write_error(" is not native or an even WxH from 426x320 to 7680x4320 (at most 5120x2160's pixels): native\n");
         }
     }
     if (width != 0)

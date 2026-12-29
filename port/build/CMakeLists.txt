@@ -486,20 +486,24 @@ if(HALO3_PORT_TARGET STREQUAL "android")
     message(FATAL_ERROR "The Android host requires API 28 or newer")
   endif()
   add_library(halo3_settings SHARED "${HALO3_PORT}/packaging/android/resolution_jni.c"
-                                    "${HALO3_PORT}/packaging/android/prewarm_probe.cpp")
-  target_link_libraries(halo3_settings PRIVATE vulkan)
+                                    "${HALO3_PORT}/packaging/android/prewarm_probe.cpp"
+                                    "${HALO3_PORT}/sdk/runtime/vulkan_driver_android.c")
+  target_link_libraries(halo3_settings PRIVATE dl log)
   target_link_options(halo3_settings PRIVATE "-Wl,-z,max-page-size=16384")
+  add_library(halo3_vk_hook SHARED "${HALO3_PORT}/packaging/android/vk_hook.c")
+  target_link_libraries(halo3_vk_hook PRIVATE dl log)
+  target_link_options(halo3_vk_hook PRIVATE "-Wl,-z,max-page-size=16384")
   set(android_packager bash "${HALO3_PORT}/packaging/android/package.sh")
   set(android_package_args "${CMAKE_BINARY_DIR}" "${halo3_android_api}" "${CMAKE_STRIP}")
   add_custom_target(halo3_apk
     COMMAND ${android_packager} ${android_package_args}
     BYPRODUCTS "${CMAKE_BINARY_DIR}/halo3-debug.apk"
-    DEPENDS halo3 halo3_settings USES_TERMINAL VERBATIM
+    DEPENDS halo3 halo3_settings halo3_vk_hook USES_TERMINAL VERBATIM
     COMMENT "Packaging the Android ARM64 APK")
   add_custom_target(halo3_release_apk
     COMMAND ${android_packager} --release ${android_package_args}
     BYPRODUCTS "${CMAKE_BINARY_DIR}/Halo3-Android-arm64.apk" "${CMAKE_BINARY_DIR}/Halo3-Android-arm64.apk.sha256"
-    DEPENDS halo3 halo3_settings USES_TERMINAL VERBATIM
+    DEPENDS halo3 halo3_settings halo3_vk_hook USES_TERMINAL VERBATIM
     COMMENT "Packaging the signed Android ARM64 release")
   return()
 endif()

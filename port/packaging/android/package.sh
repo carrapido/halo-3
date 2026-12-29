@@ -41,7 +41,9 @@ if [[ -z $code ]]; then
     echo "Set HALO3_ANDROID_VERSION_CODE or build with full Git history." >&2
     exit 1
   fi
-  code=$(git -C "$root" rev-list --count HEAD)
+  # Preserve monotonic Android versionCode upgrades across the clean public history
+  # root (v0.14.0 shipped with versionCode=10251; commit count at v0.14.1 is ~45).
+  code=$(( 10220 + $(git -C "$root" rev-list --count HEAD) ))
 fi
 if [[ ! $code =~ ^[1-9][0-9]{0,9}$ ]] || (( code > 2100000000 )); then
   echo "Android version code must be an integer from 1 to 2100000000." >&2
@@ -140,8 +142,9 @@ sources=("$here"/src/io/github/summers_aaron/halo3/*.java "$stage"/generated/io/
   --output "$stage/dex" "$stage/classes.jar"
 "$strip" --strip-unneeded -o "$stage/lib/arm64-v8a/libhalo3.so" "$build/libhalo3.so"
 "$strip" --strip-unneeded -o "$stage/lib/arm64-v8a/libhalo3_settings.so" "$build/libhalo3_settings.so"
+"$strip" --strip-unneeded -o "$stage/lib/arm64-v8a/libhalo3_vk_hook.so" "$build/libhalo3_vk_hook.so"
 (cd "$stage/dex" && zip -q ../unsigned.apk classes.dex)
-(cd "$stage" && zip -q -0 unsigned.apk lib/arm64-v8a/libhalo3{,_settings}.so)
+(cd "$stage" && zip -q -0 unsigned.apk lib/arm64-v8a/libhalo3{,_settings,_vk_hook}.so)
 "$tools/zipalign" -f -P 16 4 "$stage/unsigned.apk" "$stage/aligned.apk"
 "$tools/apksigner" sign "${signing[@]}" --v4-signing-enabled false --out "$stage/signed.apk" "$stage/aligned.apk"
 "$tools/apksigner" verify "$stage/signed.apk"
